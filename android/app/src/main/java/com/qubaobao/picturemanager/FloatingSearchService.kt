@@ -25,6 +25,7 @@ import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -471,6 +472,7 @@ class FloatingSearchService : Service() {
 
         if (panelView != null) {
             panelView?.visibility = View.VISIBLE
+            panelView?.requestFocus()
             updatePrivateButtonUi()
             if (!autoQuery.isNullOrBlank()) {
                 searchInput?.setText(autoQuery)
@@ -485,16 +487,34 @@ class FloatingSearchService : Service() {
         val dm = resources.displayMetrics
         val panelHeight = (dm.heightPixels * 0.62f).toInt()
 
-        val root = LinearLayout(this).apply {
+        // Custom root intercepts system Back gesture AND outside taps to auto-collapse smoothly
+        val root = object : LinearLayout(this) {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    collapsePanel()
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
+            }
+
+            override fun onTouchEvent(event: MotionEvent): Boolean {
+                if (event.action == MotionEvent.ACTION_OUTSIDE) {
+                    collapsePanel()
+                    return true
+                }
+                return super.onTouchEvent(event)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
+            isFocusableInTouchMode = true
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F50B0F17"))
+                setColor(Color.parseColor("#FA0D1320"))
                 cornerRadii = floatArrayOf(
                     dp(16).toFloat(), dp(16).toFloat(),
                     dp(16).toFloat(), dp(16).toFloat(),
                     0f, 0f, 0f, 0f
                 )
-                setStroke(dp(1), Color.parseColor("#334155"))
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
             }
             setPadding(dp(10), dp(10), dp(10), dp(8))
         }
@@ -508,7 +528,7 @@ class FloatingSearchService : Service() {
         val statTv = TextView(this).apply {
             text = "取宝宝找图 · 加载中..."
             textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -516,8 +536,9 @@ class FloatingSearchService : Service() {
         statusText = statTv
 
         val priv = Button(this).apply {
-            textSize = 11f
-            setPadding(dp(8), 0, dp(8), 0)
+            textSize = 12f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), 0, dp(10), 0)
             minWidth = 0
             minimumWidth = 0
             setOnClickListener { cyclePrivateScope() }
@@ -525,19 +546,20 @@ class FloatingSearchService : Service() {
         privBtn = priv
 
         val closeBtn = Button(this).apply {
-            text = "收起"
+            text = "收起 ✕"
             textSize = 12f
             setTextColor(Color.WHITE)
-            setPadding(dp(10), 0, dp(10), 0)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(12), 0, dp(12), 0)
             minWidth = 0
             minimumWidth = 0
-            background = roundedBg(Color.parseColor("#334155"), 0, 8)
+            background = roundedBg(Color.parseColor("#EA580C"), Color.parseColor("#FB923C"), 8)
             setOnClickListener { collapsePanel() }
         }
 
         headerRow.addView(statTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        headerRow.addView(priv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(6) })
-        headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)))
+        headerRow.addView(priv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply { rightMargin = dp(6) })
+        headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)))
         root.addView(headerRow)
 
         // Row 1B: Spacious Full-Width Search Input (with embedded clear X) + Big Voice Button
@@ -549,8 +571,9 @@ class FloatingSearchService : Service() {
         val inputWrap = FrameLayout(this)
         val clearBtn = TextView(this).apply {
             text = "✕"
-            textSize = 14f
-            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 15f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
             visibility = View.GONE
             setOnClickListener {
@@ -563,8 +586,8 @@ class FloatingSearchService : Service() {
             hint = "说话或输入车型（如：库里南前杠、大鸡63）"
             textSize = 15f
             setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            background = roundedBg(Color.parseColor("#151D2E"), Color.parseColor("#38BDF8"), 10)
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            background = roundedBg(Color.parseColor("#182338"), Color.parseColor("#38BDF8"), 10)
             setPadding(dp(12), dp(8), dp(36), dp(8))
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_SEARCH
@@ -587,17 +610,17 @@ class FloatingSearchService : Service() {
         searchInput = input
 
         inputWrap.addView(input, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(46)))
-        inputWrap.addView(clearBtn, FrameLayout.LayoutParams(dp(34), dp(46), Gravity.END or Gravity.CENTER_VERTICAL))
+        inputWrap.addView(clearBtn, FrameLayout.LayoutParams(dp(36), dp(46), Gravity.END or Gravity.CENTER_VERTICAL))
 
         val mic = Button(this).apply {
             text = "🎤 说话"
-            textSize = 13f
+            textSize = 14f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(8), 0, dp(8), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             minWidth = 0
             minimumWidth = 0
-            background = roundedBg(Color.parseColor("#0284C7"), 0, 10)
+            background = roundedBg(Color.parseColor("#0EA5E9"), Color.parseColor("#7DD3FC"), 10)
             setOnClickListener { toggleVoiceInput() }
         }
         micBtn = mic
@@ -606,19 +629,20 @@ class FloatingSearchService : Service() {
         searchRow.addView(mic, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(46)))
         root.addView(searchRow)
 
-        // Row 2: Quick Hot Brand Chips
+        // Row 2: Quick Hot Brand Chips (High-Contrast)
         val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val chipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(6), 0, dp(4))
+            setPadding(0, dp(8), 0, dp(6))
         }
         for (kw in QUICK_CHIPS) {
             val chip = TextView(this).apply {
                 text = kw
-                textSize = 12f
-                setTextColor(Color.parseColor("#CBD5E1"))
-                background = roundedBg(Color.parseColor("#172033"), Color.parseColor("#263653"), 16)
-                setPadding(dp(10), dp(4), dp(10), dp(4))
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                background = roundedBg(Color.parseColor("#1E3A5F"), Color.parseColor("#38BDF8"), 16)
+                setPadding(dp(12), dp(5), dp(12), dp(5))
                 setOnClickListener {
                     searchInput?.setText(kw)
                     searchInput?.setSelection(kw.length)
@@ -667,7 +691,8 @@ class FloatingSearchService : Service() {
             text = "清空勾选"
             textSize = 13f
             setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#334155"), 0, 10)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = roundedBg(Color.parseColor("#EA580C"), Color.parseColor("#FB923C"), 10)
             setOnClickListener {
                 selectedMap.clear()
                 updateMultiBarUi()
@@ -676,15 +701,15 @@ class FloatingSearchService : Service() {
         }
         val sendMulti = Button(this).apply {
             text = "发给微信好友"
-            textSize = 14f
-            setTextColor(Color.parseColor("#082F49"))
+            textSize = 15f
+            setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#10B981"), 0, 10)
+            background = roundedBg(Color.parseColor("#07C160"), Color.parseColor("#4ADE80"), 10)
             setOnClickListener { shareSelectedBatch() }
         }
         multiSendBtn = sendMulti
-        bottomBar.addView(clearSelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(42)).apply { rightMargin = dp(8) })
-        bottomBar.addView(sendMulti, LinearLayout.LayoutParams(0, dp(42), 1f))
+        bottomBar.addView(clearSelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { rightMargin = dp(8) })
+        bottomBar.addView(sendMulti, LinearLayout.LayoutParams(0, dp(44), 1f))
         multiBar = bottomBar
         root.addView(bottomBar)
 
@@ -692,7 +717,7 @@ class FloatingSearchService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             panelHeight,
             overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM
@@ -701,6 +726,7 @@ class FloatingSearchService : Service() {
 
         panelView = root
         wm.addView(root, lp)
+        root.requestFocus()
         updatePrivateButtonUi()
         if (!autoQuery.isNullOrBlank()) {
             searchInput?.setText(autoQuery)
@@ -745,18 +771,18 @@ class FloatingSearchService : Service() {
         when (scopeMode) {
             "sample" -> {
                 btn.text = "私密:关"
-                btn.setTextColor(Color.parseColor("#CBD5E1"))
-                btn.background = roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 10)
+                btn.setTextColor(Color.parseColor("#E0E7FF"))
+                btn.background = roundedBg(Color.parseColor("#312E81"), Color.parseColor("#818CF8"), 8)
             }
             "all" -> {
                 btn.text = "含私密"
-                btn.setTextColor(Color.parseColor("#FCA5A5"))
-                btn.background = roundedBg(Color.parseColor("#450A0A"), Color.parseColor("#EF4444"), 10)
+                btn.setTextColor(Color.WHITE)
+                btn.background = roundedBg(Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 8)
             }
             else -> {
                 btn.text = "仅私密"
                 btn.setTextColor(Color.WHITE)
-                btn.background = roundedBg(Color.parseColor("#DC2626"), 0, 10)
+                btn.background = roundedBg(Color.parseColor("#DC2626"), Color.parseColor("#FECACA"), 8)
             }
         }
     }
@@ -907,15 +933,31 @@ class FloatingSearchService : Service() {
         removeViewSafe(previewView)
         var idx = startIdx
 
-        val overlay = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#EC000000"))
+        val overlay = object : FrameLayout(this) {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    removeViewSafe(previewView)
+                    previewView = null
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
+            }
+        }.apply {
+            isFocusableInTouchMode = true
+            setBackgroundColor(Color.parseColor("#E6000000"))
             setPadding(dp(12), dp(36), dp(12), dp(24))
+            // Tap dark area outside preview card to dismiss immediately
+            setOnClickListener {
+                removeViewSafe(previewView)
+                previewView = null
+            }
         }
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#131926"), Color.parseColor("#334155"), 14)
+            background = roundedBg(Color.parseColor("#131926"), Color.parseColor("#38BDF8"), 14)
             setPadding(dp(12), dp(12), dp(12), dp(12))
+            isClickable = true
         }
 
         val headerRow = LinearLayout(this).apply {
@@ -930,10 +972,11 @@ class FloatingSearchService : Service() {
             ellipsize = TextUtils.TruncateAt.END
         }
         val closeBtn = Button(this).apply {
-            text = "关闭"
+            text = "关闭 ✕"
             textSize = 13f
             setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#334155"), 0, 8)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = roundedBg(Color.parseColor("#EA580C"), Color.parseColor("#FB923C"), 8)
             setOnClickListener {
                 removeViewSafe(previewView)
                 previewView = null
@@ -969,12 +1012,12 @@ class FloatingSearchService : Service() {
 
         val descTv = TextView(this).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(Color.parseColor("#E2E8F0"))
             maxLines = 3
         }
         card.addView(descTv)
 
-        // Prev / Select / Next row
+        // Prev / Select / Next row (High-Contrast)
         val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, dp(8))
@@ -983,42 +1026,45 @@ class FloatingSearchService : Service() {
             text = "◀ 上一张"
             textSize = 13f
             setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#1E293B"), 0, 8)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = roundedBg(Color.parseColor("#1D4ED8"), Color.parseColor("#60A5FA"), 8)
         }
         val selBtn = Button(this).apply {
             textSize = 13f
             setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#1E293B"), 0, 8)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = roundedBg(Color.parseColor("#B45309"), Color.parseColor("#FBBF24"), 8)
         }
         val nextBtn = Button(this).apply {
             text = "下一张 ▶"
             textSize = 13f
             setTextColor(Color.WHITE)
-            background = roundedBg(Color.parseColor("#1E293B"), 0, 8)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = roundedBg(Color.parseColor("#1D4ED8"), Color.parseColor("#60A5FA"), 8)
         }
-        navRow.addView(prevBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) })
-        navRow.addView(selBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) })
-        navRow.addView(nextBtn, LinearLayout.LayoutParams(0, dp(40), 1f))
+        navRow.addView(prevBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
+        navRow.addView(selBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
+        navRow.addView(nextBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
         card.addView(navRow)
 
-        // Dual zero-risk send buttons
+        // Dual zero-risk send buttons (Bright Sky Blue + Official WeChat Green #07C160)
         val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val bubbleSendBtn = Button(this).apply {
-            text = "⚡ 存最新(微信+气泡发)"
+            text = "⚡ 存最新(微信+气泡)"
             textSize = 13f
-            setTextColor(Color.parseColor("#082F49"))
+            setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#38BDF8"), 0, 10)
+            background = roundedBg(Color.parseColor("#0284C7"), Color.parseColor("#7DD3FC"), 10)
         }
         val wxShareBtn = Button(this).apply {
             text = "📤 发给微信好友"
-            textSize = 13f
-            setTextColor(Color.parseColor("#082F49"))
+            textSize = 14f
+            setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#10B981"), 0, 10)
+            background = roundedBg(Color.parseColor("#07C160"), Color.parseColor("#4ADE80"), 10)
         }
-        actionRow.addView(bubbleSendBtn, LinearLayout.LayoutParams(0, dp(48), 1f).apply { rightMargin = dp(8) })
-        actionRow.addView(wxShareBtn, LinearLayout.LayoutParams(0, dp(48), 1f))
+        actionRow.addView(bubbleSendBtn, LinearLayout.LayoutParams(0, dp(50), 1f).apply { rightMargin = dp(8) })
+        actionRow.addView(wxShareBtn, LinearLayout.LayoutParams(0, dp(50), 1f))
         card.addView(actionRow)
 
         fun bindCurrent() {
@@ -1028,6 +1074,11 @@ class FloatingSearchService : Service() {
             descTv.text = "${item.summary}\n${item.parts.joinToString("·")}  ${item.color}  ${item.width}×${item.height}".trim()
             val isSel = selectedMap.containsKey(item.id)
             selBtn.text = if (isSel) "✅ 已勾选(${selectedMap.size})" else "☐ 勾选多发"
+            selBtn.background = roundedBg(
+                if (isSel) Color.parseColor("#07C160") else Color.parseColor("#B45309"),
+                if (isSel) Color.parseColor("#4ADE80") else Color.parseColor("#FBBF24"),
+                8
+            )
 
             // Show cached thumb immediately while HD preview loads
             imgView.setImageBitmap(ApiClient.getCachedBitmap("t_${item.id}"))
@@ -1077,6 +1128,7 @@ class FloatingSearchService : Service() {
         )
         previewView = overlay
         wm.addView(overlay, lp)
+        overlay.requestFocus()
         bindCurrent()
     }
 
