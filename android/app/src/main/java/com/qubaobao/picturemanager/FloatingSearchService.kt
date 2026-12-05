@@ -86,6 +86,10 @@ class FloatingSearchService : Service() {
         private val onBackTriggered: () -> Unit,
     ) : FrameLayout(ctx) {
         private var backCallbackObj: Any? = null
+        private var edgeTracking: Int = 0 // 0 = none, 1 = left edge, 2 = right edge
+        private var edgeDownRawX: Float = 0f
+        private var edgeDownRawY: Float = 0f
+        private var edgeConsumed: Boolean = false
 
         init {
             isFocusable = true
@@ -120,6 +124,53 @@ class FloatingSearchService : Service() {
                 backCallbackObj = null
             }
             super.onDetachedFromWindow()
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            // Handle raw edge-back swipes penetrated by Launcher on HyperOS / MIUI Desktop
+            // (where GestureStubView disables system back and passes the raw swipe into our overlay!)
+            val edgeSlop = dp(28).toFloat()
+            val screenW = resources.displayMetrics.widthPixels.toFloat()
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    edgeDownRawX = ev.rawX
+                    edgeDownRawY = ev.rawY
+                    edgeConsumed = false
+                    edgeTracking = when {
+                        ev.rawX <= edgeSlop -> 1
+                        ev.rawX >= screenW - edgeSlop -> 2
+                        else -> 0
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (edgeTracking != 0 && !edgeConsumed) {
+                        val dx = ev.rawX - edgeDownRawX
+                        val dy = ev.rawY - edgeDownRawY
+                        val inward = if (edgeTracking == 1) dx else -dx
+                        if (abs(dy) > dp(24) && abs(dy) > abs(dx)) {
+                            edgeTracking = 0
+                        } else if (inward > dp(52) && inward > abs(dy) * 1.4f) {
+                            edgeConsumed = true
+                            edgeTracking = 0
+                            val cancelEv = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                            try {
+                                super.dispatchTouchEvent(cancelEv)
+                            } finally {
+                                cancelEv.recycle()
+                            }
+                            onBackTriggered()
+                            return true
+                        }
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val wasConsumed = edgeConsumed
+                    edgeTracking = 0
+                    edgeConsumed = false
+                    if (wasConsumed) return true
+                }
+            }
+            return super.dispatchTouchEvent(ev)
         }
 
         override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -825,9 +876,10 @@ class FloatingSearchService : Service() {
         fun getFullHeightPx(): Int {
             val ch = container.height
             return if (ch > halfHeightPx) {
-                (ch - dp(6)).coerceAtLeast(halfHeightPx)
+                // Leave 34dp below status bar so dragging handle down never pulls the system notification shade
+                (ch - dp(34)).coerceAtLeast(halfHeightPx)
             } else {
-                (dm.heightPixels * 0.92f).toInt()
+                (dm.heightPixels * 0.88f).toInt()
             }
         }
 

@@ -387,9 +387,12 @@ const server = http.createServer(async (req, res) => {
         matched.sort((a, b) => b.score - a.score || (b.item.cap || '').localeCompare(a.item.cap || ''));
       }
 
-      const suggestedQuery = parsed
-        ? parsed.concepts.map((c) => c.canonical.split('/')[0]).join(' ')
-        : '';
+      const rawSuggestedTerms = parsed
+        ? parsed.concepts.map((c) => c.canonical.split('/')[0])
+        : [];
+      const suggestedQuery = rawSuggestedTerms
+        .filter((t, i) => !rawSuggestedTerms.some((other, j) => j !== i && other.length > t.length && other.includes(t)))
+        .join(' ');
 
       const page = matched.slice(offset, offset + limit).map(({ item, score, reasons }) => {
         const isPriv = item.scope === 'private_family';
