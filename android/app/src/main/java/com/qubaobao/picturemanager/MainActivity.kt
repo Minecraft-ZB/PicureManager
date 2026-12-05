@@ -379,12 +379,35 @@ class MainActivity : AppCompatActivity() {
             10
         )
 
-        val hasWatcher = WeChatInputWatcherService.isConnected || WeChatInputWatcherService.isEnabledInSettings(this)
-        watcherBtn.text = if (hasWatcher) "✅ 3. 微信边打字边出图（只读感应）已开启" else "✨ 3. 点此开启「微信边打字边出图」（推荐）"
+        val watcherConnected = WeChatInputWatcherService.isConnected
+        val watcherEnabled = WeChatInputWatcherService.isEnabledInSettings(this)
+        watcherBtn.text = when {
+            watcherConnected -> {
+                val recentNote = if (WeChatInputWatcherService.lastInputTimeMs > 0L) {
+                    val sec = ((System.currentTimeMillis() - WeChatInputWatcherService.lastInputTimeMs) / 1000L).coerceAtLeast(0L)
+                    "（已连通 · ${sec}秒前感应）"
+                } else "（已连通运行中）"
+                "✅ 3. 微信边打字边出图$recentNote"
+            }
+            watcherEnabled -> "⚠️ 3. 微信感应升级后被系统断开 · 点此关了重开即恢复"
+            else -> "✨ 3. 点此开启「微信边打字边出图」（推荐）"
+        }
         watcherBtn.background = clickableBg(
-            if (hasWatcher) Color.parseColor("#064E3B") else Color.parseColor("#1E3A5F"),
-            if (hasWatcher) Color.parseColor("#047857") else Color.parseColor("#1D4ED8"),
-            if (hasWatcher) Color.parseColor("#10B981") else Color.parseColor("#38BDF8"),
+            when {
+                watcherConnected -> Color.parseColor("#064E3B")
+                watcherEnabled -> Color.parseColor("#92400E")
+                else -> Color.parseColor("#1E3A5F")
+            },
+            when {
+                watcherConnected -> Color.parseColor("#047857")
+                watcherEnabled -> Color.parseColor("#B45309")
+                else -> Color.parseColor("#1D4ED8")
+            },
+            when {
+                watcherConnected -> Color.parseColor("#10B981")
+                watcherEnabled -> Color.parseColor("#F59E0B")
+                else -> Color.parseColor("#38BDF8")
+            },
             10
         )
 

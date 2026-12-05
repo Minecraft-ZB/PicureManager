@@ -234,6 +234,9 @@ class FloatingSearchService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        WeChatInputWatcherService.listener = { rawText ->
+            onWeChatTextChanged(rawText)
+        }
         return START_STICKY
     }
 
@@ -551,7 +554,9 @@ class FloatingSearchService : Service() {
                 mainHandler.post {
                     if (!isRunning) return@post
                     val now = System.currentTimeMillis()
-                    if (res.suggestedQuery == dismissedAutoQuery && now - dismissedAutoTimeMs < AUTO_SUGGEST_TTL_MS) {
+                    // Only drop an in-flight race response right after tapping Clear (3s),
+                    // never block freshly re-typing the same keyword in WeChat moments later!
+                    if (res.suggestedQuery == dismissedAutoQuery && now - dismissedAutoTimeMs < 3_000L) {
                         return@post
                     }
                     lastAutoQuery = res.suggestedQuery
