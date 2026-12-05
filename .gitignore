@@ -1,0 +1,55 @@
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+id_ed25519*
+rclone.conf
+*.jks
+*.keystore
+
+# Personal / local-only operational notes, IPs, inventory & sync scripts (keep out of public Git)
+NEXT.md
+docs/INFRASTRUCTURE.md
+docs/SOURCE_INVENTORY.md
+docs/REQUIREMENTS_DRAFT.md
+docs/BLUEPRINT_V1.md
+data/
+scripts/sync_*
+scripts/pilot_*
+scripts/stage2_*
+scripts/build_pilot_report.mjs
+scripts/gcp_tag_pilot.py
+scripts/gcp_run_wave.sh
+infra/postgres/backup.sh
+
+# Raw media & local caches / outputs (keep 9GB+ originals & build outputs out of Git)
+raw_media/
+thumbnails/
+cache/
+output/
+*.jpg
+*.jpeg
+*.png
+*.webp
+*.mp4
+*.mov
+
+# Android build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+
+# Python / Node / OS artifacts
+.venv/
+__pycache__/
+*.pyc
+node_modules/
+dist/
+build/
+.DS_Store
+Thumbs.db

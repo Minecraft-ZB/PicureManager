@@ -1,0 +1,16 @@
+﻿services:
+  wechat-gateway:
+    build: .
+    container_name: qubaobao-wechat-gateway
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - /lhcos-data/samples:/data/samples:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8090/health').read()"]
+      interval: 15s
+      timeout: 5s
+      retries: 3

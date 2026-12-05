@@ -1,0 +1,18 @@
+services:
+  picture-api:
+    build: .
+    container_name: qubaobao-picture-api
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "80:8088"
+    volumes:
+      - /opt/apps/picture-api/media/samples:/data/samples:ro
+      - /opt/apps/picture-api/media/private-media:/data/private-media:ro
+      - /opt/apps/picture-api/catalog:/data/catalog:ro
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8088/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3

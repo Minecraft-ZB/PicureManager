@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+<title>取宝宝样品图库 · 内部极速搜图验收</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #131926; --panel2: #1a2234; --border: #263147;
+    --text: #e6edf7; --muted: #94a3b8; --accent: #38bdf8; --ok: #10b981; --priv: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); }
+  .topbar {
+    position:sticky; top:0; z-index:30; background:rgba(11,15,23,0.95); backdrop-filter:blur(10px);
+    border-bottom:1px solid var(--border); padding:10px 14px;
+  }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .search-wrap { flex:1; min-width:200px; position:relative; }
+  input[type="search"] {
+    width:100%; padding:11px 36px 11px 14px; border-radius:10px; border:1px solid #334155;
+    background:#151d2e; color:#fff; font-size:15px; outline:none;
+  }
+  input[type="search"]:focus { border-color:var(--accent); }
+  .clear-btn {
+    position:absolute; right:8px; top:50%; transform:translateY(-50%); background:transparent;
+    border:0; color:#94a3b8; font-size:18px; cursor:pointer; display:none; padding:4px 6px;
+  }
+  .priv-btn {
+    padding:9px 12px; border-radius:10px; border:1px solid #334155; background:#151d2e;
+    color:#cbd5e1; font-size:13px; font-weight:600; cursor:pointer; white-space:nowrap;
+  }
+  .priv-btn.on { background:rgba(239,68,68,0.2); border-color:#ef4444; color:#fca5a5; }
+  .chips { display:flex; gap:6px; overflow-x:auto; padding:8px 0 2px; scrollbar-width:none; }
+  .chips::-webkit-scrollbar { display:none; }
+  .chip {
+    flex:0 0 auto; padding:5px 11px; border-radius:999px; font-size:12px; cursor:pointer;
+    background:#172033; color:#cbd5e1; border:1px solid #263653; user-select:none;
+  }
+  .chip:hover { border-color:var(--accent); color:#fff; }
+  .intent-bar { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-top:6px; font-size:12px; color:var(--muted); }
+  .intent-pill { padding:2px 8px; border-radius:6px; background:rgba(16,185,129,0.16); color:#6ee7b7; border:1px solid rgba(16,185,129,0.35); }
+  .status-line { padding:8px 14px; font-size:12px; color:var(--muted); display:flex; justify-content:space-between; }
+  .grid {
+    display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:10px; padding:0 12px 40px;
+  }
+  @media (min-width:768px) { .grid { grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:14px; padding:0 20px 60px; } }
+  .card {
+    background:var(--panel); border:1px solid var(--border); border-radius:10px; overflow:hidden;
+    cursor:pointer; display:flex; flex-direction:column; transition:transform .12s;
+  }
+  .card:active { transform:scale(0.98); }
+  .card.priv { border-color:rgba(239,68,68,0.7); }
+  .thumb { position:relative; aspect-ratio:4/3; background:#05080f; display:flex; align-items:center; justify-content:center; overflow:hidden; }
+  .thumb img { width:100%; height:100%; object-fit:cover; }
+  .priv-tag {
+    position:absolute; top:6px; right:6px; background:#ef4444; color:#fff; font-size:11px;
+    font-weight:700; padding:2px 7px; border-radius:5px; box-shadow:0 2px 6px rgba(0,0,0,.4);
+  }
+  .part-tag {
+    position:absolute; bottom:6px; left:6px; background:rgba(15,23,42,.82); color:#7dd3fc;
+    font-size:10px; padding:2px 6px; border-radius:4px;
+  }
+  .info { padding:8px 10px; font-size:12px; }
+  .title { font-weight:700; color:#fff; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .desc { color:#94a3b8; font-size:11px; margin-top:2px; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+  .load-more {
+    display:block; margin:16px auto 40px; padding:10px 26px; border-radius:10px;
+    background:#1e293b; color:#fff; border:1px solid #334155; font-size:14px; cursor:pointer;
+  }
+  .modal {
+    display:none; position:fixed; inset:0; z-index:99; background:rgba(0,0,0,0.9);
+    align-items:center; justify-content:center; padding:14px;
+  }
+  .modal.open { display:flex; }
+  .modal-card {
+    max-width:860px; width:100%; max-height:94vh; overflow:auto;
+    background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:14px;
+  }
+  .modal-card img { max-width:100%; max-height:68vh; display:block; margin:0 auto 12px; border-radius:8px; background:#000; }
+  .modal-actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; }
+  .btn { padding:9px 14px; border-radius:8px; border:0; font-size:13px; font-weight:700; cursor:pointer; text-decoration:none; display:inline-block; }
+  .btn-primary { background:#38bdf8; color:#082f49; }
+  .btn-ghost { background:#263147; color:#fff; }
+</style>
+</head>
+<body>
+<div class="topbar">
+  <div class="row">
+    <div class="search-wrap">
+      <input type="search" id="q" placeholder="语音/打字搜图（支持谐音与无空格混输：裤里难满锁里、大鸡63前杠...）" />
+      <button class="clear-btn" id="clearBtn" onclick="setQ('')">×</button>
+    </div>
+    <button class="priv-btn" id="privBtn" onclick="togglePriv()">私密：已隐藏</button>
+  </div>
+  <div class="chips" id="quickChips">
+    <span class="chip" onclick="setQ('库里南')">库里南</span>
+    <span class="chip" onclick="setQ('大G')">大G / G63</span>
+    <span class="chip" onclick="setQ('帕拉梅拉')">帕拉梅拉</span>
+    <span class="chip" onclick="setQ('Urus')">Urus</span>
+    <span class="chip" onclick="setQ('揽胜')">揽胜</span>
+    <span class="chip" onclick="setQ('卫士')">卫士</span>
+    <span class="chip" onclick="setQ('赛那')">赛那 / LM</span>
+    <span class="chip" onclick="setQ('坦克700')">坦克700</span>
+    <span class="chip" onclick="setQ('Mansory')">Mansory</span>
+    <span class="chip" onclick="setQ('前杠')">前杠</span>
+    <span class="chip" onclick="setQ('轮毂')">轮毂</span>
+    <span class="chip" onclick="setQ('碳纤维散件')">碳纤维散件</span>
+  </div>
+  <div class="intent-bar" id="intentBar"></div>
+</div>
+
+<div class="status-line">
+  <span id="statLeft">正在加载图库...</span>
+  <span id="statRight"></span>
+</div>
+
+<div class="grid" id="grid"></div>
+<button class="load-more" id="moreBtn" style="display:none" onclick="loadMore()">加载更多</button>
+
+<div class="modal" id="modal">
+  <div class="modal-card" id="modalBody"></div>
+</div>
+
+<script>
+let curQ = '';
+let scopeMode = 'sample'; // 'sample' | 'all' | 'private'
+let curOffset = 0;
+let curTotal = 0;
+let curItems = [];
+let timer = null;
+
+const qEl = document.getElementById('q');
+const clearBtn = document.getElementById('clearBtn');
+const privBtn = document.getElementById('privBtn');
+const intentBar = document.getElementById('intentBar');
+const grid = document.getElementById('grid');
+const moreBtn = document.getElementById('moreBtn');
+const statLeft = document.getElementById('statLeft');
+const statRight = document.getElementById('statRight');
+const modal = document.getElementById('modal');
+const modalBody = document.getElementById('modalBody');
+
+function esc(s) { return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+
+window.setQ = function(val) {
+  qEl.value = val;
+  curQ = val;
+  clearBtn.style.display = val ? 'block' : 'none';
+  doSearch(true);
+};
+
+window.togglePriv = function() {
+  if (scopeMode === 'sample') {
+    scopeMode = 'all';
+    privBtn.classList.add('on');
+    privBtn.textContent = '含私密（防误发）';
+  } else if (scopeMode === 'all') {
+    scopeMode = 'private';
+    privBtn.classList.add('on');
+    privBtn.textContent = '仅看私密相册';
+  } else {
+    scopeMode = 'sample';
+    privBtn.classList.remove('on');
+    privBtn.textContent = '私密：已隐藏';
+  }
+  doSearch(true);
+};
+
+async function doSearch(reset) {
+  try {
+    if (reset) { curOffset = 0; curItems = []; }
+    const params = new URLSearchParams({ q: curQ, scope: scopeMode, limit: '60', offset: String(curOffset) });
+    const r = await fetch('/api/search?' + params.toString());
+    if (r.status === 401) { location.href = '/login'; return; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    curTotal = data.total;
+    curItems = reset ? data.items : curItems.concat(data.items);
+    curOffset = curItems.length;
+
+    if (data.parsed_notes.length || data.residuals.length) {
+      intentBar.innerHTML = '<span>理解：</span>' +
+        data.parsed_notes.map(n => '<span class="intent-pill">' + esc(n) + '</span>').join('') +
+        data.residuals.map(n => '<span class="chip" style="padding:2px 8px">' + esc(n) + '</span>').join('');
+    } else {
+      intentBar.innerHTML = '';
+    }
+
+    statLeft.textContent = '命中 ' + curTotal + ' 张（已加载 ' + curItems.length + ' 张）';
+    statRight.textContent = data.latency_ms + ' ms';
+    moreBtn.style.display = curItems.length < curTotal ? 'block' : 'none';
+    renderGrid();
+  } catch (err) {
+    statLeft.textContent = '加载失败：' + (err && err.message ? err.message : String(err));
+  }
+}
+
+window.loadMore = () => doSearch(false);
+
+function renderGrid() {
+  grid.innerHTML = curItems.map((x, i) => {
+    const title = x.is_private
+      ? ('[私密] ' + (x.folder || '家庭') + ' ' + (x.cap || ''))
+      : ([x.brand, x.model, x.kit].filter(Boolean).join(' · ') || '改装样品');
+    return `
+      <div class="card ${x.is_private ? 'priv' : ''}" onclick="openPreview(${i})">
+        <div class="thumb">
+          <img loading="lazy" src="${x.thumb_url}" alt="" />
+          ${x.is_private ? '<span class="priv-tag">私密 · 勿发客户</span>' : ''}
+          ${!x.is_private && x.standalone ? '<span class="part-tag">散件</span>' : ''}
+        </div>
+        <div class="info">
+          <div class="title">${esc(title)}</div>
+          <div class="desc">${esc(x.summary)}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+window.openPreview = function(idx) {
+  const x = curItems[idx];
+  if (!x) return;
+  const heading = x.is_private
+    ? ('⚠️ 私密照片 · ' + (x.folder || '') + ' (' + (x.cap || '') + ')')
+    : ([x.brand, x.model, x.year, x.kit].filter(Boolean).join(' · ') || '汽车改装样品');
+  modalBody.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <strong style="font-size:15px;color:${x.is_private ? '#fca5a5' : '#fff'}">${esc(heading)}</strong>
+      <button class="btn btn-ghost" onclick="modal.classList.remove('open')">关闭</button>
+    </div>
+    <img src="${x.preview_url}" />
+    <div style="font-size:13px;color:#cbd5e1;line-height:1.6">
+      <div><strong>描述：</strong>${esc(x.summary)}</div>
+      <div><strong>标签：</strong>${esc((x.parts || []).join('、') || '—')} ${x.color ? ' ｜ 颜色：' + esc(x.color) : ''}</div>
+      <div style="color:#94a3b8;font-size:12px">分辨率：${x.w}×${x.h} ｜ 时间：${esc(x.cap || '—')} ｜ ID：${x.id}</div>
+    </div>
+    <div class="modal-actions">
+      <a class="btn btn-primary" href="${x.preview_url}" download="${x.id}.jpg">保存高清图</a>
+    </div>
+  `;
+  modal.classList.add('open');
+};
+
+modal.addEventListener('click', (e) => { if (e.target === modal) modal.classList.remove('open'); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') modal.classList.remove('open'); });
+qEl.addEventListener('input', () => {
+  curQ = qEl.value;
+  clearBtn.style.display = curQ ? 'block' : 'none';
+  clearTimeout(timer);
+  timer = setTimeout(() => doSearch(true), 120);
+});
+
+fetch('/api/stats').then(r => r.ok ? r.json() : null).then(st => {
+  if (st && st.can_access_private === false) {
+    privBtn.style.display = 'none';
+    scopeMode = 'sample';
+  }
+}).catch(() => {});
+
+doSearch(true);
+</script>
+</body>
+</html>

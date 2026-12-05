@@ -1,0 +1,122 @@
+name: Build Android APK & Verify Server
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish APK to GitHub Releases'
+        required: false
+        default: 'true'
+        type: boolean
+      release_tag:
+        description: 'Release tag (e.g. v0.1.0-mvp)'
+        required: false
+        default: 'v0.1.0-mvp'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify-server-and-search:
+    name: Verify Search Engine & API Syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Check server.mjs & index.html inline JS syntax
+        run: |
+          node --check services/picture-api/server.mjs
+          node --check src/search/fuzzy_search.mjs
+          node -e "
+            const fs = require('node:fs');
+            const html = fs.readFileSync('services/picture-api/public/index.html', 'utf8');
+            const m = html.match(/<script>([\s\S]*?)<\/script>/);
+            if (!m) throw new Error('Missing inline script');
+            new Function(m[1]);
+            console.log('index.html inline JS syntax OK');
+          "
+      - name: Run homophone & mixed-script search regression tests
+        run: |
+          node --input-type=module -e "
+            import { parseQuery } from './src/search/fuzzy_search.mjs';
+            const checks = [
+              ['苦力兰满锁里', ['cullinan', 'mansory']],
+              ['库里南mansory前杠', ['cullinan', 'mansory', 'front_bumper']],
+              ['大鸡63机盖', ['g_class', 'hood']],
+              ['塞纳改lm', ['sienna', 'lm']],
+              ['971topcar', ['panamera', 'topcar']],
+              ['轮古', ['wheel']],
+              ['做椅', ['interior']],
+            ];
+            for (const [q, expected] of checks) {
+              const p = parseQuery(q);
+              const ids = p.concepts.map(c => c.id);
+              for (const need of expected) {
+                if (!ids.includes(need)) {
+                  throw new Error('Query failed: ' + q + ' expected ' + need + ' got ' + JSON.stringify(ids));
+                }
+              }
+            }
+            console.log('All ' + checks.length + ' fuzzy search checks passed!');
+          "
+
+  build-android-apk:
+    name: Build Android Floating Search APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Accept Android SDK Licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+
+      - name: Build Debug APK
+        working-directory: android
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Rename APK Artifact
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/PictureManager-Android-debug.apk
+          ls -lh dist/PictureManager-Android-debug.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PictureManager-Android-APK
+          path: dist/PictureManager-Android-debug.apk
+          retention-days: 90
+
+      - name: Create GitHub Release (on tag push or manual release)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: PictureManager Android ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          body: |
+            ### PictureManager 安卓微信贴边悬浮搜图助手
+
+            - **下载安装**：直接下载下方 `PictureManager-Android-debug.apk` 安装到安卓手机。
+            - **首次配置**：打开 App 填写自己的图库服务地址（如 `http://your-server`）与访问口令，开启「悬浮窗」与「麦克风」权限后点击启动即可。
+            - **核心特性**：
+              - 微信聊天界面右侧贴边悬浮小球，不替换日常输入法；
+              - 支持语音说话、谐音纠错、中英数无空格混输、热门分类快捷标签；
+              - 双通道 0 封号风控发图（单张存最新相册触发微信 `+` 气泡直发；1～9 张走微信官方原生多图分享）；
+              - 默认隐藏私密分区 + 双口令角色隔离（外部分享/客服口令自动隐藏私密开关并服务端硬锁拒绝访问）。
+          files: dist/PictureManager-Android-debug.apk
