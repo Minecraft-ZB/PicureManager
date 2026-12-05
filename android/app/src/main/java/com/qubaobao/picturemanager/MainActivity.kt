@@ -1,6 +1,8 @@
 package com.qubaobao.picturemanager
 
 import android.Manifest
+import android.app.AppOpsManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -9,6 +11,7 @@ import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.provider.Settings
 import android.text.InputType
 import android.widget.Button
@@ -36,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayBtn: Button
     private lateinit var micBtn: Button
     private lateinit var watcherBtn: Button
+    private lateinit var bgPopupBtn: Button
     private lateinit var toggleServiceBtn: Button
     private lateinit var updateBannerBtn: Button
     private lateinit var checkUpdateBtn: Button
@@ -244,6 +248,12 @@ class MainActivity : AppCompatActivity() {
                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
         }
+        bgPopupBtn = Button(this).apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            visibility = android.view.View.GONE
+            setOnClickListener { openMiuiPermissionSettings() }
+        }
         toggleServiceBtn = Button(this).apply {
             textSize = 16f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -258,6 +268,7 @@ class MainActivity : AppCompatActivity() {
         permCard.addView(overlayBtn, lpBtn)
         permCard.addView(micBtn, lpBtn)
         permCard.addView(watcherBtn, lpBtn)
+        permCard.addView(bgPopupBtn, lpBtn)
         permCard.addView(toggleServiceBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             dp(54)
@@ -359,6 +370,52 @@ class MainActivity : AppCompatActivity() {
         return ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
     }
 
+    private fun isXiaomiDevice(): Boolean {
+        val m = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase(Locale.US)
+        return m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")
+    }
+
+    private fun isMiuiBgStartAllowed(): Boolean {
+        return try {
+            val ops = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            val method = ops.javaClass.getMethod(
+                "checkOpNoThrow",
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java
+            )
+            val result = method.invoke(ops, 10021, Process.myUid(), packageName) as Int
+            result == AppOpsManager.MODE_ALLOWED
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun openMiuiPermissionSettings() {
+        Toast.makeText(
+            this,
+            "请在权限列表中把「后台弹出界面」设为“始终允许”，开完后蓝色“转发微信”即可直跳微信选人页",
+            Toast.LENGTH_LONG
+        ).show()
+        try {
+            val miuiIntent = Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                setClassName(
+                    "com.miui.securitycenter",
+                    "com.miui.permcenter.permissions.PermissionsEditorActivity"
+                )
+                putExtra("extra_pkgname", packageName)
+            }
+            startActivity(miuiIntent)
+        } catch (_: Exception) {
+            startActivity(
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            )
+        }
+    }
+
     private fun refreshPermissionBadges() {
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasMic = hasMicPermission()
@@ -410,6 +467,20 @@ class MainActivity : AppCompatActivity() {
             },
             10
         )
+
+        if (isXiaomiDevice()) {
+            bgPopupBtn.visibility = android.view.View.VISIBLE
+            val hasBgPopup = isMiuiBgStartAllowed()
+            bgPopupBtn.text = if (hasBgPopup) "✅ 4. 小米「后台弹出界面」已开启（转发直达）" else "⚠️ 4. 开启小米「后台弹出界面」（转发微信必需）"
+            bgPopupBtn.background = clickableBg(
+                if (hasBgPopup) Color.parseColor("#064E3B") else Color.parseColor("#92400E"),
+                if (hasBgPopup) Color.parseColor("#047857") else Color.parseColor("#B45309"),
+                if (hasBgPopup) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"),
+                10
+            )
+        } else {
+            bgPopupBtn.visibility = android.view.View.GONE
+        }
 
         val running = FloatingSearchService.isRunning
         toggleServiceBtn.text = if (running) "🛑 关闭微信贴边悬浮搜图球" else "🚀 开启微信贴边悬浮搜图球"

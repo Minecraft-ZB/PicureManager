@@ -1303,12 +1303,12 @@ class FloatingSearchService : Service() {
             background = clickableBg(Color.parseColor("#10B981"), Color.parseColor("#059669"), Color.parseColor("#6EE7B7"), 8)
             visibility = View.GONE
             setOnClickListener {
-                collapsePanel(immediate = true)
                 val intent = Intent(this@FloatingSearchService, MainActivity::class.java).apply {
                     putExtra(MainActivity.EXTRA_AUTO_UPDATE, true)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 }
                 startActivity(intent)
+                mainHandler.postDelayed({ collapsePanel(immediate = true) }, 120)
             }
         }
         updatePillBtn = updPill
@@ -2324,9 +2324,9 @@ class FloatingSearchService : Service() {
             val file = ApiClient.ensureDiskFile(this, url, tok, item.previewUrl, "share/p_${item.id}.jpg")
             mainHandler.post {
                 if (file != null) {
-                    collapsePanel(immediate = true)
                     prepareContactPasteHelperIfKnown()
                     WeChatSender.shareImagesToWeChat(this, listOf(file))
+                    mainHandler.postDelayed({ collapsePanel(immediate = true) }, 120)
                 } else {
                     Toast.makeText(this, "图片下载失败", Toast.LENGTH_SHORT).show()
                 }
@@ -2388,9 +2388,9 @@ class FloatingSearchService : Service() {
                     selectedMap.clear()
                     updateMultiBarUi()
                     adapter?.notifyDataSetChanged()
-                    collapsePanel(immediate = true)
                     prepareContactPasteHelperIfKnown()
                     WeChatSender.shareImagesToWeChat(this, files)
+                    mainHandler.postDelayed({ collapsePanel(immediate = true) }, 120)
                 } else {
                     Toast.makeText(this, "高清图下载失败", Toast.LENGTH_SHORT).show()
                 }
