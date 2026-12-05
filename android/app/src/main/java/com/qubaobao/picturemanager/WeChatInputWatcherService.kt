@@ -2,6 +2,7 @@ package com.qubaobao.picturemanager
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
+import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -15,6 +16,8 @@ import android.view.accessibility.AccessibilityNodeInfo
  *   1. Chat EditText input (typing & keyboard voice dictation, with event.text fallback!)
  *   2. WeChat slide-up "转文字" voice-to-text overlay window (EditText OR TextView preview)
  *   3. Newest unseen text / transcribed voice message bubbles at the bottom of active chat
+ *   4. Current active chat header contact/group title (strictly read-only, helps user paste-search
+ *      or direct-save without scrolling 10,000+ WeChat contacts)
  * NEVER performs any clicks, gestures, text injection, or automated sending (zero WeChat ban risk).
  */
 class WeChatInputWatcherService : AccessibilityService() {
@@ -24,6 +27,7 @@ class WeChatInputWatcherService : AccessibilityService() {
         private val TIME_OR_VOICE_LEN_REGEX = Regex(
             "^(\\d{1,2}:\\d{2}|\\d+[\"”秒']|昨天.*|前天.*|星期.*|\\d{4}年.*|上午.*|下午.*|凌晨.*|晚上.*)$"
         )
+        private val GROUP_COUNT_SUFFIX_REGEX = Regex("\\s*[\\(（]\\d+[\\)）]$")
         private val UI_NOISE_EXACT = setOf(
             "发送", "发送文字", "发送原语音", "原语音", "按住 说话", "按住说话", "松开 结束",
             "松开发送", "松开取消", "松开转文字", "上滑取消", "取消", "滑到这里取消",
@@ -32,6 +36,10 @@ class WeChatInputWatcherService : AccessibilityService() {
             "正在识别", "识别中...", "转文字中...", "转换失败", "转文字失败", "没有听清楚",
             "说话时间太短", "说完了", "轻触编辑", "点击编辑", "点击重听", "语音已转文字",
             "语音输入", "切换语言", "普通话", "粤语", "英语"
+        )
+        private val HEADER_NOISE_EXACT = setOf(
+            "微信", "通讯录", "发现", "我", "返回", "更多", "聊天信息", "对方正在输入...",
+            "对方正在讲话...", "连接中...", "收取中...", "未连接", "搜索", "关闭", "完成"
         )
         private val VOICE_OVERLAY_MARKERS = setOf(
             "发送文字", "发送原语音", "滑到这里转文字", "松开转文字", "转文字",
@@ -51,7 +59,22 @@ class WeChatInputWatcherService : AccessibilityService() {
             private set
 
         @Volatile
+        var lastChatTitle: String = ""
+            private set
+
+        @Volatile
+        var lastChatTitleTimeMs: Long = 0L
+            private set
+
+        @Volatile
         var listener: ((String) -> Unit)? = null
+
+        fun getFreshChatTitle(maxAgeMs: Long = 10 * 60 * 1000L): String {
+            val t = lastChatTitle.trim()
+            if (t.isEmpty()) return ""
+            if (System.currentTimeMillis() - lastChatTitleTimeMs > maxAgeMs) return ""
+            return t
+        }
 
         fun isEnabledInSettings(ctx: Context): Boolean {
             val enabled = Settings.Secure.getString(
@@ -95,7 +118,6 @@ class WeChatInputWatcherService : AccessibilityService() {
                 val text = extractEditText(event)
                 if (text != null) {
                     if (text.isBlank()) {
-                        // User genuinely cleared WeChat's own EditText -> allow fresh re-typing of same text
                         lastEmittedEditText = ""
                     } else {
                         emitCandidate(text, SourceKind.EDIT_TEXT)
@@ -122,7 +144,6 @@ class WeChatInputWatcherService : AccessibilityService() {
         val roots = ArrayList<AccessibilityNodeInfo>(4)
         val seenWinIds = HashSet<Int>()
 
-        // 1. Always inspect rootInActiveWindow first (highest reliability across all Android ROMs)
         val active = try { rootInActiveWindow } catch (_: Exception) { null }
         if (active != null) {
             val pkg = active.packageName?.toString().orEmpty()
@@ -134,7 +155,6 @@ class WeChatInputWatcherService : AccessibilityService() {
             }
         }
 
-        // 2. Also include additional interactive WeChat windows (e.g. slide-up voice-to-text overlay)
         try {
             val winList = windows
             if (!winList.isNullOrEmpty()) {
@@ -160,9 +180,17 @@ class WeChatInputWatcherService : AccessibilityService() {
         val ownedNodes = ArrayList<AccessibilityNodeInfo>(128)
         ownedNodes.addAll(roots)
 
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(360)
+        val screenH = dm.heightPixels.coerceAtLeast(640)
+        val headerMinTop = (screenH * 0.02f).toInt()
+        val headerMaxBottom = (screenH * 0.145f).toInt()
+        val rect = Rect()
+
         try {
             val editTexts = mutableListOf<String>()
             val voiceOverlayTexts = mutableListOf<String>()
+            val headerCandidates = mutableListOf<Pair<Int, String>>() // (topY, text)
             var sawAnyEditTextNode = false
             var hasChatBarMarker = false
             var hasVoiceOverlayMarker = false
@@ -198,8 +226,20 @@ class WeChatInputWatcherService : AccessibilityService() {
                 ) {
                     hasChatBarMarker = true
                 }
-                if (!nowInsideList && cls.contains("TextView", ignoreCase = true) && !node.isPassword && isMeaningfulMessage(txt)) {
-                    voiceOverlayTexts.add(txt)
+                if (!nowInsideList && cls.contains("TextView", ignoreCase = true) && !node.isPassword) {
+                    if (isMeaningfulMessage(txt)) {
+                        voiceOverlayTexts.add(txt)
+                    }
+                    // Capture top app-bar chat contact / group title candidate
+                    if (txt.isNotEmpty() && txt.length <= 40 && isValidChatTitleCandidate(txt)) {
+                        node.getBoundsInScreen(rect)
+                        if (rect.top >= headerMinTop &&
+                            rect.bottom in (rect.top + 16)..headerMaxBottom &&
+                            rect.centerX() in (screenW * 0.12f).toInt()..(screenW * 0.85f).toInt()
+                        ) {
+                            headerCandidates.add(rect.top to txt)
+                        }
+                    }
                 }
 
                 for (i in 0 until node.childCount) {
@@ -211,6 +251,16 @@ class WeChatInputWatcherService : AccessibilityService() {
 
             for (root in roots) {
                 walkWindow(root, 0, false)
+            }
+
+            // Record active chat contact/group title only when truly inside a chat window (hasChatBarMarker)
+            if (hasChatBarMarker && headerCandidates.isNotEmpty()) {
+                val rawTitle = headerCandidates.minByOrNull { it.first }?.second.orEmpty()
+                val cleanedTitle = rawTitle.replace(GROUP_COUNT_SUFFIX_REGEX, "").trim()
+                if (cleanedTitle.isNotEmpty() && cleanedTitle !in HEADER_NOISE_EXACT) {
+                    lastChatTitle = cleanedTitle
+                    lastChatTitleTimeMs = System.currentTimeMillis()
+                }
             }
 
             if (sawAnyEditTextNode && editTexts.isEmpty()) {
@@ -278,6 +328,15 @@ class WeChatInputWatcherService : AccessibilityService() {
         }
     }
 
+    private fun isValidChatTitleCandidate(t: String): Boolean {
+        if (t in HEADER_NOISE_EXACT) return false
+        if (t in UI_NOISE_EXACT) return false
+        if (TIME_OR_VOICE_LEN_REGEX.matches(t)) return false
+        if (t.all { it.isDigit() || it == '%' || it == ':' || it == '+' }) return false
+        if (t.startsWith("微信(") || t.startsWith("微信（")) return false
+        return true
+    }
+
     private fun recycleSafe(node: AccessibilityNodeInfo?) {
         if (node == null) return
         try {
@@ -323,12 +382,6 @@ class WeChatInputWatcherService : AccessibilityService() {
         listener?.invoke(snippet)
     }
 
-    /**
-     * Returns:
-     *   - non-empty String when editable WeChat input has text (prefers node.text, falls back to event.text!)
-     *   - "" when editable WeChat input was genuinely cleared
-     *   - null when the event is not from an editable input box (or is a password field)
-     */
     private fun extractEditText(event: AccessibilityEvent): String? {
         val cls = event.className?.toString().orEmpty()
         var isEditableEvent = cls.contains("EditText", ignoreCase = true)
@@ -351,7 +404,6 @@ class WeChatInputWatcherService : AccessibilityService() {
                 recycleSafe(src)
             }
         }
-        // Critical fallback for WeChat MMEditText where event.source.text is null/empty while event.text carries typed text!
         if (isEditableEvent && !event.isPassword) {
             return event.text?.joinToString("")?.trim().orEmpty()
         }

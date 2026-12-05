@@ -11,8 +11,8 @@ android {
         applicationId = "com.qubaobao.picturemanager"
         minSdk = 26
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.7.2-mvp"
+        versionCode = 10
+        versionName = "0.8.0-mvp"
     }
 
     signingConfigs {

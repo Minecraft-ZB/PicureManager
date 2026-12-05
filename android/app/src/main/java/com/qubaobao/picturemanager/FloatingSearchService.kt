@@ -15,6 +15,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.os.Build
@@ -53,6 +54,8 @@ import android.window.OnBackInvokedDispatcher
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import java.io.File
 import java.util.Locale
@@ -79,10 +82,12 @@ class FloatingSearchService : Service() {
     /**
      * Full-screen overlay root container that reliably intercepts system edge-back
      * gestures on BOTH normal apps AND the Android Home Screen / Launcher
-     * (via Android 13+ OnBackInvokedCallback PRIORITY_OVERLAY + legacy dispatchKeyEvent).
+     * (Android 13+ OnBackInvokedCallback PRIORITY_OVERLAY + legacy KEYCODE_BACK +
+     * raw penetrated edge-swipe fallback for HyperOS/MIUI Desktop).
      */
     private inner class BackAwareFrameLayout(
         ctx: Context,
+        private val edgeSlopDp: Int = 28,
         private val onBackTriggered: () -> Unit,
     ) : FrameLayout(ctx) {
         private var backCallbackObj: Any? = null
@@ -127,9 +132,7 @@ class FloatingSearchService : Service() {
         }
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-            // Handle raw edge-back swipes penetrated by Launcher on HyperOS / MIUI Desktop
-            // (where GestureStubView disables system back and passes the raw swipe into our overlay!)
-            val edgeSlop = dp(28).toFloat()
+            val edgeSlop = dp(edgeSlopDp).toFloat()
             val screenW = resources.displayMetrics.widthPixels.toFloat()
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -189,13 +192,99 @@ class FloatingSearchService : Service() {
     }
 
     /**
-     * Bottom-anchored resizable sheet whose desired height smoothly animates between
-     * half-screen and full-screen, and automatically clamps cleanly above the soft keyboard.
+     * Bottom-anchored resizable sheet:
+     *   1. Smoothly animates desiredHeightPx between Half-Screen and Full-Screen, clamping cleanly above IME.
+     *   2. Intercepts downward pull gestures from ANYWHERE on the sheet once the grid is scrolled to the top,
+     *      allowing effortless 1-finger pull-down-to-close right after opening!
      */
     private inner class ResizableSheetLayout(
         ctx: Context,
         var desiredHeightPx: Int,
     ) : LinearLayout(ctx) {
+        var canChildScrollUp: () -> Boolean = { false }
+        var isExcludedFromPullIntercept: (MotionEvent) -> Boolean = { false }
+        var onPullStart: () -> Unit = {}
+        var onPullMove: (dy: Float) -> Unit = {}
+        var onPullEnd: (vy: Float) -> Unit = {}
+
+        private var downRawX = 0f
+        private var downRawY = 0f
+        private var pullAnchorY = 0f
+        private var pullIntercepting = false
+        private var touchExcluded = false
+        private var pullVt: VelocityTracker? = null
+
+        private fun addRawVelocity(ev: MotionEvent) {
+            val rawEv = MotionEvent.obtain(ev)
+            try {
+                rawEv.setLocation(ev.rawX, ev.rawY)
+                pullVt?.addMovement(rawEv)
+            } finally {
+                rawEv.recycle()
+            }
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX
+                    downRawY = ev.rawY
+                    pullIntercepting = false
+                    touchExcluded = isExcludedFromPullIntercept(ev)
+                    pullVt?.recycle()
+                    pullVt = VelocityTracker.obtain()
+                    addRawVelocity(ev)
+                    return false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    addRawVelocity(ev)
+                    if (!touchExcluded && !pullIntercepting) {
+                        val dx = ev.rawX - downRawX
+                        val dy = ev.rawY - downRawY
+                        // Pull-down takeover when list is already at top!
+                        if (dy > dp(10) && dy > abs(dx) * 1.35f && !canChildScrollUp()) {
+                            pullIntercepting = true
+                            pullAnchorY = ev.rawY
+                            onPullStart()
+                            return true
+                        }
+                    }
+                    return pullIntercepting
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    pullIntercepting = false
+                    pullVt?.recycle()
+                    pullVt = null
+                    return false
+                }
+            }
+            return super.onInterceptTouchEvent(ev)
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            if (!pullIntercepting) {
+                return super.onTouchEvent(ev)
+            }
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> {
+                    addRawVelocity(ev)
+                    onPullMove(ev.rawY - pullAnchorY)
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    addRawVelocity(ev)
+                    pullVt?.computeCurrentVelocity(1000)
+                    val vy = pullVt?.yVelocity ?: 0f
+                    pullVt?.recycle()
+                    pullVt = null
+                    pullIntercepting = false
+                    onPullEnd(vy)
+                    return true
+                }
+            }
+            return true
+        }
+
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val availH = MeasureSpec.getSize(heightMeasureSpec)
             val targetH = if (availH > 0) {
@@ -219,6 +308,8 @@ class FloatingSearchService : Service() {
     private var bubbleView: TextView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var stripView: View? = null
+    private var contactStripView: View? = null
+    private var contactStripHideRunnable: Runnable? = null
 
     private var panelContainer: View? = null
     private var panelDimScrim: View? = null
@@ -239,6 +330,7 @@ class FloatingSearchService : Service() {
     private var intentText: TextView? = null
     private var statusText: TextView? = null
     private var multiBar: LinearLayout? = null
+    private var multiSaveBtn: Button? = null
     private var multiSendBtn: Button? = null
     private var adapter: ThumbAdapter? = null
 
@@ -297,16 +389,19 @@ class FloatingSearchService : Service() {
         searchDebounce?.let { mainHandler.removeCallbacks(it) }
         autoDebounce?.let { mainHandler.removeCallbacks(it) }
         autoHideStripRunnable?.let { mainHandler.removeCallbacks(it) }
+        contactStripHideRunnable?.let { mainHandler.removeCallbacks(it) }
         sheetHeightAnimator?.cancel()
         sheetHeightAnimator = null
         stopVoiceRecognition()
         cancelAndRemoveView(previewContainer)
         cancelAndRemoveView(stripView)
+        cancelAndRemoveView(contactStripView)
         cancelAndRemoveView(panelContainer)
         cancelAndRemoveView(bubbleView)
         previewContainer = null
         previewCardView = null
         stripView = null
+        contactStripView = null
         panelContainer = null
         panelDimScrim = null
         panelSheet = null
@@ -433,6 +528,18 @@ class FloatingSearchService : Service() {
             v.visibility = View.INVISIBLE
             removeViewImmediateSafe(v)
         }
+    }
+
+    private fun isPointInView(v: View, rawX: Float, rawY: Float): Boolean {
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        return rawX >= loc[0] && rawX <= loc[0] + v.width && rawY >= loc[1] && rawY <= loc[1] + v.height
+    }
+
+    private fun shortChatLabel(maxLen: Int = 5): String {
+        val t = WeChatInputWatcherService.getFreshChatTitle()
+        if (t.isBlank()) return ""
+        return if (t.length > maxLen) t.take(maxLen) + "…" else t
     }
 
     private fun setQueryProgrammatically(text: String, markSettled: Boolean = true) {
@@ -605,8 +712,6 @@ class FloatingSearchService : Service() {
                 mainHandler.post {
                     if (!isRunning) return@post
                     val now = System.currentTimeMillis()
-                    // Only drop an in-flight race response right after tapping Clear (3s),
-                    // never block freshly re-typing the same keyword in WeChat moments later!
                     if (res.suggestedQuery == dismissedAutoQuery && now - dismissedAutoTimeMs < 3_000L) {
                         return@post
                     }
@@ -803,6 +908,128 @@ class FloatingSearchService : Service() {
         mainHandler.postDelayed(hideTask, 45_000L)
     }
 
+    // ==================== 1C. Contact Paste-Helper Strip (For 10,000+ WeChat Contacts!) ====================
+
+    private fun dismissContactHelperStrip(animated: Boolean = true) {
+        contactStripHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        val wrapper = contactStripView as? ViewGroup
+        val v = contactStripView ?: return
+        contactStripView = null
+        val content = wrapper?.getChildAt(0) ?: v
+        content.animate().setListener(null).cancel()
+        if (!animated) {
+            v.visibility = View.INVISIBLE
+            removeViewImmediateSafe(v)
+            return
+        }
+        var removed = false
+        fun finishRemove() {
+            if (removed) return
+            removed = true
+            content.alpha = 0f
+            content.visibility = View.INVISIBLE
+            v.visibility = View.INVISIBLE
+            removeViewImmediateSafe(v)
+        }
+        content.animate()
+            .translationY(-dp(72).toFloat())
+            .alpha(0f)
+            .setDuration(150)
+            .setInterpolator(AccelerateInterpolator())
+            .setListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) = finishRemove()
+                override fun onAnimationCancel(animation: Animator) = finishRemove()
+            })
+            .start()
+    }
+
+    /**
+     * Floating top reminder shown when entering WeChat's ShareImgUI contact picker:
+     * displays the exact current chat contact name (already copied to clipboard!) so users with
+     * 10,000+ contacts just tap WeChat's search box and paste once instead of scrolling!
+     */
+    private fun showContactPasteHelperStrip(contactName: String) {
+        if (!isRunning || contactName.isBlank()) return
+        dismissContactHelperStrip(animated = false)
+
+        val wrapper = FrameLayout(this)
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F5064E3B"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(2), Color.parseColor("#34D399"))
+            }
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+            elevation = dp(8).toFloat()
+        }
+
+        val tv = TextView(this).apply {
+            text = "📋 已复制当前对话「$contactName」· 点微信顶部搜索粘贴直达"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val recopyBtn = TextView(this).apply {
+            text = "重复制"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#052E16"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#34D399"), Color.parseColor("#10B981"), 0, 8)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener {
+                WeChatSender.copyTextToClipboard(this@FloatingSearchService, "WeChatContact", contactName)
+                Toast.makeText(this@FloatingSearchService, "已复制「$contactName」", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val closeX = TextView(this).apply {
+            text = " ✕ "
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), 0, 8)
+            setPadding(dp(5), dp(3), dp(5), dp(3))
+            setOnClickListener { dismissContactHelperStrip(animated = true) }
+        }
+
+        bar.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        bar.addView(recopyBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
+        bar.addView(closeX, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        wrapper.addView(bar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = dp(44)
+            width = resources.displayMetrics.widthPixels - dp(20)
+            windowAnimations = 0
+        }
+
+        bar.translationY = -dp(72).toFloat()
+        bar.alpha = 0f
+        contactStripView = wrapper
+        wm.addView(wrapper, lp)
+        bar.animate()
+            .translationY(0f)
+            .alpha(1f)
+            .setDuration(190)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        val hideTask = Runnable { dismissContactHelperStrip(animated = true) }
+        contactStripHideRunnable = hideTask
+        mainHandler.postDelayed(hideTask, 14_000L)
+    }
+
     // ==================== 2. Half-Screen <-> Full-Screen Draggable Bottom Sheet ====================
 
     private fun openPanel(prefillQuery: String? = null) {
@@ -822,6 +1049,7 @@ class FloatingSearchService : Service() {
         isPanelAnimatingOut = false
         isPanelFullScreen = false
         dismissQuickStrip(animated = false)
+        dismissContactHelperStrip(animated = false)
         bubbleView?.let { b ->
             b.animate().setListener(null).cancel()
             b.scaleX = 1f
@@ -850,11 +1078,7 @@ class FloatingSearchService : Service() {
         val dm = resources.displayMetrics
         val halfHeightPx = (dm.heightPixels * 0.62f).toInt()
 
-        // Full-screen transparent overlay host:
-        // 1) Guarantees reliable edge-back gesture on Launcher/Desktop & apps via OnBackInvokedCallback
-        // 2) Animates child sheetCard smoothly without WindowManager root-view flash-back
-        // 3) Supports buttery 60fps drag up to Full-Screen and down to Half-Screen / Close
-        val container = BackAwareFrameLayout(this) { collapsePanel() }
+        val container = BackAwareFrameLayout(this, edgeSlopDp = 28) { collapsePanel() }
 
         val dimScrim = View(this).apply {
             setBackgroundColor(Color.parseColor("#66000000"))
@@ -876,7 +1100,6 @@ class FloatingSearchService : Service() {
         fun getFullHeightPx(): Int {
             val ch = container.height
             return if (ch > halfHeightPx) {
-                // Leave 34dp below status bar so dragging handle down never pulls the system notification shade
                 (ch - dp(34)).coerceAtLeast(halfHeightPx)
             } else {
                 (dm.heightPixels * 0.88f).toInt()
@@ -930,10 +1153,54 @@ class FloatingSearchService : Service() {
             }
         }
 
-        // Shared smooth vertical drag touch handler (works on top handle bar AND header title area!)
+        // Unified sheet drag engine (shared by BOTH top drag handle AND list-top pull-down!)
+        var dragBaseH = halfHeightPx
+        fun applySheetDragMove(dy: Float) {
+            val fullH = getFullHeightPx()
+            val proposedH = dragBaseH - dy.toInt()
+            if (proposedH >= halfHeightPx) {
+                val clampedH = proposedH.coerceIn(halfHeightPx, fullH)
+                sheetCard.translationY = 0f
+                sheetCard.desiredHeightPx = clampedH
+                sheetCard.requestLayout()
+                dimScrim.alpha = 1f
+            } else {
+                if (sheetCard.desiredHeightPx != halfHeightPx) {
+                    sheetCard.desiredHeightPx = halfHeightPx
+                    sheetCard.requestLayout()
+                }
+                val downOffset = (halfHeightPx - proposedH).toFloat().coerceAtLeast(0f)
+                sheetCard.translationY = downOffset
+                dimScrim.alpha = (1f - (downOffset / halfHeightPx.toFloat())).coerceIn(0f, 1f)
+            }
+        }
+
+        fun finishSheetDrag(vy: Float) {
+            val fullH = getFullHeightPx()
+            val curH = sheetCard.desiredHeightPx
+            val downOffset = sheetCard.translationY
+            val midH = (halfHeightPx + fullH) / 2
+
+            val shouldClose = downOffset > dp(68) ||
+                (downOffset > dp(14) && vy > 700f) ||
+                (!isPanelFullScreen && vy > 1100f && curH <= halfHeightPx + dp(12)) ||
+                (isPanelFullScreen && downOffset > dp(32) && vy > 1350f)
+
+            if (shouldClose) {
+                collapsePanel()
+            } else {
+                val shouldExpand = when {
+                    vy < -750f -> true
+                    vy > 750f -> false
+                    !isPanelFullScreen -> curH > halfHeightPx + dp(52)
+                    else -> curH >= fullH - dp(56) && curH >= midH
+                }
+                snapSheetState(shouldExpand, animate = true)
+            }
+        }
+
         fun attachSheetDragTouch(targetView: View, toggleOnTap: Boolean) {
             var downRawY = 0f
-            var startH = halfHeightPx
             var moved = false
             var vt: VelocityTracker? = null
 
@@ -954,7 +1221,7 @@ class FloatingSearchService : Service() {
                         sheetHeightAnimator = null
                         sheetCard.animate().setListener(null).cancel()
                         downRawY = ev.rawY
-                        startH = sheetCard.desiredHeightPx
+                        dragBaseH = sheetCard.desiredHeightPx
                         moved = false
                         vt?.recycle()
                         vt = VelocityTracker.obtain()
@@ -969,23 +1236,7 @@ class FloatingSearchService : Service() {
                             searchInput?.let { hideKeyboard(it) }
                         }
                         if (moved) {
-                            val fullH = getFullHeightPx()
-                            val proposedH = startH - dy.toInt()
-                            if (proposedH >= halfHeightPx) {
-                                val clampedH = proposedH.coerceIn(halfHeightPx, fullH)
-                                sheetCard.translationY = 0f
-                                sheetCard.desiredHeightPx = clampedH
-                                sheetCard.requestLayout()
-                                dimScrim.alpha = 1f
-                            } else {
-                                if (sheetCard.desiredHeightPx != halfHeightPx) {
-                                    sheetCard.desiredHeightPx = halfHeightPx
-                                    sheetCard.requestLayout()
-                                }
-                                val downOffset = (halfHeightPx - proposedH).toFloat().coerceAtLeast(0f)
-                                sheetCard.translationY = downOffset
-                                dimScrim.alpha = (1f - (downOffset / halfHeightPx.toFloat())).coerceIn(0f, 1f)
-                            }
+                            applySheetDragMove(dy)
                         }
                         true
                     }
@@ -1002,28 +1253,7 @@ class FloatingSearchService : Service() {
                             }
                             return@setOnTouchListener true
                         }
-
-                        val fullH = getFullHeightPx()
-                        val curH = sheetCard.desiredHeightPx
-                        val downOffset = sheetCard.translationY
-                        val midH = (halfHeightPx + fullH) / 2
-
-                        val shouldClose = downOffset > dp(72) ||
-                            (downOffset > dp(16) && vy > 750f) ||
-                            (!isPanelFullScreen && vy > 1200f && curH <= halfHeightPx + dp(12)) ||
-                            (isPanelFullScreen && downOffset > dp(36) && vy > 1400f)
-
-                        if (shouldClose) {
-                            collapsePanel()
-                        } else {
-                            val shouldExpand = when {
-                                vy < -750f -> true
-                                vy > 750f -> false
-                                !isPanelFullScreen -> curH > halfHeightPx + dp(52)
-                                else -> curH >= fullH - dp(56) && curH >= midH
-                            }
-                            snapSheetState(shouldExpand, animate = true)
-                        }
+                        finishSheetDrag(vy)
                         moved = false
                         true
                     }
@@ -1032,7 +1262,7 @@ class FloatingSearchService : Service() {
             }
         }
 
-        // Top Drag Handle Bar (drag UP -> Full-Screen, drag DOWN -> Half-Screen / Close, tap -> toggle!)
+        // Top Drag Handle Bar
         val handleWrap = FrameLayout(this).apply {
             setPadding(0, dp(8), 0, dp(10))
         }
@@ -1305,9 +1535,10 @@ class FloatingSearchService : Service() {
         intentText = intentTv
         sheetCard.addView(intentTv)
 
-        // Row 4: 3-Column Fast Thumbnail Grid
+        // Row 4: 3-Column Fast Thumbnail Grid (OVER_SCROLL_NEVER enables seamless list-top pull-down-to-close!)
         val rv = RecyclerView(this).apply {
             layoutManager = GridLayoutManager(this@FloatingSearchService, 3)
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
         val thumbAdapter = ThumbAdapter(
             onItemClick = { idx -> openPreviewModal(idx) },
@@ -1317,7 +1548,29 @@ class FloatingSearchService : Service() {
         rv.adapter = thumbAdapter
         sheetCard.addView(rv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Row 5: Bottom Multi-Select Action Bar
+        // Wire list-top seamless pull-down-to-close into ResizableSheetLayout!
+        sheetCard.canChildScrollUp = { rv.canScrollVertically(-1) }
+        sheetCard.isExcludedFromPullIntercept = { ev ->
+            isPointInView(handleWrap, ev.rawX, ev.rawY) ||
+                isPointInView(statTv, ev.rawX, ev.rawY) ||
+                isPointInView(chipScroll, ev.rawX, ev.rawY)
+        }
+        sheetCard.onPullStart = {
+            sheetHeightAnimator?.cancel()
+            sheetHeightAnimator = null
+            sheetCard.animate().setListener(null).cancel()
+            searchInput?.let { hideKeyboard(it) }
+            dragBaseH = sheetCard.desiredHeightPx
+        }
+        sheetCard.onPullMove = { dy ->
+            // List-top pull only drags downward (never hijacks scrolling thumbnails upward!)
+            applySheetDragMove(dy.coerceAtLeast(0f))
+        }
+        sheetCard.onPullEnd = { vy ->
+            finishSheetDrag(vy)
+        }
+
+        // Row 5: Bottom Multi-Select Action Bar (ZERO 10,000-contact scrolling for batch sends!)
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1325,10 +1578,13 @@ class FloatingSearchService : Service() {
             setPadding(0, dp(6), 0, dp(2))
         }
         val clearSelBtn = Button(this).apply {
-            text = "清空勾选"
-            textSize = 13f
+            text = "清空"
+            textSize = 12.5f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), 0, dp(10), 0)
+            minWidth = 0
+            minimumWidth = 0
             background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), Color.parseColor("#FB923C"), 10)
             setOnClickListener {
                 selectedMap.clear()
@@ -1336,19 +1592,30 @@ class FloatingSearchService : Service() {
                 adapter?.notifyDataSetChanged()
             }
         }
-        val sendMulti = Button(this).apply {
-            text = "发给微信好友（已选 ${selectedMap.size} 张）"
-            textSize = 15f
+        val saveMultiCurrent = Button(this).apply {
+            textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(6), 0, dp(6), 0)
             background = clickableBg(Color.parseColor("#07C160"), Color.parseColor("#059669"), Color.parseColor("#4ADE80"), 10)
+            setOnClickListener { saveSelectedBatchToCurrentChat() }
+        }
+        val sendMulti = Button(this).apply {
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(6), 0, dp(6), 0)
+            background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), Color.parseColor("#7DD3FC"), 10)
             setOnClickListener { shareSelectedBatch() }
         }
+        multiSaveBtn = saveMultiCurrent
         multiSendBtn = sendMulti
-        bottomBar.addView(clearSelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { rightMargin = dp(8) })
+        bottomBar.addView(clearSelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { rightMargin = dp(6) })
+        bottomBar.addView(saveMultiCurrent, LinearLayout.LayoutParams(0, dp(44), 1.08f).apply { rightMargin = dp(6) })
         bottomBar.addView(sendMulti, LinearLayout.LayoutParams(0, dp(44), 1f))
         multiBar = bottomBar
         sheetCard.addView(bottomBar)
+        updateMultiBarUi()
 
         container.addView(sheetCard, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1360,12 +1627,12 @@ class FloatingSearchService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             overlayType(),
-            0, // Focusable & modal while open -> reliable back gesture on Launcher/Desktop & apps
+            0,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
-            windowAnimations = 0 // Prevent OEM default window transitions from fighting our animations
+            windowAnimations = 0
         }
 
         sheetCard.translationY = halfHeightPx.toFloat()
@@ -1396,7 +1663,6 @@ class FloatingSearchService : Service() {
     /**
      * Smoothly slides child sheetCard off the bottom while fading scrim,
      * hides views BEFORE immediate WindowManager detach -> ZERO 1-frame flash-back!
-     * Also releases touch/focus at t=0ms so WeChat's bottom "按住 说话" responds instantly.
      */
     private fun collapsePanel(immediate: Boolean = false) {
         if (isPanelAnimatingOut && !immediate) return
@@ -1420,7 +1686,6 @@ class FloatingSearchService : Service() {
         fun detachNow() {
             if (detached) return
             detached = true
-            // Synchronously hide before immediate detach so SurfaceFlinger NEVER renders a flash-back frame!
             sheet?.alpha = 0f
             sheet?.visibility = View.INVISIBLE
             scrim?.alpha = 0f
@@ -1443,6 +1708,7 @@ class FloatingSearchService : Service() {
                 intentText = null
                 statusText = null
                 multiBar = null
+                multiSaveBtn = null
                 multiSendBtn = null
                 adapter = null
             }
@@ -1457,7 +1723,6 @@ class FloatingSearchService : Service() {
             return
         }
 
-        // Release focus & touch interception immediately at t=0ms so WeChat underneath works right away
         panelParams?.let { lp ->
             lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             try {
@@ -1583,7 +1848,9 @@ class FloatingSearchService : Service() {
     private fun updateMultiBarUi() {
         val n = selectedMap.size
         multiBar?.visibility = if (n > 0) View.VISIBLE else View.GONE
-        multiSendBtn?.text = "发给微信好友（已选 $n 张）"
+        val chatTag = shortChatLabel(4)
+        multiSaveBtn?.text = if (chatTag.isNotBlank()) "⚡ 发给「$chatTag」($n)" else "⚡ 存给当前聊天($n)"
+        multiSendBtn?.text = if (chatTag.isNotBlank()) "📤 转发「$chatTag」($n)" else "📤 转发微信($n)"
     }
 
     // ==================== 3. Live Voice Recognition (Auto-Clears Old Query!) ====================
@@ -1687,7 +1954,7 @@ class FloatingSearchService : Service() {
         speechRecognizer = null
     }
 
-    // ==================== 4. Search Execution (Sequence-Guarded Against Out-of-Order Overwrites!) ====================
+    // ==================== 4. Search Execution ====================
 
     private fun scheduleSearch() {
         searchDebounce?.let { mainHandler.removeCallbacks(it) }
@@ -1728,7 +1995,7 @@ class FloatingSearchService : Service() {
         }
     }
 
-    // ==================== 5. Fullscreen HD Preview (Zero Flash-Back + Desktop Back Gesture) ====================
+    // ==================== 5. Fullscreen Swipeable HD Preview (PagerSnapHelper + Zero Flash-Back) ====================
 
     private fun closePreviewModal(immediate: Boolean = false) {
         if (isPreviewAnimatingOut && !immediate) return
@@ -1774,9 +2041,11 @@ class FloatingSearchService : Service() {
     private fun openPreviewModal(startIdx: Int) {
         if (!isRunning || startIdx !in currentItems.indices) return
         closePreviewModal(immediate = true)
+        val previewItems = currentItems.toList()
         var idx = startIdx
 
-        val overlay = BackAwareFrameLayout(this) { closePreviewModal() }.apply {
+        // Tighter edgeSlop (16dp) so horizontal photo swiping across the middle 92% NEVER triggers edge-back!
+        val overlay = BackAwareFrameLayout(this, edgeSlopDp = 16) { closePreviewModal() }.apply {
             setBackgroundColor(Color.parseColor("#E6000000"))
             setPadding(dp(12), dp(36), dp(12), dp(24))
             setOnClickListener { closePreviewModal() }
@@ -1826,11 +2095,18 @@ class FloatingSearchService : Service() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
 
-        val imgView = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
+        // Smooth 120Hz Horizontal Swipe Pager (PagerSnapHelper + adjacent HD prefetch!)
+        val pagerLm = LinearLayoutManager(this, LinearLayoutManager.HORIZONTAL, false)
+        val snapHelper = PagerSnapHelper()
+        val pagerRv = RecyclerView(this).apply {
+            layoutManager = pagerLm
             setBackgroundColor(Color.BLACK)
+            overScrollMode = View.OVER_SCROLL_NEVER
         }
-        card.addView(imgView, LinearLayout.LayoutParams(
+        val pagerAdapter = PreviewPagerAdapter(previewItems)
+        pagerRv.adapter = pagerAdapter
+        snapHelper.attachToRecyclerView(pagerRv)
+        card.addView(pagerRv, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             0,
             1f
@@ -1871,30 +2147,50 @@ class FloatingSearchService : Service() {
         navRow.addView(nextBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
         card.addView(navRow)
 
+        val chatShort = shortChatLabel(5)
         val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val bubbleSendBtn = Button(this).apply {
-            text = "⚡ 存最新(微信+气泡)"
+            text = if (chatShort.isNotBlank()) "⚡ 发给「$chatShort」(+发)" else "⚡ 存给当前聊天(+发)"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#07C160"), Color.parseColor("#059669"), Color.parseColor("#4ADE80"), 10)
+        }
+        val wxShareBtn = Button(this).apply {
+            text = if (chatShort.isNotBlank()) "📤 转发「$chatShort」" else "📤 转发给微信好友"
             textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), Color.parseColor("#7DD3FC"), 10)
         }
-        val wxShareBtn = Button(this).apply {
-            text = "📤 发给微信好友"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = clickableBg(Color.parseColor("#07C160"), Color.parseColor("#059669"), Color.parseColor("#4ADE80"), 10)
-        }
-        actionRow.addView(bubbleSendBtn, LinearLayout.LayoutParams(0, dp(50), 1f).apply { rightMargin = dp(8) })
+        actionRow.addView(bubbleSendBtn, LinearLayout.LayoutParams(0, dp(50), 1.08f).apply { rightMargin = dp(8) })
         actionRow.addView(wxShareBtn, LinearLayout.LayoutParams(0, dp(50), 1f))
         card.addView(actionRow)
 
-        fun bindCurrent() {
-            val item = currentItems[idx]
-            titleTv.text = "(${idx + 1}/${currentItems.size}) ${item.displayTitle()}"
+        fun prefetchNeighbors(centerPos: Int) {
+            val url = Prefs.getServerUrl(this)
+            val tok = Prefs.getApiToken(this)
+            if (url.isBlank() || tok.isBlank()) return
+            for (delta in listOf(-1, 1)) {
+                val p = centerPos + delta
+                if (p in previewItems.indices) {
+                    val it = previewItems[p]
+                    val key = "p_${it.id}"
+                    if (ApiClient.getCachedBitmap(key) == null) {
+                        netPool.execute {
+                            ApiClient.loadBitmap(this, url, tok, it.previewUrl, key, "share")
+                        }
+                    }
+                }
+            }
+        }
+
+        fun bindMeta() {
+            if (idx !in previewItems.indices) return
+            val item = previewItems[idx]
+            titleTv.text = "(${idx + 1}/${previewItems.size}) ${item.displayTitle()}"
             warnTv.visibility = if (item.isPrivate) View.VISIBLE else View.GONE
-            descTv.text = "${item.summary}\n${item.parts.joinToString("·")}  ${item.color}  ${item.width}×${item.height}".trim()
+            descTv.text = "${item.summary}\n${item.parts.joinToString("·")}  ${item.color}  ${item.width}×${item.height}  (左右滑切图)".trim()
             val isSel = selectedMap.containsKey(item.id)
             selBtn.text = if (isSel) "✅ 已勾选(${selectedMap.size})" else "☐ 勾选多发"
             selBtn.background = clickableBg(
@@ -1903,28 +2199,58 @@ class FloatingSearchService : Service() {
                 if (isSel) Color.parseColor("#4ADE80") else Color.parseColor("#FDE68A"),
                 8
             )
-
-            imgView.setImageBitmap(ApiClient.getCachedBitmap("t_${item.id}"))
-            val url = Prefs.getServerUrl(this)
-            val tok = Prefs.getApiToken(this)
-            val expectedId = item.id
-            netPool.execute {
-                val hd = ApiClient.loadBitmap(this, url, tok, item.previewUrl, "p_${item.id}", "share")
-                if (hd != null) {
-                    mainHandler.post {
-                        if (idx in currentItems.indices && currentItems[idx].id == expectedId) {
-                            imgView.setImageBitmap(hd)
-                        }
-                    }
-                }
-            }
+            prevBtn.alpha = if (idx > 0) 1f else 0.45f
+            nextBtn.alpha = if (idx < previewItems.size - 1) 1f else 0.45f
+            prefetchNeighbors(idx)
         }
 
-        prevBtn.setOnClickListener { if (idx > 0) { idx--; bindCurrent() } }
-        nextBtn.setOnClickListener { if (idx < currentItems.size - 1) { idx++; bindCurrent() } }
-        selBtn.setOnClickListener { toggleSelect(currentItems[idx]); bindCurrent() }
-        bubbleSendBtn.setOnClickListener { sendSingleViaGalleryBubble(currentItems[idx]) }
-        wxShareBtn.setOnClickListener { shareSingleToWeChat(currentItems[idx]) }
+        pagerRv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            private fun syncSnapPos() {
+                val snapped = snapHelper.findSnapView(pagerLm) ?: return
+                val pos = pagerLm.getPosition(snapped)
+                if (pos in previewItems.indices && pos != idx) {
+                    idx = pos
+                    bindMeta()
+                }
+            }
+
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (dx != 0) syncSnapPos()
+            }
+
+            override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
+                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                    syncSnapPos()
+                }
+            }
+        })
+
+        prevBtn.setOnClickListener {
+            if (idx > 0) {
+                idx--
+                pagerRv.smoothScrollToPosition(idx)
+                bindMeta()
+            }
+        }
+        nextBtn.setOnClickListener {
+            if (idx < previewItems.size - 1) {
+                idx++
+                pagerRv.smoothScrollToPosition(idx)
+                bindMeta()
+            }
+        }
+        selBtn.setOnClickListener {
+            if (idx in previewItems.indices) {
+                toggleSelect(previewItems[idx])
+                bindMeta()
+            }
+        }
+        bubbleSendBtn.setOnClickListener {
+            if (idx in previewItems.indices) sendSingleViaGalleryBubble(previewItems[idx])
+        }
+        wxShareBtn.setOnClickListener {
+            if (idx in previewItems.indices) shareSingleToWeChat(previewItems[idx])
+        }
 
         overlay.addView(card, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1946,6 +2272,7 @@ class FloatingSearchService : Service() {
         previewContainer = overlay
         previewCardView = card
         wm.addView(overlay, lp)
+        pagerRv.scrollToPosition(startIdx)
         card.animate()
             .scaleX(1f)
             .scaleY(1f)
@@ -1953,7 +2280,15 @@ class FloatingSearchService : Service() {
             .setDuration(170)
             .setInterpolator(DecelerateInterpolator())
             .start()
-        bindCurrent()
+        bindMeta()
+    }
+
+    private fun prepareContactPasteHelperIfKnown() {
+        val fullChatName = WeChatInputWatcherService.getFreshChatTitle()
+        if (fullChatName.isNotBlank()) {
+            WeChatSender.copyTextToClipboard(this, "WeChatContact", fullChatName)
+            mainHandler.postDelayed({ showContactPasteHelperStrip(fullChatName) }, 220)
+        }
     }
 
     private fun sendSingleViaGalleryBubble(item: PictureItem) {
@@ -1963,10 +2298,15 @@ class FloatingSearchService : Service() {
         netPool.execute {
             val file = ApiClient.ensureDiskFile(this, url, tok, item.previewUrl, "share/p_${item.id}.jpg")
             val ok = if (file != null) WeChatSender.saveToLatestGallery(this, file, item.id) else false
+            if (ok && file != null) {
+                WeChatSender.copyImageUriToClipboard(this, file)
+            }
             mainHandler.post {
                 if (ok) {
+                    val chat = shortChatLabel(8)
+                    val targetNote = if (chat.isNotBlank()) "给「$chat」" else "给当前聊天"
                     collapsePanel(immediate = true)
-                    Toast.makeText(this, "✅ 已存最新照片！点微信右下角「+」即可看到发图气泡", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "✅ 已存最新照片$targetNote！点微信右下角「+」气泡直接发（免翻联系人）", Toast.LENGTH_LONG).show()
                 } else {
                     Toast.makeText(this, "保存失败，请检查网络或相册权限", Toast.LENGTH_SHORT).show()
                 }
@@ -1983,9 +2323,47 @@ class FloatingSearchService : Service() {
             mainHandler.post {
                 if (file != null) {
                     collapsePanel(immediate = true)
+                    prepareContactPasteHelperIfKnown()
                     WeChatSender.shareImagesToWeChat(this, listOf(file))
                 } else {
                     Toast.makeText(this, "图片下载失败", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun saveSelectedBatchToCurrentChat() {
+        val picks = selectedMap.values.toList().take(9)
+        if (picks.isEmpty()) return
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        Toast.makeText(this, "正在按序准备 ${picks.size} 张高清图...", Toast.LENGTH_SHORT).show()
+        netPool.execute {
+            val files = mutableListOf<File>()
+            val ids = mutableListOf<String>()
+            for (item in picks) {
+                val f = ApiClient.ensureDiskFile(this, url, tok, item.previewUrl, "share/p_${item.id}.jpg")
+                if (f != null) {
+                    files.add(f)
+                    ids.add(item.id)
+                }
+            }
+            val savedCount = WeChatSender.saveBatchToLatestGallery(this, files, ids)
+            mainHandler.post {
+                if (savedCount > 0) {
+                    selectedMap.clear()
+                    updateMultiBarUi()
+                    adapter?.notifyDataSetChanged()
+                    val chat = shortChatLabel(8)
+                    val targetNote = if (chat.isNotBlank()) "给「$chat」" else "给当前聊天"
+                    collapsePanel(immediate = true)
+                    Toast.makeText(
+                        this,
+                        "✅ 已按序备好 $savedCount 张最新图$targetNote！点微信「+ → 相册」前 $savedCount 张直接发（免翻联系人）",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(this, "保存失败，请检查网络或相册权限", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -2009,6 +2387,7 @@ class FloatingSearchService : Service() {
                     updateMultiBarUi()
                     adapter?.notifyDataSetChanged()
                     collapsePanel(immediate = true)
+                    prepareContactPasteHelperIfKnown()
                     WeChatSender.shareImagesToWeChat(this, files)
                 } else {
                     Toast.makeText(this, "高清图下载失败", Toast.LENGTH_SHORT).show()
@@ -2017,7 +2396,53 @@ class FloatingSearchService : Service() {
         }
     }
 
-    // ==================== 6. Fast 3-Column Grid Adapter ====================
+    // ==================== 6. Adapters (Preview Swipe Pager + 3-Column Thumbnail Grid) ====================
+
+    private inner class PreviewPagerAdapter(
+        private val items: List<PictureItem>,
+    ) : RecyclerView.Adapter<PreviewPagerAdapter.PVH>() {
+
+        inner class PVH(val img: ImageView) : RecyclerView.ViewHolder(img)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PVH {
+            val iv = ImageView(parent.context).apply {
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setBackgroundColor(Color.BLACK)
+            }
+            return PVH(iv)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: PVH, position: Int) {
+            val item = items[position]
+            val hdKey = "p_${item.id}"
+            holder.img.tag = hdKey
+            val cachedHd = ApiClient.getCachedBitmap(hdKey)
+            if (cachedHd != null) {
+                holder.img.setImageBitmap(cachedHd)
+                return
+            }
+            // Instant thumbnail placeholder while HD preview loads
+            holder.img.setImageBitmap(ApiClient.getCachedBitmap("t_${item.id}"))
+            val url = Prefs.getServerUrl(this@FloatingSearchService)
+            val tok = Prefs.getApiToken(this@FloatingSearchService)
+            netPool.execute {
+                val hd = ApiClient.loadBitmap(this@FloatingSearchService, url, tok, item.previewUrl, hdKey, "share")
+                if (hd != null) {
+                    mainHandler.post {
+                        if (holder.img.tag == hdKey) {
+                            holder.img.setImageBitmap(hd)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     private inner class ThumbAdapter(
         private val onItemClick: (Int) -> Unit,
