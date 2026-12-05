@@ -11,6 +11,10 @@ object Prefs {
     private const val KEY_USER_DISPLAY_NAME = "user_display_name"
     private const val KEY_USER_IS_OWNER = "user_is_owner"
     private const val KEY_SELECTED_FOLDERS = "selected_folders"
+    private const val KEY_SYNC_FOLDERS = "sync_whitelist_folders"
+    private const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
+    private const val KEY_WIFI_ONLY_SYNC = "wifi_only_sync"
+    private const val SYNC_CACHE_PREFS = "qubaobao_sync_cache"
 
     fun getServerUrl(ctx: Context): String {
         val raw = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
@@ -96,6 +100,61 @@ object Prefs {
             .apply()
     }
 
+    fun getSyncFolders(ctx: Context): LinkedHashSet<String> {
+        val raw = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_SYNC_FOLDERS, emptySet())
+            .orEmpty()
+        return LinkedHashSet(raw.filter { it.isNotBlank() })
+    }
+
+    fun setSyncFolders(ctx: Context, folders: Collection<String>) {
+        val clean = folders.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(KEY_SYNC_FOLDERS, clean)
+            .apply()
+    }
+
+    fun isAutoSyncEnabled(ctx: Context): Boolean {
+        return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_SYNC_ENABLED, false)
+    }
+
+    fun setAutoSyncEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_SYNC_ENABLED, enabled)
+            .apply()
+    }
+
+    fun isWifiOnlySync(ctx: Context): Boolean {
+        return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_WIFI_ONLY_SYNC, true)
+    }
+
+    fun setWifiOnlySync(ctx: Context, wifiOnly: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_WIFI_ONLY_SYNC, wifiOnly)
+            .apply()
+    }
+
+    fun isLocalMediaSynced(ctx: Context, fingerprintKey: String): Boolean {
+        return ctx.getSharedPreferences(SYNC_CACHE_PREFS, Context.MODE_PRIVATE)
+            .contains(fingerprintKey)
+    }
+
+    fun markLocalMediaSynced(ctx: Context, fingerprintKey: String, sha256: String) {
+        ctx.getSharedPreferences(SYNC_CACHE_PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(fingerprintKey, sha256)
+            .apply()
+    }
+
+    fun clearLocalSyncCache(ctx: Context) {
+        ctx.getSharedPreferences(SYNC_CACHE_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+    }
+
     fun saveAccountSession(ctx: Context, token: String, email: String, displayName: String, isOwner: Boolean) {
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
             .edit()
@@ -105,6 +164,7 @@ object Prefs {
             .putBoolean(KEY_USER_IS_OWNER, isOwner)
             .putStringSet(KEY_SELECTED_FOLDERS, emptySet())
             .apply()
+        clearLocalSyncCache(ctx)
     }
 
     fun clearAccountSession(ctx: Context) {
@@ -116,6 +176,7 @@ object Prefs {
             .remove(KEY_USER_IS_OWNER)
             .putStringSet(KEY_SELECTED_FOLDERS, emptySet())
             .apply()
+        clearLocalSyncCache(ctx)
     }
 
     fun getBubbleY(ctx: Context, defaultY: Int): Int {

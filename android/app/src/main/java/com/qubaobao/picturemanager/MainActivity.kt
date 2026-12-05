@@ -18,6 +18,7 @@ import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -42,6 +43,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var accountSummaryText: TextView
     private lateinit var accountActionRow: LinearLayout
+    private lateinit var localSyncBtn: Button
+    private lateinit var syncStatusText: TextView
     private lateinit var serverConfigBox: LinearLayout
     private lateinit var toggleServerCfgBtn: TextView
     private lateinit var overlayBtn: Button
@@ -80,6 +83,13 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionBadges()
+        renderSyncButtonUi()
+        LocalSyncManager.progressListener = { prog ->
+            renderSyncProgress(prog)
+            if (!prog.running && prog.uploadedCount > 0) {
+                refreshAccountProfileAsync()
+            }
+        }
         val appCtx = applicationContext
         Thread { WeChatSender.cleanupExpiredTempGallery(appCtx) }.start()
         if (resumeUpdateAfterInstallPerm && AppUpdater.canInstallApks(this)) {
@@ -89,6 +99,11 @@ class MainActivity : AppCompatActivity() {
                 startDownloadAndInstall(info)
             }
         }
+    }
+
+    override fun onPause() {
+        LocalSyncManager.progressListener = null
+        super.onPause()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -198,6 +213,27 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
+
+        localSyncBtn = Button(this).apply {
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#0F766E"), Color.parseColor("#115E59"), Color.parseColor("#2DD4BF"), 10)
+            setOnClickListener { openLocalSyncDialog() }
+        }
+        cfgCard.addView(localSyncBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(42)
+        ).apply { bottomMargin = dp(4) })
+
+        syncStatusText = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#99F6E4"))
+            visibility = View.GONE
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        cfgCard.addView(syncStatusText)
+        renderSyncButtonUi()
 
         serverConfigBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -470,7 +506,12 @@ class MainActivity : AppCompatActivity() {
                     currentProfile = prof
                     renderAccountCardUi()
                     val privNote = if (stats.canAccessPrivate && stats.privateActive > 0) "，私密 ${stats.privateActive} 张" else ""
-                    statusText.text = "✅ 图库就绪：${stats.sampleActive} 张图$privNote · ${stats.folderCount} 个文件夹"
+                    val usedNote = if (stats.usedBytes > 0L && stats.quotaMaxBytes > 0L) {
+                        val usedMb = String.format(Locale.US, "%.1fMB", stats.usedBytes / 1048576.0)
+                        val maxGb = String.format(Locale.US, "%.0fGB", stats.quotaMaxBytes / 1073741824.0)
+                        " · 原图已用 $usedMb/$maxGb"
+                    } else ""
+                    statusText.text = "✅ 图库就绪：${stats.sampleActive} 张$privNote · ${stats.folderCount} 目录$usedNote"
                     statusText.setTextColor(Color.parseColor("#10B981"))
                 }
             } catch (e: Exception) {
@@ -752,9 +793,147 @@ class MainActivity : AppCompatActivity() {
         ActivityCompat.requestPermissions(this, list.toTypedArray(), 1001)
     }
 
+    private fun renderSyncButtonUi() {
+        val wl = Prefs.getSyncFolders(this)
+        val autoOn = Prefs.isAutoSyncEnabled(this)
+        localSyncBtn.text = if (wl.isEmpty()) {
+            "📤 本地相册无损同步（图 / GIF / 视频）· 未选目录"
+        } else {
+            val tag = if (autoOn) "自动监听开" else "手动同步"
+            "📤 本地相册无损同步（已选 ${wl.size} 目录 · $tag）"
+        }
+        val lp = LocalSyncManager.lastProgress
+        if (lp.running || lp.message != "未同步") {
+            renderSyncProgress(lp)
+        }
+    }
+
+    private fun renderSyncProgress(prog: SyncProgress) {
+        syncStatusText.visibility = View.VISIBLE
+        syncStatusText.text = prog.message
+        syncStatusText.setTextColor(
+            when {
+                prog.running -> Color.parseColor("#38BDF8")
+                prog.message.startsWith("❌") || prog.message.startsWith("⚠️") -> Color.parseColor("#FBBF24")
+                else -> Color.parseColor("#6EE7B7")
+            }
+        )
+    }
+
+    private fun openLocalSyncDialog() {
+        if (!Prefs.isConfigured(this)) {
+            Toast.makeText(this, "请先登录你的邮箱图库账号", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!LocalSyncManager.hasMediaPermissions(this)) {
+            Toast.makeText(this, "请允许读取手机照片和视频，以便勾选要同步的文件夹", Toast.LENGTH_LONG).show()
+            ActivityCompat.requestPermissions(this, LocalSyncManager.requiredMediaPermissions(), 2002)
+            return
+        }
+
+        val loadingDlg = AlertDialog.Builder(this)
+            .setTitle("📤 正在扫描手机相册目录...")
+            .setMessage("仅列出本地文件夹与张数，不会上传任何未勾选目录。")
+            .setCancelable(false)
+            .show()
+
+        ioExecutor.execute {
+            val folders = LocalSyncManager.scanLocalFolders(this)
+            runOnUiThread {
+                loadingDlg.dismiss()
+                showFolderWhitelistDialog(folders)
+            }
+        }
+    }
+
+    private fun showFolderWhitelistDialog(folders: List<LocalFolderSummary>) {
+        val draftFolders = LinkedHashSet(Prefs.getSyncFolders(this))
+        val rootBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(4))
+        }
+
+        val autoCb = CheckBox(this).apply {
+            text = "新增本地图 / GIF / 视频自动无损上传"
+            isChecked = Prefs.isAutoSyncEnabled(this@MainActivity)
+            textSize = 13.5f
+        }
+        val wifiCb = CheckBox(this).apply {
+            text = "仅在 Wi-Fi 下自动上传（推荐，省流量）"
+            isChecked = Prefs.isWifiOnlySync(this@MainActivity)
+            textSize = 13f
+        }
+        val noteTv = TextView(this).apply {
+            text = "默认 100% 原文件无损上传（支持全格式图片、GIF 动图、视频，单文件 ≤ 100MB，已排除发图临时目录）。勾选要同步的本地文件夹："
+            textSize = 12f
+            setTextColor(Color.parseColor("#64748B"))
+            setPadding(0, dp(6), 0, dp(8))
+        }
+        rootBox.addView(autoCb)
+        rootBox.addView(wifiCb)
+        rootBox.addView(noteTv)
+
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        if (folders.isEmpty()) {
+            listBox.addView(TextView(this).apply {
+                text = "未扫描到可同步的本地相册文件夹（请确认已授予照片/视频全部访问权限）"
+                textSize = 13f
+                setPadding(dp(4), dp(10), dp(4), dp(10))
+            })
+        } else {
+            for (f in folders) {
+                val mb = String.format(Locale.US, "%.1fMB", f.totalBytes / 1048576.0)
+                val cb = CheckBox(this).apply {
+                    text = "${f.name}（${f.badgeText()} · $mb）"
+                    isChecked = draftFolders.contains(f.name)
+                    textSize = 13f
+                    setOnCheckedChangeListener { _, checked ->
+                        if (checked) draftFolders.add(f.name) else draftFolders.remove(f.name)
+                    }
+                }
+                listBox.addView(cb)
+            }
+        }
+        val sv = ScrollView(this).apply {
+            addView(listBox)
+        }
+        rootBox.addView(sv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(260)
+        ))
+
+        AlertDialog.Builder(this)
+            .setTitle("📤 本地相册无损同步设置")
+            .setView(rootBox)
+            .setNegativeButton("取消", null)
+            .setNeutralButton("仅保存设置") { _, _ ->
+                Prefs.setSyncFolders(this, draftFolders)
+                Prefs.setAutoSyncEnabled(this, autoCb.isChecked)
+                Prefs.setWifiOnlySync(this, wifiCb.isChecked)
+                renderSyncButtonUi()
+                Toast.makeText(this, "已保存同步设置（已选 ${draftFolders.size} 个目录）", Toast.LENGTH_SHORT).show()
+            }
+            .setPositiveButton("保存并立即无损同步") { _, _ ->
+                Prefs.setSyncFolders(this, draftFolders)
+                Prefs.setAutoSyncEnabled(this, autoCb.isChecked)
+                Prefs.setWifiOnlySync(this, wifiCb.isChecked)
+                renderSyncButtonUi()
+                if (draftFolders.isEmpty()) {
+                    Toast.makeText(this, "请至少勾选 1 个本地文件夹再同步", Toast.LENGTH_SHORT).show()
+                } else {
+                    LocalSyncManager.triggerSyncNow(this, ignoreWifiGuard = true)
+                    Toast.makeText(this, "已开始后台 100% 原文件无损同步...", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .show()
+    }
+
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         refreshPermissionBadges()
+        if (requestCode == 2002 && LocalSyncManager.hasMediaPermissions(this)) {
+            openLocalSyncDialog()
+        }
     }
 
     private fun hasMicPermission(): Boolean {

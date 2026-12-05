@@ -3,7 +3,9 @@ package com.qubaobao.picturemanager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.util.LruCache
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.File
@@ -29,13 +31,40 @@ data class PictureItem(
     val cap: String,
     val thumbUrl: String,
     val previewUrl: String,
+    val originalUrl: String = previewUrl,
+    val ext: String = "jpg",
+    val mime: String = "image/jpeg",
+    val mediaKind: String = "image", // image | gif | video
+    val sizeBytes: Long = 0L,
+    val durationMs: Long = 0L,
+    val origName: String = "",
+    val tagStatus: String = "done",
 ) {
     fun displayTitle(): String {
         if (isPrivate) {
             return "[私密] ${folder.ifBlank { "家庭" }} $cap".trim()
         }
         val pieces = listOf(brand, model, kit).filter { it.isNotBlank() && it != "未知" }
-        return if (pieces.isNotEmpty()) pieces.joinToString(" · ") else folder.ifBlank { "图库图片" }
+        if (pieces.isNotEmpty()) return pieces.joinToString(" · ")
+        if (origName.isNotBlank()) return origName
+        return folder.ifBlank { "图库文件" }
+    }
+
+    fun formatDuration(): String {
+        if (durationMs <= 0L) return ""
+        val totalSec = (durationMs / 1000L).toInt().coerceAtLeast(1)
+        val m = totalSec / 60
+        val s = totalSec % 60
+        return String.format("%d:%02d", m, s)
+    }
+
+    fun formatSize(): String {
+        if (sizeBytes <= 0L) return ""
+        return when {
+            sizeBytes >= 1024L * 1024L -> String.format("%.1fMB", sizeBytes / (1024.0 * 1024.0))
+            sizeBytes >= 1024L -> "${sizeBytes / 1024L}KB"
+            else -> "${sizeBytes}B"
+        }
     }
 }
 
@@ -60,6 +89,9 @@ data class StatsResponse(
     val emailBound: Boolean = false,
     val displayName: String = "",
     val isOwner: Boolean = false,
+    val usedBytes: Long = 0L,
+    val quotaMaxBytes: Long = 0L,
+    val uploadedItems: Int = 0,
 )
 
 data class UserProfile(
@@ -72,6 +104,10 @@ data class UserProfile(
     val canAccessPrivate: Boolean,
     val totalItems: Int,
     val quotaMaxItems: Int,
+    val uploadedItems: Int = 0,
+    val pendingTagCount: Int = 0,
+    val usedBytes: Long = 0L,
+    val quotaMaxBytes: Long = 0L,
 )
 
 data class AuthResult(
@@ -90,6 +126,13 @@ data class InviteCodeInfo(
     val note: String,
     val maxUses: Int,
     val usedCount: Int,
+)
+
+data class UploadResult(
+    val ok: Boolean,
+    val deduplicated: Boolean,
+    val assetId: String,
+    val error: String = "",
 )
 
 object ApiClient {
@@ -116,7 +159,7 @@ object ApiClient {
     private fun postJson(fullUrl: String, token: String, payload: JSONObject): Pair<Int, JSONObject> {
         val conn = URL(fullUrl).openConnection() as HttpURLConnection
         conn.connectTimeout = 8000
-        conn.readTimeout = 15000
+        conn.readTimeout = 20000
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
@@ -152,6 +195,10 @@ object ApiClient {
             canAccessPrivate = u.optBoolean("can_access_private", true),
             totalItems = u.optInt("total_items", 0),
             quotaMaxItems = u.optInt("quota_max_items", 10000),
+            uploadedItems = u.optInt("uploaded_items", 0),
+            pendingTagCount = u.optInt("pending_tag_count", 0),
+            usedBytes = u.optLong("used_bytes", 0L),
+            quotaMaxBytes = u.optLong("quota_max_bytes", 0L),
         )
     }
 
@@ -173,6 +220,9 @@ object ApiClient {
                 emailBound = j.optBoolean("email_bound", false),
                 displayName = j.optString("display_name", ""),
                 isOwner = j.optBoolean("is_owner", false),
+                usedBytes = j.optLong("used_bytes", 0L),
+                quotaMaxBytes = j.optLong("quota_max_bytes", 0L),
+                uploadedItems = j.optInt("uploaded_items", 0),
             )
         } finally {
             conn.disconnect()
@@ -277,6 +327,122 @@ object ApiClient {
         )
     }
 
+    fun checkSyncHashes(serverUrl: String, token: String, hashes: List<String>): Set<String> {
+        if (hashes.isEmpty()) return emptySet()
+        val arr = JSONArray()
+        for (h in hashes) arr.put(h)
+        val (code, j) = postJson("$serverUrl/api/sync/check-hashes", token, JSONObject().put("hashes", arr))
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "查重失败（HTTP $code）" })
+        }
+        val out = HashSet<String>()
+        val ex = j.optJSONArray("existing")
+        if (ex != null) {
+            for (i in 0 until ex.length()) out.add(ex.optString(i).lowercase())
+        }
+        return out
+    }
+
+    /**
+     * Streams a 100% lossless original file (image / GIF / video) directly from Android MediaStore
+     * ContentResolver to the server with fixed-length/chunked streaming (zero OOM even on 100MB videos).
+     */
+    fun uploadOriginalStream(
+        ctx: Context,
+        serverUrl: String,
+        token: String,
+        contentUri: Uri,
+        sha256: String,
+        folder: String,
+        filename: String,
+        mimeType: String,
+        width: Int,
+        height: Int,
+        durationMs: Long,
+        takenAtMs: Long,
+        sizeBytes: Long,
+    ): UploadResult {
+        val conn = URL("$serverUrl/api/sync/upload").openConnection() as HttpURLConnection
+        conn.connectTimeout = 12000
+        conn.readTimeout = 180000
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setRequestProperty("X-API-Token", token)
+        conn.setRequestProperty("Content-Type", mimeType.ifBlank { "application/octet-stream" })
+        conn.setRequestProperty("X-Mime-Type", mimeType.ifBlank { "application/octet-stream" })
+        conn.setRequestProperty("X-File-Sha256", sha256)
+        conn.setRequestProperty("X-Folder", URLEncoder.encode(folder, "UTF-8").replace("+", "%20"))
+        conn.setRequestProperty("X-Filename", URLEncoder.encode(filename, "UTF-8").replace("+", "%20"))
+        if (width > 0) conn.setRequestProperty("X-Width", width.toString())
+        if (height > 0) conn.setRequestProperty("X-Height", height.toString())
+        if (durationMs > 0L) conn.setRequestProperty("X-Duration-Ms", durationMs.toString())
+        if (takenAtMs > 0L) conn.setRequestProperty("X-Taken-At", takenAtMs.toString())
+
+        if (sizeBytes > 0L) {
+            conn.setFixedLengthStreamingMode(sizeBytes)
+        } else {
+            conn.setChunkedStreamingMode(64 * 1024)
+        }
+
+        try {
+            ctx.contentResolver.openInputStream(contentUri)?.use { inp ->
+                conn.outputStream.use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                }
+            } ?: return UploadResult(false, false, "", "无法读取本地文件")
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+            val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+            val j = try {
+                if (text.isNotBlank()) JSONObject(text) else JSONObject()
+            } catch (_: Exception) {
+                JSONObject().put("error", text.take(120))
+            }
+            if (code in 200..299 && j.optBoolean("ok", false)) {
+                return UploadResult(
+                    ok = true,
+                    deduplicated = j.optBoolean("deduplicated", false),
+                    assetId = j.optString("id"),
+                )
+            }
+            return UploadResult(
+                ok = false,
+                deduplicated = false,
+                assetId = "",
+                error = j.optString("error").ifBlank { "上传失败（HTTP $code）" },
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    fun uploadThumbBytes(serverUrl: String, token: String, assetId: String, jpegBytes: ByteArray): Boolean {
+        if (assetId.isBlank() || jpegBytes.size < 64) return false
+        val conn = URL("$serverUrl/api/sync/thumb?id=$assetId").openConnection() as HttpURLConnection
+        conn.connectTimeout = 8000
+        conn.readTimeout = 20000
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setRequestProperty("X-API-Token", token)
+        conn.setRequestProperty("Content-Type", "image/jpeg")
+        conn.setFixedLengthStreamingMode(jpegBytes.size)
+        return try {
+            conn.outputStream.use { it.write(jpegBytes) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     fun fetchFolders(serverUrl: String, token: String, scope: String = "sample"): List<FolderItem> {
         val url = "$serverUrl/api/folders?scope=${URLEncoder.encode(scope, "UTF-8")}"
         val conn = openAuthed(url, token)
@@ -354,6 +520,7 @@ object ApiClient {
                     if (pa != null) {
                         for (k in 0 until pa.length()) parts.add(pa.optString(k))
                     }
+                    val prev = o.optString("preview_url")
                     items.add(
                         PictureItem(
                             id = o.optString("id"),
@@ -371,7 +538,15 @@ object ApiClient {
                             height = o.optInt("h", 0),
                             cap = o.optString("cap"),
                             thumbUrl = o.optString("thumb_url"),
-                            previewUrl = o.optString("preview_url"),
+                            previewUrl = prev,
+                            originalUrl = o.optString("original_url", prev).ifBlank { prev },
+                            ext = o.optString("ext", "jpg").ifBlank { "jpg" },
+                            mime = o.optString("mime", "image/jpeg").ifBlank { "image/jpeg" },
+                            mediaKind = o.optString("media_kind", "image").ifBlank { "image" },
+                            sizeBytes = o.optLong("size_bytes", 0L),
+                            durationMs = o.optLong("duration_ms", 0L),
+                            origName = o.optString("orig_name", ""),
+                            tagStatus = o.optString("tag_status", "done"),
                         )
                     )
                 }
@@ -397,9 +572,8 @@ object ApiClient {
     fun loadBitmap(ctx: Context, serverUrl: String, token: String, relUrl: String, cacheKey: String, diskSubdir: String): Bitmap? {
         memCache.get(cacheKey)?.let { return it }
         val file = ensureDiskFile(ctx, serverUrl, token, relUrl, "$diskSubdir/$cacheKey.jpg") ?: return null
-        val bmp = BitmapFactory.decodeFile(file.absolutePath)
+        val bmp = decodeBoundedBitmap(file, maxSidePx = if (diskSubdir == "thumbs") 512 else 2048)
         if (bmp == null) {
-            // Remove corrupt/truncated cache file so next load retries cleanly
             file.delete()
             return null
         }
@@ -407,33 +581,49 @@ object ApiClient {
         return bmp
     }
 
+    fun decodeBoundedBitmap(file: File, maxSidePx: Int = 2048): Bitmap? {
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            if (w <= 0 || h <= 0) return null
+            var sample = 1
+            while (w / sample > maxSidePx || h / sample > maxSidePx) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun ensureDiskFile(ctx: Context, serverUrl: String, token: String, relUrl: String, relCachePath: String): File? {
         val target = File(ctx.cacheDir, relCachePath)
-        if (target.exists() && target.length() > 128) return target
+        if (target.exists() && target.length() > 64) return target
         target.parentFile?.mkdirs()
 
-        val conn = openAuthed("$serverUrl$relUrl", token, connectMs = 8000, readMs = 25000)
+        val conn = openAuthed("$serverUrl$relUrl", token, connectMs = 10000, readMs = 120000)
         try {
             if (conn.responseCode != 200) return null
-            // Thread-unique temp file prevents 4-thread pool races from corrupting shared JPEGs
             val tmp = File(target.parentFile, "${target.name}.${Thread.currentThread().id}.${System.nanoTime()}.tmp")
             BufferedInputStream(conn.inputStream).use { inp ->
                 FileOutputStream(tmp).use { out ->
-                    inp.copyTo(out, 16 * 1024)
+                    inp.copyTo(out, 32 * 1024)
                 }
             }
-            if (tmp.length() > 128) {
+            if (tmp.length() > 64) {
                 if (tmp.renameTo(target)) {
                     return target
                 }
-                // Another thread already wrote target concurrently
                 tmp.delete()
-                if (target.exists() && target.length() > 128) return target
+                if (target.exists() && target.length() > 64) return target
             }
             tmp.delete()
             return null
         } catch (_: Exception) {
-            return if (target.exists() && target.length() > 128) target else null
+            return if (target.exists() && target.length() > 64) target else null
         } finally {
             conn.disconnect()
         }

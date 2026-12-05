@@ -14,6 +14,62 @@ const { buildItemSearchIndex } = fuzzyMod;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const SAFE_USER_ID_RE = /^(owner|u_[0-9a-f]{8,16})$/;
 
+export const DEFAULT_OWNER_QUOTA_BYTES = 22 * 1024 * 1024 * 1024; // 22 GB on 30 GB SSD
+export const DEFAULT_USER_QUOTA_BYTES = 3 * 1024 * 1024 * 1024; // 3 GB per invited user
+
+export const EXT_MIME_MAP = {
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+  webp: 'image/webp',
+  heic: 'image/heic',
+  heif: 'image/heif',
+  gif: 'image/gif',
+  bmp: 'image/bmp',
+  avif: 'image/avif',
+  mp4: 'video/mp4',
+  mov: 'video/quicktime',
+  mkv: 'video/x-matroska',
+  webm: 'video/webm',
+  '3gp': 'video/3gpp',
+  m4v: 'video/x-m4v',
+};
+
+const MIME_TO_EXT = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
+  'image/gif': 'gif',
+  'image/bmp': 'bmp',
+  'image/avif': 'avif',
+  'video/mp4': 'mp4',
+  'video/quicktime': 'mov',
+  'video/x-matroska': 'mkv',
+  'video/webm': 'webm',
+  'video/3gpp': '3gp',
+  'video/x-m4v': 'm4v',
+};
+
+const VIDEO_EXTS = new Set(['mp4', 'mov', 'mkv', 'webm', '3gp', 'm4v']);
+
+export function resolveSafeMediaFormat(origFilename, mimeHeader) {
+  const mime = String(mimeHeader || '').split(';')[0].trim().toLowerCase();
+  const baseExt = path.extname(String(origFilename || '')).replace(/^\./, '').toLowerCase();
+  let ext = '';
+  if (baseExt && EXT_MIME_MAP[baseExt]) {
+    ext = baseExt === 'jpeg' ? 'jpg' : baseExt;
+  } else if (mime && MIME_TO_EXT[mime]) {
+    ext = MIME_TO_EXT[mime];
+  }
+  if (!ext || !EXT_MIME_MAP[ext]) return null;
+  const canonicalMime = EXT_MIME_MAP[ext];
+  const mediaKind = ext === 'gif' ? 'gif' : VIDEO_EXTS.has(ext) ? 'video' : 'image';
+  return { ext, mime: canonicalMime, mediaKind };
+}
+
 function atomicWriteJson(filePath, obj) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -71,6 +127,15 @@ function randomInviteCode() {
 }
 
 export function indexCatalogRow(row, ownerId) {
+  const mediaKind = row.media_kind || (row.ext === 'gif' ? 'gif' : VIDEO_EXTS.has(row.ext) ? 'video' : 'image');
+  const origBase = row.orig_name ? path.basename(row.orig_name, path.extname(row.orig_name)) : '';
+  const extraAliases = [];
+  if (origBase) extraAliases.push(origBase);
+  if (row.ext) extraAliases.push(row.ext);
+  if (mediaKind === 'gif') extraAliases.push('gif', '动图', '表情', '动态图');
+  if (mediaKind === 'video') extraAliases.push('video', '视频', '录像', '短片');
+  const mergedAliases = [...new Set([...(Array.isArray(row.aliases) ? row.aliases : []), ...extraAliases])];
+
   const idxInput = {
     sample_id: row.id,
     pool: row.pool || 'user_upload',
@@ -81,11 +146,11 @@ export function indexCatalogRow(row, ownerId) {
     kit_or_style: row.kit || '',
     color: row.color || '',
     is_standalone_part: Boolean(row.standalone),
-    summary_zh: row.summary || '',
+    summary_zh: row.summary || (origBase ? `${row.folder || ''} ${origBase}`.trim() : ''),
     reason: '',
     part_or_view: Array.isArray(row.parts) ? row.parts : [],
-    search_aliases: Array.isArray(row.aliases) ? row.aliases : [],
-    media_category: row.cat || '',
+    search_aliases: mergedAliases,
+    media_category: row.cat || mediaKind,
   };
   const _idx = buildItemSearchIndex(idxInput);
   return {
@@ -93,8 +158,15 @@ export function indexCatalogRow(row, ownerId) {
     owner_id: ownerId,
     scope: row.scope || 'sample',
     folder: row.folder || '',
+    ext: row.ext || 'jpg',
+    mime: row.mime || EXT_MIME_MAP[row.ext || 'jpg'] || 'image/jpeg',
+    media_kind: mediaKind,
+    size_bytes: Number(row.size_bytes || 0),
+    duration_ms: Number(row.duration_ms || 0),
+    orig_name: row.orig_name || '',
+    tag_status: row.tag_status || 'done',
     parts: Array.isArray(row.parts) ? row.parts : [],
-    aliases: Array.isArray(row.aliases) ? row.aliases : [],
+    aliases: mergedAliases,
     _idx,
   };
 }
@@ -105,11 +177,12 @@ export class UsersStore {
     this.usersFile = path.join(this.usersRoot, 'users.json');
     this.sessionsFile = path.join(this.usersRoot, 'sessions.json');
     this.invitesFile = path.join(this.usersRoot, 'invites.json');
+    this.taggingQueueFile = path.join(this.usersRoot, 'tagging_queue.jsonl');
 
     this.usersData = { users: {} };
     this.sessionsData = { sessions: {} };
     this.invitesData = { require_invite: true, invites: {} };
-    // Map<userId, { loadedAt, items }>
+    // Map<userId, { mtimeMs, items }>
     this.userCatalogCache = new Map();
 
     this.init();
@@ -129,8 +202,13 @@ export class UsersStore {
         role: 'owner',
         password_hash: '',
         quota_max_items: 100000,
+        quota_max_bytes: DEFAULT_OWNER_QUOTA_BYTES,
+        used_bytes: 0,
         created_at: new Date().toISOString(),
       };
+      this.saveUsers();
+    } else if (!this.usersData.users.owner.quota_max_bytes) {
+      this.usersData.users.owner.quota_max_bytes = DEFAULT_OWNER_QUOTA_BYTES;
       this.saveUsers();
     }
 
@@ -178,6 +256,7 @@ export class UsersStore {
     const base = path.join(this.usersRoot, userId);
     fs.mkdirSync(path.join(base, 'thumbs'), { recursive: true });
     fs.mkdirSync(path.join(base, 'previews'), { recursive: true });
+    fs.mkdirSync(path.join(base, 'originals'), { recursive: true });
     const catPath = path.join(base, 'catalog.json');
     if (!fs.existsSync(catPath)) {
       atomicWriteJson(catPath, { version: 2, user_id: userId, items: [] });
@@ -188,6 +267,24 @@ export class UsersStore {
   getUserMediaRoot(userId) {
     if (!SAFE_USER_ID_RE.test(userId)) return null;
     return path.join(this.usersRoot, userId);
+  }
+
+  getUserCatalogPath(userId) {
+    if (!SAFE_USER_ID_RE.test(userId)) return null;
+    return path.join(this.usersRoot, userId, 'catalog.json');
+  }
+
+  getUserUsedBytes(userId) {
+    const items = this.getUserPersonalItems(userId);
+    let total = 0;
+    for (const it of items) total += Number(it.size_bytes || 0);
+    return total;
+  }
+
+  getUserQuotaBytes(userId) {
+    const u = this.getUser(userId);
+    if (!u) return DEFAULT_USER_QUOTA_BYTES;
+    return Number(u.quota_max_bytes || (u.role === 'owner' ? DEFAULT_OWNER_QUOTA_BYTES : DEFAULT_USER_QUOTA_BYTES));
   }
 
   getUserPersonalItems(userId, forceReload = false) {
@@ -212,6 +309,121 @@ export class UsersStore {
 
   invalidateUserCatalog(userId) {
     this.userCatalogCache.delete(userId);
+  }
+
+  /**
+   * Checks which SHA-256 hashes (or 16-char ID prefixes) already exist in the user's library.
+   * For 'owner', also optionally checks legacy catalog IDs so migrated items aren't duplicated.
+   */
+  checkExistingHashes(userId, hashes, legacyIdSet = null) {
+    const items = this.getUserPersonalItems(userId);
+    const knownSha = new Set();
+    const knownId = new Set();
+    for (const it of items) {
+      if (it.sha256) knownSha.add(String(it.sha256).toLowerCase());
+      if (it.id) knownId.add(String(it.id).toLowerCase());
+    }
+    const existing = [];
+    for (const raw of hashes || []) {
+      const h = String(raw || '').trim().toLowerCase();
+      if (!/^[0-9a-f]{16,64}$/.test(h)) continue;
+      const prefix = h.slice(0, 16);
+      if (knownSha.has(h) || knownId.has(prefix) || (legacyIdSet && legacyIdSet.has(prefix))) {
+        existing.push(h);
+      }
+    }
+    return existing;
+  }
+
+  /**
+   * Atomically adds (or deduplicates) a newly uploaded lossless original asset into user's catalog.json
+   * and appends a job into tagging_queue.jsonl for Stage 3 async AI tagging.
+   */
+  upsertUploadedAsset(userId, assetMeta) {
+    this.ensureUserDirs(userId);
+    const catPath = this.getUserCatalogPath(userId);
+    const doc = readJsonSafe(catPath, { version: 2, user_id: userId, items: [] });
+    if (!Array.isArray(doc.items)) doc.items = [];
+
+    const existing = doc.items.find(
+      (it) =>
+        (assetMeta.sha256 && it.sha256 === assetMeta.sha256) ||
+        it.id === assetMeta.id
+    );
+    if (existing) {
+      return { deduplicated: true, item: indexCatalogRow({ ...existing, media_origin: 'user' }, userId) };
+    }
+
+    const row = {
+      id: assetMeta.id,
+      sha256: assetMeta.sha256,
+      scope: 'sample',
+      pool: 'user_upload',
+      folder: assetMeta.folder || '未分类',
+      orig_name: assetMeta.orig_name || `${assetMeta.id}.${assetMeta.ext}`,
+      ext: assetMeta.ext,
+      mime: assetMeta.mime,
+      media_kind: assetMeta.media_kind,
+      size_bytes: Number(assetMeta.size_bytes || 0),
+      duration_ms: Number(assetMeta.duration_ms || 0),
+      w: Number(assetMeta.w || 0),
+      h: Number(assetMeta.h || 0),
+      cap: assetMeta.cap || new Date().toISOString().slice(0, 10),
+      brand: '',
+      model: '',
+      year: '',
+      kit: '',
+      parts: [],
+      color: '',
+      standalone: false,
+      summary: assetMeta.summary || `${assetMeta.folder || '本地同步'} · ${assetMeta.orig_name || assetMeta.id}`,
+      aliases: assetMeta.aliases || [],
+      has_thumb: Boolean(assetMeta.has_thumb),
+      tag_status: 'pending',
+      uploaded_at: new Date().toISOString(),
+    };
+
+    // Prepend newest uploads first
+    doc.items.unshift(row);
+    atomicWriteJson(catPath, doc);
+    this.invalidateUserCatalog(userId);
+
+    const u = this.getUser(userId);
+    if (u) {
+      u.used_bytes = doc.items.reduce((acc, it) => acc + Number(it.size_bytes || 0), 0);
+      this.saveUsers();
+    }
+
+    // Queue for Stage 3 async AI auto-tagging
+    try {
+      const queueEntry = JSON.stringify({
+        user_id: userId,
+        id: row.id,
+        ext: row.ext,
+        mime: row.mime,
+        media_kind: row.media_kind,
+        folder: row.folder,
+        orig_name: row.orig_name,
+        queued_at: row.uploaded_at,
+      });
+      fs.appendFileSync(this.taggingQueueFile, `${queueEntry}\n`, 'utf8');
+    } catch (err) {
+      console.warn('[users_store] failed to append tagging queue:', err.message);
+    }
+
+    return { deduplicated: false, item: indexCatalogRow({ ...row, media_origin: 'user' }, userId) };
+  }
+
+  markAssetHasThumb(userId, assetId) {
+    const catPath = this.getUserCatalogPath(userId);
+    if (!catPath || !fs.existsSync(catPath)) return false;
+    const doc = readJsonSafe(catPath, { version: 2, user_id: userId, items: [] });
+    const row = (doc.items || []).find((it) => it.id === assetId);
+    if (!row) return false;
+    row.has_thumb = true;
+    atomicWriteJson(catPath, doc);
+    this.invalidateUserCatalog(userId);
+    return true;
   }
 
   issueSession(userId, deviceLabel = 'Client') {
@@ -316,6 +528,8 @@ export class UsersStore {
       role: 'user',
       password_hash: hashPassword(pwd),
       quota_max_items: 10000,
+      quota_max_bytes: DEFAULT_USER_QUOTA_BYTES,
+      used_bytes: 0,
       created_at: new Date().toISOString(),
     };
     this.usersData.users[userId] = user;
@@ -394,6 +608,8 @@ export class UsersStore {
       is_owner: u.role === 'owner',
       can_access_private: u.role !== 'staff',
       quota_max_items: u.quota_max_items || 10000,
+      quota_max_bytes: u.quota_max_bytes || (u.role === 'owner' ? DEFAULT_OWNER_QUOTA_BYTES : DEFAULT_USER_QUOTA_BYTES),
+      used_bytes: u.used_bytes || 0,
     };
   }
 }

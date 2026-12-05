@@ -14,10 +14,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -52,6 +55,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import android.widget.VideoView
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.core.app.NotificationCompat
@@ -388,6 +392,7 @@ class FloatingSearchService : Service() {
         showBubble()
         checkCapabilitiesAndUpdateAsync()
         scheduleTempGalleryCleanup(delayMs = 1500L)
+        LocalSyncManager.registerObserver(this)
         WeChatInputWatcherService.listener = { rawText ->
             onWeChatTextChanged(rawText)
         }
@@ -402,6 +407,7 @@ class FloatingSearchService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        LocalSyncManager.unregisterObserver(this)
         WeChatInputWatcherService.listener = null
         searchDebounce?.let { mainHandler.removeCallbacks(it) }
         autoDebounce?.let { mainHandler.removeCallbacks(it) }
@@ -2571,10 +2577,11 @@ class FloatingSearchService : Service() {
                 val p = centerPos + delta
                 if (p in previewItems.indices) {
                     val it = previewItems[p]
+                    if (it.mediaKind == "video") continue
                     val key = "p_${it.id}"
-                    if (ApiClient.getCachedBitmap(key) == null) {
+                    if (ApiClient.getCachedBitmap(key) == null && it.mediaKind != "gif") {
                         netPool.execute {
-                            ApiClient.loadBitmap(this, url, tok, it.previewUrl, key, "share")
+                            ApiClient.loadBitmap(this, url, tok, it.originalUrl, key, "share")
                         }
                     }
                 }
@@ -2584,9 +2591,26 @@ class FloatingSearchService : Service() {
         fun bindMeta() {
             if (idx !in previewItems.indices) return
             val item = previewItems[idx]
-            titleTv.text = "(${idx + 1}/${previewItems.size}) ${item.displayTitle()}"
+            val kindTag = when (item.mediaKind) {
+                "gif" -> "[GIF] "
+                "video" -> "[视频 ${item.formatDuration()}] ".trimEnd() + " "
+                else -> ""
+            }
+            titleTv.text = "(${idx + 1}/${previewItems.size}) $kindTag${item.displayTitle()}"
             warnTv.visibility = if (item.isPrivate) View.VISIBLE else View.GONE
-            descTv.text = "${item.summary}\n${item.parts.joinToString("·")}  ${item.color}  ${item.width}×${item.height}  (左右滑切图 · 双击放大)".trim()
+            val fmtInfo = listOf(
+                item.ext.uppercase(),
+                item.formatSize(),
+                if (item.width > 0 && item.height > 0) "${item.width}×${item.height}" else "",
+                if (item.mediaKind == "video") item.formatDuration() else ""
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+            val hint = when (item.mediaKind) {
+                "video" -> "(点画面播放原画视频 · 左右滑切换)"
+                "gif" -> "(原画GIF动图 · 左右滑切换)"
+                else -> "(原图无损 · 左右滑切图 · 双击放大)"
+            }
+            val metaLine = listOf(item.parts.joinToString("·"), item.color, fmtInfo, hint).filter { it.isNotBlank() }.joinToString("  ")
+            descTv.text = "${item.summary}\n$metaLine".trim()
             val isSel = selectedMap.containsKey(item.id)
             selBtn.text = if (isSel) "✅ 已勾选(${selectedMap.size})" else "☐ 勾选多发"
             selBtn.background = clickableBg(
@@ -2690,22 +2714,32 @@ class FloatingSearchService : Service() {
     private fun sendSingleViaGalleryBubble(item: PictureItem) {
         val url = Prefs.getServerUrl(this)
         val tok = Prefs.getApiToken(this)
-        Toast.makeText(this, "正在拉取高清图...", Toast.LENGTH_SHORT).show()
+        val kindLabel = when (item.mediaKind) {
+            "video" -> "原画视频"
+            "gif" -> "原画动图"
+            else -> "无损原图"
+        }
+        Toast.makeText(this, "正在拉取$kindLabel...", Toast.LENGTH_SHORT).show()
         netPool.execute {
             WeChatSender.cleanupExpiredTempGallery(this)
-            val file = ApiClient.ensureDiskFile(this, url, tok, item.previewUrl, "share/p_${item.id}.jpg")
-            val ok = if (file != null) WeChatSender.saveToLatestGallery(this, file, item.id) else false
+            val file = ApiClient.ensureDiskFile(this, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
+            val ok = if (file != null) {
+                WeChatSender.saveToLatestGallery(this, file, item.id, mimeType = item.mime, ext = item.ext, mediaKind = item.mediaKind)
+            } else {
+                false
+            }
             mainHandler.post {
                 if (ok && file != null) {
-                    // Copy image URI to clipboard on main thread while overlay is still focused
-                    WeChatSender.copyImageUriToClipboard(this, file)
+                    if (item.mediaKind != "video") {
+                        WeChatSender.copyImageUriToClipboard(this, file)
+                    }
                     scheduleTempGalleryCleanup()
                     val chat = shortChatLabel(8)
                     val targetNote = if (chat.isNotBlank()) "给「$chat」" else "给当前聊天"
                     collapsePanel(immediate = true)
                     Toast.makeText(
                         this,
-                        "✅ 已备好最新图$targetNote！点微信「+」气泡直发（90秒后自动清相册·0残留）",
+                        "✅ 已备好$kindLabel$targetNote！点微信「+」气泡直发（90秒后自动清相册·0残留）",
                         Toast.LENGTH_LONG
                     ).show()
                 } else {
@@ -2718,16 +2752,16 @@ class FloatingSearchService : Service() {
     private fun shareSingleToWeChat(item: PictureItem) {
         val url = Prefs.getServerUrl(this)
         val tok = Prefs.getApiToken(this)
-        Toast.makeText(this, "正在准备高清图...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "正在准备无损原文件...", Toast.LENGTH_SHORT).show()
         netPool.execute {
-            val file = ApiClient.ensureDiskFile(this, url, tok, item.previewUrl, "share/p_${item.id}.jpg")
+            val file = ApiClient.ensureDiskFile(this, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
             mainHandler.post {
                 if (file != null) {
                     prepareContactPasteHelperIfKnown()
-                    WeChatSender.shareImagesToWeChat(this, listOf(file))
+                    WeChatSender.shareMediaToWeChat(this, listOf(file), listOf(item.mime))
                     mainHandler.postDelayed({ collapsePanel(immediate = true) }, 120)
                 } else {
-                    Toast.makeText(this, "图片下载失败", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "文件下载失败", Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -2738,19 +2772,15 @@ class FloatingSearchService : Service() {
         if (picks.isEmpty()) return
         val url = Prefs.getServerUrl(this)
         val tok = Prefs.getApiToken(this)
-        Toast.makeText(this, "正在按序准备 ${picks.size} 张高清图...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "正在按序准备 ${picks.size} 个无损原文件...", Toast.LENGTH_SHORT).show()
         netPool.execute {
             WeChatSender.cleanupExpiredTempGallery(this)
-            val files = mutableListOf<File>()
-            val ids = mutableListOf<String>()
+            val pairs = mutableListOf<Pair<PictureItem, File>>()
             for (item in picks) {
-                val f = ApiClient.ensureDiskFile(this, url, tok, item.previewUrl, "share/p_${item.id}.jpg")
-                if (f != null) {
-                    files.add(f)
-                    ids.add(item.id)
-                }
+                val f = ApiClient.ensureDiskFile(this, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
+                if (f != null) pairs.add(Pair(item, f))
             }
-            val savedCount = WeChatSender.saveBatchToLatestGallery(this, files, ids)
+            val savedCount = WeChatSender.saveBatchToLatestGallery(this, pairs)
             mainHandler.post {
                 if (savedCount > 0) {
                     scheduleTempGalleryCleanup()
@@ -2762,7 +2792,7 @@ class FloatingSearchService : Service() {
                     collapsePanel(immediate = true)
                     Toast.makeText(
                         this,
-                        "✅ 已备好 $savedCount 张最新图$targetNote！点微信「+ → 相册」前 $savedCount 张发（90秒后自动清相册·0残留）",
+                        "✅ 已备好 $savedCount 个最新原文件$targetNote！点微信「+ → 相册」前 $savedCount 项发（90秒后自动清相册·0残留）",
                         Toast.LENGTH_LONG
                     ).show()
                 } else {
@@ -2777,12 +2807,16 @@ class FloatingSearchService : Service() {
         if (picks.isEmpty()) return
         val url = Prefs.getServerUrl(this)
         val tok = Prefs.getApiToken(this)
-        Toast.makeText(this, "正在准备 ${picks.size} 张高清图...", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "正在准备 ${picks.size} 个无损原文件...", Toast.LENGTH_SHORT).show()
         netPool.execute {
             val files = mutableListOf<File>()
+            val mimes = mutableListOf<String>()
             for (item in picks) {
-                val f = ApiClient.ensureDiskFile(this, url, tok, item.previewUrl, "share/p_${item.id}.jpg")
-                if (f != null) files.add(f)
+                val f = ApiClient.ensureDiskFile(this, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
+                if (f != null) {
+                    files.add(f)
+                    mimes.add(item.mime)
+                }
             }
             mainHandler.post {
                 if (files.isNotEmpty()) {
@@ -2790,37 +2824,94 @@ class FloatingSearchService : Service() {
                     updateMultiBarUi()
                     adapter?.notifyDataSetChanged()
                     prepareContactPasteHelperIfKnown()
-                    WeChatSender.shareImagesToWeChat(this, files)
+                    WeChatSender.shareMediaToWeChat(this, files, mimes)
                     mainHandler.postDelayed({ collapsePanel(immediate = true) }, 120)
                 } else {
-                    Toast.makeText(this, "高清图下载失败", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "原文件下载失败", Toast.LENGTH_SHORT).show()
                 }
             }
         }
     }
 
-    // ==================== 6. Adapters (Preview Swipe Pager + 3-Column Thumbnail Grid) ====================
+    // ==================== 6. Adapters (Lossless Image/GIF/Video Preview Pager + 3-Column Thumbnail Grid) ====================
 
     private inner class PreviewPagerAdapter(
         private val items: List<PictureItem>,
     ) : RecyclerView.Adapter<PreviewPagerAdapter.PVH>() {
 
-        inner class PVH(val img: ImageView, var zoomed: Boolean = false) : RecyclerView.ViewHolder(img)
+        inner class PVH(
+            val root: FrameLayout,
+            val img: ImageView,
+            val videoView: VideoView,
+            val playBtn: TextView,
+            var zoomed: Boolean = false,
+            var animDrawable: android.graphics.drawable.Drawable? = null,
+        ) : RecyclerView.ViewHolder(root)
+
+        private fun resetMediaHolder(holder: PVH) {
+            holder.zoomed = false
+            holder.img.animate().cancel()
+            holder.img.scaleX = 1f
+            holder.img.scaleY = 1f
+            holder.img.visibility = View.VISIBLE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val d = holder.animDrawable
+                if (d is AnimatedImageDrawable) {
+                    try { d.stop() } catch (_: Exception) {}
+                }
+            }
+            holder.animDrawable = null
+            try { holder.videoView.stopPlayback() } catch (_: Exception) {}
+            holder.videoView.visibility = View.GONE
+            holder.playBtn.visibility = View.GONE
+        }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PVH {
-            val iv = ImageView(parent.context).apply {
+            val root = FrameLayout(parent.context).apply {
                 layoutParams = RecyclerView.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
+                setBackgroundColor(Color.BLACK)
+            }
+            val iv = ImageView(parent.context).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setBackgroundColor(Color.BLACK)
                 isClickable = true
             }
-            val holder = PVH(iv)
+            root.addView(iv, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+
+            val vv = VideoView(parent.context).apply {
+                visibility = View.GONE
+            }
+            root.addView(vv, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            ))
+
+            val playBtn = TextView(parent.context).apply {
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                background = clickableBg(Color.parseColor("#CC0F172A"), Color.parseColor("#EE1E293B"), Color.parseColor("#38BDF8"), 24)
+                setPadding(dp(18), dp(10), dp(18), dp(10))
+                visibility = View.GONE
+            }
+            root.addView(playBtn, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            ))
+
+            val holder = PVH(root, iv, vv, playBtn)
             val gd = GestureDetector(parent.context, object : GestureDetector.SimpleOnGestureListener() {
                 override fun onDown(e: MotionEvent): Boolean = true
                 override fun onDoubleTap(e: MotionEvent): Boolean {
+                    if (vv.visibility == View.VISIBLE) return false
                     holder.zoomed = !holder.zoomed
                     if (holder.zoomed) {
                         iv.pivotX = e.x
@@ -2836,41 +2927,124 @@ class FloatingSearchService : Service() {
                 gd.onTouchEvent(ev)
                 false
             }
+            vv.setOnClickListener {
+                try {
+                    if (vv.isPlaying) vv.pause() else vv.start()
+                } catch (_: Exception) {
+                }
+            }
             return holder
         }
 
         override fun onViewRecycled(holder: PVH) {
-            holder.zoomed = false
-            holder.img.animate().cancel()
-            holder.img.scaleX = 1f
-            holder.img.scaleY = 1f
+            resetMediaHolder(holder)
             super.onViewRecycled(holder)
         }
 
         override fun getItemCount(): Int = items.size
 
         override fun onBindViewHolder(holder: PVH, position: Int) {
-            holder.zoomed = false
-            holder.img.animate().cancel()
-            holder.img.scaleX = 1f
-            holder.img.scaleY = 1f
+            resetMediaHolder(holder)
             val item = items[position]
+            val bindTag = "orig_${item.id}"
+            holder.img.tag = bindTag
+            val url = Prefs.getServerUrl(this@FloatingSearchService)
+            val tok = Prefs.getApiToken(this@FloatingSearchService)
+
+            // Instant thumbnail placeholder
+            holder.img.setImageBitmap(ApiClient.getCachedBitmap("t_${item.id}"))
+
+            if (item.mediaKind == "video") {
+                val durStr = item.formatDuration()
+                val szStr = item.formatSize()
+                val meta = listOf(durStr, szStr).filter { it.isNotBlank() }.joinToString(" · ")
+                holder.playBtn.text = if (meta.isNotBlank()) "▶ 播放原画视频 ($meta)" else "▶ 播放原画视频"
+                holder.playBtn.visibility = View.VISIBLE
+                holder.playBtn.setOnClickListener {
+                    holder.playBtn.text = "⏳ 正在缓冲原画视频..."
+                    netPool.execute {
+                        val file = ApiClient.ensureDiskFile(
+                            this@FloatingSearchService,
+                            url,
+                            tok,
+                            item.originalUrl,
+                            "share/orig_${item.id}.${item.ext}"
+                        )
+                        mainHandler.post {
+                            if (holder.img.tag != bindTag) return@post
+                            if (file != null) {
+                                holder.playBtn.visibility = View.GONE
+                                holder.img.visibility = View.GONE
+                                holder.videoView.visibility = View.VISIBLE
+                                holder.videoView.setVideoURI(Uri.fromFile(file))
+                                holder.videoView.setOnPreparedListener { mp ->
+                                    mp.isLooping = true
+                                    holder.videoView.start()
+                                }
+                                holder.videoView.setOnErrorListener { _, _, _ ->
+                                    holder.videoView.visibility = View.GONE
+                                    holder.img.visibility = View.VISIBLE
+                                    holder.playBtn.visibility = View.VISIBLE
+                                    holder.playBtn.text = "⚠️ 该格式暂不支持内嵌播放，可直接点下方转发"
+                                    true
+                                }
+                            } else {
+                                holder.playBtn.text = "❌ 视频加载失败，点此重试"
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
+            if (item.mediaKind == "gif" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                netPool.execute {
+                    val file = ApiClient.ensureDiskFile(
+                        this@FloatingSearchService,
+                        url,
+                        tok,
+                        item.originalUrl,
+                        "share/orig_${item.id}.${item.ext}"
+                    )
+                    if (file != null) {
+                        val drawable = try {
+                            ImageDecoder.decodeDrawable(ImageDecoder.createSource(file))
+                        } catch (_: Exception) {
+                            null
+                        }
+                        mainHandler.post {
+                            if (holder.img.tag != bindTag) return@post
+                            if (drawable != null) {
+                                holder.img.setImageDrawable(drawable)
+                                if (drawable is AnimatedImageDrawable) {
+                                    holder.animDrawable = drawable
+                                    drawable.start()
+                                }
+                            }
+                        }
+                    }
+                }
+                return
+            }
+
             val hdKey = "p_${item.id}"
-            holder.img.tag = hdKey
             val cachedHd = ApiClient.getCachedBitmap(hdKey)
             if (cachedHd != null) {
                 holder.img.setImageBitmap(cachedHd)
                 return
             }
-            // Instant thumbnail placeholder while HD preview loads
-            holder.img.setImageBitmap(ApiClient.getCachedBitmap("t_${item.id}"))
-            val url = Prefs.getServerUrl(this@FloatingSearchService)
-            val tok = Prefs.getApiToken(this@FloatingSearchService)
             netPool.execute {
-                val hd = ApiClient.loadBitmap(this@FloatingSearchService, url, tok, item.previewUrl, hdKey, "share")
+                val file = ApiClient.ensureDiskFile(
+                    this@FloatingSearchService,
+                    url,
+                    tok,
+                    item.originalUrl,
+                    "share/orig_${item.id}.${item.ext}"
+                )
+                val hd = if (file != null) ApiClient.decodeBoundedBitmap(file, 2048) else null
                 if (hd != null) {
                     mainHandler.post {
-                        if (holder.img.tag == hdKey) {
+                        if (holder.img.tag == bindTag) {
                             holder.img.setImageBitmap(hd)
                         }
                     }
@@ -2889,6 +3063,7 @@ class FloatingSearchService : Service() {
             val img: ImageView,
             val title: TextView,
             val privBadge: TextView,
+            val mediaBadge: TextView,
             val checkBtn: TextView,
         ) : RecyclerView.ViewHolder(container)
 
@@ -2933,6 +3108,18 @@ class FloatingSearchService : Service() {
                 Gravity.TOP or Gravity.START
             ).apply { setMargins(dp(4), dp(4), 0, 0) })
 
+            val mediaBadge = TextView(parent.context).apply {
+                textSize = 9.5f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(5), dp(1), dp(5), dp(1))
+                visibility = View.GONE
+            }
+            box.addView(mediaBadge, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START
+            ).apply { setMargins(dp(4), 0, 0, dp(28)) })
+
             val checkBtn = TextView(parent.context).apply {
                 textSize = 11f
                 setTextColor(Color.WHITE)
@@ -2942,7 +3129,7 @@ class FloatingSearchService : Service() {
                 dp(26), dp(26), Gravity.TOP or Gravity.END
             ).apply { setMargins(0, dp(3), dp(3), 0) })
 
-            return VH(box, img, title, privBadge, checkBtn)
+            return VH(box, img, title, privBadge, mediaBadge, checkBtn)
         }
 
         override fun getItemCount(): Int = currentItems.size
@@ -2951,6 +3138,23 @@ class FloatingSearchService : Service() {
             val item = currentItems[position]
             holder.title.text = item.displayTitle()
             holder.privBadge.visibility = if (item.isPrivate) View.VISIBLE else View.GONE
+
+            when (item.mediaKind) {
+                "gif" -> {
+                    holder.mediaBadge.text = "GIF"
+                    holder.mediaBadge.background = roundedBg(Color.parseColor("#CC7C3AED"), 0, 4)
+                    holder.mediaBadge.visibility = View.VISIBLE
+                }
+                "video" -> {
+                    val d = item.formatDuration()
+                    holder.mediaBadge.text = if (d.isNotBlank()) "▶ $d" else "▶ 视频"
+                    holder.mediaBadge.background = roundedBg(Color.parseColor("#CC0F172A"), Color.parseColor("#38BDF8"), 4)
+                    holder.mediaBadge.visibility = View.VISIBLE
+                }
+                else -> {
+                    holder.mediaBadge.visibility = View.GONE
+                }
+            }
 
             val selected = selectedMap.containsKey(item.id)
             holder.checkBtn.text = if (selected) "✓" else ""
