@@ -3,6 +3,7 @@ package com.qubaobao.picturemanager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -19,11 +20,179 @@ import java.io.FileOutputStream
 object WeChatSender {
     private const val WECHAT_PKG = "com.tencent.mm"
     private const val WECHAT_SHARE_IMG_UI = "com.tencent.mm.ui.tools.ShareImgUI"
+    private const val TEMP_PREFS = "qbb_temp_gallery_v1"
+    private const val KEY_ENTRIES = "entries"
+    private const val TEMP_DIR_NAME = "QuBaoBaoSend"
+
+    /**
+     * Auto-delete temporary gallery copies 90 seconds after creation so Xiaomi/Android Gallery
+     * stays 100% spotless ("相册 0 残留"). Once WeChat sends a photo, WeChat keeps its own internal
+     * copy, so removing our temp MediaStore copy never breaks sent chat messages.
+     */
+    const val TEMP_GALLERY_TTL_MS = 90_000L
+
+    private val tempTrackLock = Any()
+
+    private fun recordTempGalleryEntry(ctx: Context, ref: String, savedAtMs: Long) {
+        synchronized(tempTrackLock) {
+            val prefs = ctx.applicationContext.getSharedPreferences(TEMP_PREFS, Context.MODE_PRIVATE)
+            val existing = prefs.getStringSet(KEY_ENTRIES, emptySet()).orEmpty().toMutableSet()
+            existing.add("$savedAtMs|$ref")
+            prefs.edit().putStringSet(KEY_ENTRIES, existing).apply()
+        }
+    }
+
+    /**
+     * Silently deletes all app-owned temporary photos in Pictures/QuBaoBaoSend older than [maxAgeMs].
+     * Because our app inserted these MediaStore rows itself, Android 10–15 Scoped Storage allows
+     * silent permanent deletion (zero confirmation popup, zero Trash Bin residue).
+     *
+     * Returns the remaining milliseconds until the next unexpired temp photo should be cleaned
+     * (0L if nothing remains pending).
+     */
+    fun cleanupExpiredTempGallery(ctx: Context, maxAgeMs: Long = TEMP_GALLERY_TTL_MS): Long {
+        val appCtx = ctx.applicationContext
+        val nowMs = System.currentTimeMillis()
+        var nextRemainingMs = 0L
+
+        // Pass 1: Delete tracked URIs / paths persisted across process restarts
+        synchronized(tempTrackLock) {
+            val prefs = appCtx.getSharedPreferences(TEMP_PREFS, Context.MODE_PRIVATE)
+            val entries = prefs.getStringSet(KEY_ENTRIES, emptySet()).orEmpty()
+            if (entries.isNotEmpty()) {
+                val keep = mutableSetOf<String>()
+                for (raw in entries) {
+                    val sep = raw.indexOf('|')
+                    if (sep <= 0 || sep >= raw.length - 1) continue
+                    val savedAt = raw.substring(0, sep).toLongOrNull() ?: 0L
+                    val ref = raw.substring(sep + 1)
+                    val age = nowMs - savedAt
+                    if (maxAgeMs <= 0L || age >= maxAgeMs) {
+                        deleteSingleTempRef(appCtx, ref)
+                    } else {
+                        keep.add(raw)
+                        val remain = maxAgeMs - age
+                        if (nextRemainingMs == 0L || remain < nextRemainingMs) {
+                            nextRemainingMs = remain
+                        }
+                    }
+                }
+                if (keep.size != entries.size) {
+                    prefs.edit().putStringSet(KEY_ENTRIES, keep).apply()
+                }
+            }
+        }
+
+        // Pass 2: Sweep any app-owned orphan QBB_* rows inside Pictures/QuBaoBaoSend
+        // (also cleans leftovers from older APK versions like v0.8.x / v0.9.0!)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val resolver = appCtx.contentResolver
+                val proj = arrayOf(
+                    MediaStore.Images.Media._ID,
+                    MediaStore.Images.Media.DISPLAY_NAME,
+                    MediaStore.Images.Media.DATE_ADDED,
+                    MediaStore.Images.Media.RELATIVE_PATH
+                )
+                val sel = "${MediaStore.Images.Media.DISPLAY_NAME} LIKE ?"
+                val args = arrayOf("QBB_%")
+                resolver.query(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, proj, sel, args, null)?.use { c ->
+                    val idCol = c.getColumnIndex(MediaStore.Images.Media._ID)
+                    val nameCol = c.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                    val addedCol = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
+                    val pathCol = c.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+                    while (c.moveToNext()) {
+                        if (idCol < 0) continue
+                        val rel = if (pathCol >= 0) c.getString(pathCol).orEmpty() else ""
+                        if (!rel.contains(TEMP_DIR_NAME, ignoreCase = true)) continue
+                        val name = if (nameCol >= 0) c.getString(nameCol).orEmpty() else ""
+                        val addedMs = if (addedCol >= 0) c.getLong(addedCol) * 1000L else 0L
+                        val nameTsMs = parseTimestampFromName(name)
+                        // Batch sends can offset timestamps up to +9s; use the earlier of added/name or clamp safely
+                        val refMs = when {
+                            nameTsMs > 0L && addedMs > 0L -> minOf(nameTsMs, addedMs)
+                            nameTsMs > 0L -> nameTsMs
+                            else -> addedMs
+                        }
+                        val age = nowMs - refMs
+                        if (maxAgeMs <= 0L || age >= maxAgeMs) {
+                            val rowId = c.getLong(idCol)
+                            val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, rowId)
+                            try {
+                                resolver.delete(uri, null, null)
+                            } catch (_: Exception) {
+                            }
+                        } else {
+                            val remain = maxAgeMs - age
+                            if (nextRemainingMs == 0L || remain < nextRemainingMs) {
+                                nextRemainingMs = remain
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        } else {
+            try {
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    TEMP_DIR_NAME
+                )
+                if (dir.isDirectory) {
+                    val files = dir.listFiles().orEmpty()
+                    for (f in files) {
+                        if (!f.name.startsWith("QBB_")) continue
+                        val age = nowMs - f.lastModified()
+                        if (maxAgeMs <= 0L || age >= maxAgeMs) {
+                            deleteSingleTempRef(appCtx, f.absolutePath)
+                        } else {
+                            val remain = maxAgeMs - age
+                            if (nextRemainingMs == 0L || remain < nextRemainingMs) {
+                                nextRemainingMs = remain
+                            }
+                        }
+                    }
+                    if (dir.listFiles().isNullOrEmpty()) {
+                        dir.delete()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        return nextRemainingMs
+    }
+
+    private fun parseTimestampFromName(displayName: String): Long {
+        if (!displayName.startsWith("QBB_")) return 0L
+        val secondUnderscore = displayName.indexOf('_', startIndex = 4)
+        if (secondUnderscore <= 4) return 0L
+        return displayName.substring(4, secondUnderscore).toLongOrNull() ?: 0L
+    }
+
+    private fun deleteSingleTempRef(ctx: Context, ref: String) {
+        try {
+            if (ref.startsWith("content://")) {
+                ctx.contentResolver.delete(Uri.parse(ref), null, null)
+            } else {
+                val f = File(ref)
+                if (f.exists()) f.delete()
+                @Suppress("DEPRECATION")
+                ctx.contentResolver.delete(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    "${MediaStore.Images.Media.DATA} = ?",
+                    arrayOf(ref)
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     /**
      * Channel A (Zero contact-list scrolling & zero WeChat ban risk):
      * Save HD image as the #1 newest photo in system gallery with explicit timestamps so
      * WeChat's '+' button immediately pops up "你可能要发送的照片" right inside the CURRENT chat.
+     * Automatically tracked for silent permanent deletion after TEMP_GALLERY_TTL_MS ("相册 0 残留").
      */
     fun saveToLatestGallery(
         ctx: Context,
@@ -33,11 +202,12 @@ object WeChatSender {
     ): Boolean {
         val safeName = "QBB_${timestampMs}_${displayName.take(20)}.jpg"
         val tsSec = timestampMs / 1000L
+        val createdAtRealMs = System.currentTimeMillis()
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/QuBaoBaoSend")
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/$TEMP_DIR_NAME")
                 put(MediaStore.Images.Media.DATE_ADDED, tsSec)
                 put(MediaStore.Images.Media.DATE_MODIFIED, tsSec)
                 put(MediaStore.Images.Media.DATE_TAKEN, timestampMs)
@@ -54,6 +224,7 @@ object WeChatSender {
                     put(MediaStore.Images.Media.DATE_MODIFIED, tsSec)
                 }
                 resolver.update(uri, done, null, null)
+                recordTempGalleryEntry(ctx, uri.toString(), createdAtRealMs)
                 true
             } catch (_: Exception) {
                 try {
@@ -66,7 +237,7 @@ object WeChatSender {
             try {
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                    "QuBaoBaoSend"
+                    TEMP_DIR_NAME
                 )
                 dir.mkdirs()
                 val dst = File(dir, safeName)
@@ -75,6 +246,7 @@ object WeChatSender {
                 }
                 dst.setLastModified(timestampMs)
                 MediaScannerConnection.scanFile(ctx, arrayOf(dst.absolutePath), arrayOf("image/jpeg"), null)
+                recordTempGalleryEntry(ctx, dst.absolutePath, createdAtRealMs)
                 true
             } catch (_: Exception) {
                 false
@@ -161,9 +333,29 @@ object WeChatSender {
         return true
     }
 
+    /**
+     * Copies a FileProvider image URI onto the system clipboard (must be called on main thread
+     * while focused for best OEM compatibility) and pre-grants read access to WeChat and major IMEs.
+     */
     fun copyImageUriToClipboard(ctx: Context, file: File): Boolean {
         return try {
             val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
+            val grantTargets = listOf(
+                WECHAT_PKG,
+                "com.baidu.input_mi",
+                "com.sohu.inputmethod.sogou.xiaomi",
+                "com.sohu.inputmethod.sogou",
+                "com.iflytek.inputmethod.miui",
+                "com.iflytek.inputmethod",
+                "com.tencent.wetype",
+                "com.google.android.inputmethod.latin"
+            )
+            for (pkg in grantTargets) {
+                try {
+                    ctx.grantUriPermission(pkg, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                } catch (_: Exception) {
+                }
+            }
             val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             cm.setPrimaryClip(ClipData.newUri(ctx.contentResolver, "PictureManager", uri))
             true

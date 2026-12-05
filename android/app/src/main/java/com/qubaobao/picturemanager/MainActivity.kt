@@ -70,6 +70,8 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshPermissionBadges()
+        val appCtx = applicationContext
+        Thread { WeChatSender.cleanupExpiredTempGallery(appCtx) }.start()
         if (resumeUpdateAfterInstallPerm && AppUpdater.canInstallApks(this)) {
             resumeUpdateAfterInstallPerm = false
             val info = pendingUpdateInfo

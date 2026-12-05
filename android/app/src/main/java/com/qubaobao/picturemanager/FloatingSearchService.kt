@@ -358,6 +358,7 @@ class FloatingSearchService : Service() {
     private var querySettledForVoiceReplace: Boolean = false
     private var autoDebounce: Runnable? = null
     private var autoHideStripRunnable: Runnable? = null
+    private var tempGalleryCleanupRunnable: Runnable? = null
     private var lastAutoQuery: String = ""
     private var lastAutoTimeMs: Long = 0L
     private var dismissedAutoQuery: String = ""
@@ -379,6 +380,7 @@ class FloatingSearchService : Service() {
         startAsForeground()
         showBubble()
         checkCapabilitiesAndUpdateAsync()
+        scheduleTempGalleryCleanup(delayMs = 1500L)
         WeChatInputWatcherService.listener = { rawText ->
             onWeChatTextChanged(rawText)
         }
@@ -398,6 +400,8 @@ class FloatingSearchService : Service() {
         autoDebounce?.let { mainHandler.removeCallbacks(it) }
         autoHideStripRunnable?.let { mainHandler.removeCallbacks(it) }
         contactStripHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        tempGalleryCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
+        tempGalleryCleanupRunnable = null
         sheetHeightAnimator?.cancel()
         sheetHeightAnimator = null
         stopVoiceRecognition()
@@ -415,8 +419,30 @@ class FloatingSearchService : Service() {
         panelSheet = null
         panelParams = null
         bubbleView = null
+        val appCtx = applicationContext
+        Thread { WeChatSender.cleanupExpiredTempGallery(appCtx) }.start()
         netPool.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun scheduleTempGalleryCleanup(delayMs: Long = WeChatSender.TEMP_GALLERY_TTL_MS + 2000L) {
+        tempGalleryCleanupRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            tempGalleryCleanupRunnable = null
+            if (!isRunning) return@Runnable
+            netPool.execute {
+                val remainMs = WeChatSender.cleanupExpiredTempGallery(this)
+                if (remainMs > 0L && isRunning) {
+                    mainHandler.post {
+                        if (isRunning && tempGalleryCleanupRunnable == null) {
+                            scheduleTempGalleryCleanup(remainMs.coerceAtLeast(3000L) + 1500L)
+                        }
+                    }
+                }
+            }
+        }
+        tempGalleryCleanupRunnable = r
+        mainHandler.postDelayed(r, delayMs.coerceAtLeast(500L))
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -1069,6 +1095,7 @@ class FloatingSearchService : Service() {
         }
         updateBubbleBadge(0)
         checkCapabilitiesAndUpdateAsync(forceUpdateCheck = false)
+        netPool.execute { WeChatSender.cleanupExpiredTempGallery(this) }
 
         if (lastCollapseTimeMs > 0 && System.currentTimeMillis() - lastCollapseTimeMs > PRIVATE_AUTO_RESET_MS) {
             scopeMode = "sample"
@@ -2359,17 +2386,22 @@ class FloatingSearchService : Service() {
         val tok = Prefs.getApiToken(this)
         Toast.makeText(this, "正在拉取高清图...", Toast.LENGTH_SHORT).show()
         netPool.execute {
+            WeChatSender.cleanupExpiredTempGallery(this)
             val file = ApiClient.ensureDiskFile(this, url, tok, item.previewUrl, "share/p_${item.id}.jpg")
             val ok = if (file != null) WeChatSender.saveToLatestGallery(this, file, item.id) else false
-            if (ok && file != null) {
-                WeChatSender.copyImageUriToClipboard(this, file)
-            }
             mainHandler.post {
-                if (ok) {
+                if (ok && file != null) {
+                    // Copy image URI to clipboard on main thread while overlay is still focused
+                    WeChatSender.copyImageUriToClipboard(this, file)
+                    scheduleTempGalleryCleanup()
                     val chat = shortChatLabel(8)
                     val targetNote = if (chat.isNotBlank()) "给「$chat」" else "给当前聊天"
                     collapsePanel(immediate = true)
-                    Toast.makeText(this, "✅ 已存最新照片$targetNote！点微信右下角「+」气泡直接发（免翻联系人）", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        this,
+                        "✅ 已备好最新图$targetNote！点微信「+」气泡直发（90秒后自动清相册·0残留）",
+                        Toast.LENGTH_LONG
+                    ).show()
                 } else {
                     Toast.makeText(this, "保存失败，请检查网络或相册权限", Toast.LENGTH_SHORT).show()
                 }
@@ -2402,6 +2434,7 @@ class FloatingSearchService : Service() {
         val tok = Prefs.getApiToken(this)
         Toast.makeText(this, "正在按序准备 ${picks.size} 张高清图...", Toast.LENGTH_SHORT).show()
         netPool.execute {
+            WeChatSender.cleanupExpiredTempGallery(this)
             val files = mutableListOf<File>()
             val ids = mutableListOf<String>()
             for (item in picks) {
@@ -2414,6 +2447,7 @@ class FloatingSearchService : Service() {
             val savedCount = WeChatSender.saveBatchToLatestGallery(this, files, ids)
             mainHandler.post {
                 if (savedCount > 0) {
+                    scheduleTempGalleryCleanup()
                     selectedMap.clear()
                     updateMultiBarUi()
                     adapter?.notifyDataSetChanged()
@@ -2422,7 +2456,7 @@ class FloatingSearchService : Service() {
                     collapsePanel(immediate = true)
                     Toast.makeText(
                         this,
-                        "✅ 已按序备好 $savedCount 张最新图$targetNote！点微信「+ → 相册」前 $savedCount 张直接发（免翻联系人）",
+                        "✅ 已备好 $savedCount 张最新图$targetNote！点微信「+ → 相册」前 $savedCount 张发（90秒后自动清相册·0残留）",
                         Toast.LENGTH_LONG
                     ).show()
                 } else {
