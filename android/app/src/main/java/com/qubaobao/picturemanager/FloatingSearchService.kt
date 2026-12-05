@@ -34,6 +34,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.animation.AccelerateInterpolator
@@ -207,8 +208,9 @@ class FloatingSearchService : Service() {
         var onPullMove: (dy: Float) -> Unit = {}
         var onPullEnd: (vy: Float) -> Unit = {}
 
+        private val touchSlopPx: Float = ViewConfiguration.get(ctx).scaledTouchSlop.toFloat()
         private var downRawX = 0f
-        private var downRawY = 0f
+        private var topAnchorRawY = 0f
         private var pullAnchorY = 0f
         private var pullIntercepting = false
         private var touchExcluded = false
@@ -224,65 +226,65 @@ class FloatingSearchService : Service() {
             }
         }
 
-        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = ev.rawX
-                    downRawY = ev.rawY
+                    topAnchorRawY = ev.rawY
                     pullIntercepting = false
                     touchExcluded = isExcludedFromPullIntercept(ev)
                     pullVt?.recycle()
                     pullVt = VelocityTracker.obtain()
                     addRawVelocity(ev)
-                    return false
+                    return super.dispatchTouchEvent(ev)
                 }
                 MotionEvent.ACTION_MOVE -> {
                     addRawVelocity(ev)
-                    if (!touchExcluded && !pullIntercepting) {
-                        val dx = ev.rawX - downRawX
-                        val dy = ev.rawY - downRawY
-                        // Pull-down takeover when list is already at top!
-                        if (dy > dp(10) && dy > abs(dx) * 1.35f && !canChildScrollUp()) {
-                            pullIntercepting = true
-                            pullAnchorY = ev.rawY
-                            onPullStart()
-                            return true
+                    if (pullIntercepting) {
+                        onPullMove(ev.rawY - pullAnchorY)
+                        return true
+                    }
+                    if (!touchExcluded) {
+                        if (canChildScrollUp()) {
+                            // Keep updating anchor while RecyclerView scrolls back to item 0 for a seamless handoff!
+                            downRawX = ev.rawX
+                            topAnchorRawY = ev.rawY
+                        } else {
+                            val dx = ev.rawX - downRawX
+                            val dy = ev.rawY - topAnchorRawY
+                            if (dy > touchSlopPx && dy > abs(dx) * 1.35f) {
+                                pullIntercepting = true
+                                pullAnchorY = ev.rawY
+                                val cancelEv = MotionEvent.obtain(ev).apply { action = MotionEvent.ACTION_CANCEL }
+                                try {
+                                    super.dispatchTouchEvent(cancelEv)
+                                } finally {
+                                    cancelEv.recycle()
+                                }
+                                onPullStart()
+                                return true
+                            }
                         }
                     }
-                    return pullIntercepting
+                    return super.dispatchTouchEvent(ev)
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    pullIntercepting = false
+                    if (pullIntercepting) {
+                        addRawVelocity(ev)
+                        pullVt?.computeCurrentVelocity(1000)
+                        val vy = pullVt?.yVelocity ?: 0f
+                        pullVt?.recycle()
+                        pullVt = null
+                        pullIntercepting = false
+                        onPullEnd(vy)
+                        return true
+                    }
                     pullVt?.recycle()
                     pullVt = null
-                    return false
+                    return super.dispatchTouchEvent(ev)
                 }
             }
-            return super.onInterceptTouchEvent(ev)
-        }
-
-        override fun onTouchEvent(ev: MotionEvent): Boolean {
-            if (!pullIntercepting) {
-                return super.onTouchEvent(ev)
-            }
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_MOVE -> {
-                    addRawVelocity(ev)
-                    onPullMove(ev.rawY - pullAnchorY)
-                    return true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    addRawVelocity(ev)
-                    pullVt?.computeCurrentVelocity(1000)
-                    val vy = pullVt?.yVelocity ?: 0f
-                    pullVt?.recycle()
-                    pullVt = null
-                    pullIntercepting = false
-                    onPullEnd(vy)
-                    return true
-                }
-            }
-            return true
+            return super.dispatchTouchEvent(ev)
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
