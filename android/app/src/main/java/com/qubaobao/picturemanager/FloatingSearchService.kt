@@ -3,6 +3,7 @@ package com.qubaobao.picturemanager
 import android.Manifest
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -30,6 +31,7 @@ import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -46,6 +48,8 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.GridLayoutManager
@@ -72,6 +76,90 @@ class FloatingSearchService : Service() {
         )
     }
 
+    /**
+     * Full-screen overlay root container that reliably intercepts system edge-back
+     * gestures on BOTH normal apps AND the Android Home Screen / Launcher
+     * (via Android 13+ OnBackInvokedCallback PRIORITY_OVERLAY + legacy dispatchKeyEvent).
+     */
+    private inner class BackAwareFrameLayout(
+        ctx: Context,
+        private val onBackTriggered: () -> Unit,
+    ) : FrameLayout(ctx) {
+        private var backCallbackObj: Any? = null
+
+        init {
+            isFocusable = true
+            isFocusableInTouchMode = true
+        }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                try {
+                    val cb = OnBackInvokedCallback { onBackTriggered() }
+                    findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_OVERLAY,
+                        cb
+                    )
+                    backCallbackObj = cb
+                } catch (_: Exception) {
+                }
+            }
+            post { requestFocus() }
+        }
+
+        override fun onDetachedFromWindow() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val cb = backCallbackObj as? OnBackInvokedCallback
+                if (cb != null) {
+                    try {
+                        findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(cb)
+                    } catch (_: Exception) {
+                    }
+                }
+                backCallbackObj = null
+            }
+            super.onDetachedFromWindow()
+        }
+
+        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+            if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    return true
+                }
+                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                    onBackTriggered()
+                    return true
+                }
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+    }
+
+    /**
+     * Bottom-anchored resizable sheet whose desired height smoothly animates between
+     * half-screen and full-screen, and automatically clamps cleanly above the soft keyboard.
+     */
+    private inner class ResizableSheetLayout(
+        ctx: Context,
+        var desiredHeightPx: Int,
+    ) : LinearLayout(ctx) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val availH = MeasureSpec.getSize(heightMeasureSpec)
+            val targetH = if (availH > 0) {
+                val minH = dp(240).coerceAtMost(availH)
+                desiredHeightPx.coerceIn(minH, availH)
+            } else {
+                desiredHeightPx
+            }
+            super.onMeasure(
+                widthMeasureSpec,
+                MeasureSpec.makeMeasureSpec(targetH, MeasureSpec.EXACTLY)
+            )
+        }
+    }
+
     private lateinit var wm: WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val netPool = Executors.newFixedThreadPool(4)
@@ -80,14 +168,22 @@ class FloatingSearchService : Service() {
     private var bubbleView: TextView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var stripView: View? = null
-    private var panelView: View? = null
+
+    private var panelContainer: View? = null
+    private var panelDimScrim: View? = null
+    private var panelSheet: ResizableSheetLayout? = null
     private var panelParams: WindowManager.LayoutParams? = null
-    private var previewView: View? = null
+    private var sheetHeightAnimator: ValueAnimator? = null
+    private var isPanelFullScreen: Boolean = false
+
+    private var previewContainer: View? = null
+    private var previewCardView: View? = null
 
     private var searchInput: EditText? = null
     private var clearBtnView: Button? = null
     private var micBtn: Button? = null
     private var privBtn: Button? = null
+    private var fullToggleBtn: Button? = null
     private var updatePillBtn: Button? = null
     private var intentText: TextView? = null
     private var statusText: TextView? = null
@@ -147,14 +243,19 @@ class FloatingSearchService : Service() {
         searchDebounce?.let { mainHandler.removeCallbacks(it) }
         autoDebounce?.let { mainHandler.removeCallbacks(it) }
         autoHideStripRunnable?.let { mainHandler.removeCallbacks(it) }
+        sheetHeightAnimator?.cancel()
+        sheetHeightAnimator = null
         stopVoiceRecognition()
-        cancelAndRemoveView(previewView)
+        cancelAndRemoveView(previewContainer)
         cancelAndRemoveView(stripView)
-        cancelAndRemoveView(panelView)
+        cancelAndRemoveView(panelContainer)
         cancelAndRemoveView(bubbleView)
-        previewView = null
+        previewContainer = null
+        previewCardView = null
         stripView = null
-        panelView = null
+        panelContainer = null
+        panelDimScrim = null
+        panelSheet = null
         panelParams = null
         bubbleView = null
         netPool.shutdownNow()
@@ -168,6 +269,15 @@ class FloatingSearchService : Service() {
             setColor(fillColor)
             cornerRadius = dp(radiusDp).toFloat()
             if (strokeColor != 0) setStroke(dp(1), strokeColor)
+        }
+    }
+
+    private fun sheetBg(topRadiusDp: Int): GradientDrawable {
+        val r = dp(topRadiusDp).toFloat()
+        return GradientDrawable().apply {
+            setColor(Color.parseColor("#FA0D1320"))
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            setStroke(dp(2), Color.parseColor("#38BDF8"))
         }
     }
 
@@ -254,10 +364,20 @@ class FloatingSearchService : Service() {
         }
     }
 
+    private fun removeViewImmediateSafe(v: View?) {
+        if (v == null) return
+        try {
+            wm.removeViewImmediate(v)
+        } catch (_: Exception) {
+            removeViewSafe(v)
+        }
+    }
+
     private fun cancelAndRemoveView(v: View?) {
         if (v != null) {
             v.animate().setListener(null).cancel()
-            removeViewSafe(v)
+            v.visibility = View.INVISIBLE
+            removeViewImmediateSafe(v)
         }
     }
 
@@ -291,7 +411,6 @@ class FloatingSearchService : Service() {
         querySettledForVoiceReplace = false
         updateBubbleBadge(0)
         setQueryProgrammatically("", markSettled = false)
-        // Reset IME composing buffer (Sogou / WeChat IME / Baidu / iFlytek) so deleted text never bounces back!
         searchInput?.let { inp ->
             try {
                 val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -357,6 +476,7 @@ class FloatingSearchService : Service() {
             gravity = Gravity.TOP or Gravity.END
             x = dp(6)
             y = Prefs.getBubbleY(this@FloatingSearchService, defaultY).coerceIn(minY, maxY)
+            windowAnimations = 0
         }
 
         var downRawX = 0f
@@ -431,7 +551,6 @@ class FloatingSearchService : Service() {
                 mainHandler.post {
                     if (!isRunning) return@post
                     val now = System.currentTimeMillis()
-                    // Do not resurrect a query the user explicitly cleared recently
                     if (res.suggestedQuery == dismissedAutoQuery && now - dismissedAutoTimeMs < AUTO_SUGGEST_TTL_MS) {
                         return@post
                     }
@@ -439,7 +558,7 @@ class FloatingSearchService : Service() {
                     lastAutoTimeMs = now
                     updateBubbleBadge(res.total)
 
-                    if (panelView == null && previewView == null) {
+                    if (panelContainer == null && previewContainer == null) {
                         showQuickSuggestionStrip(res.suggestedQuery, res.total, res.items)
                     }
                 }
@@ -471,21 +590,27 @@ class FloatingSearchService : Service() {
 
     private fun dismissQuickStrip(animated: Boolean = true) {
         autoHideStripRunnable?.let { mainHandler.removeCallbacks(it) }
+        val wrapper = stripView as? ViewGroup
         val v = stripView ?: return
         stripView = null
-        v.animate().setListener(null).cancel()
+        val content = wrapper?.getChildAt(0) ?: v
+        content.animate().setListener(null).cancel()
         if (!animated) {
-            removeViewSafe(v)
+            v.visibility = View.INVISIBLE
+            removeViewImmediateSafe(v)
             return
         }
         var removed = false
         fun finishRemove() {
             if (removed) return
             removed = true
-            removeViewSafe(v)
+            content.alpha = 0f
+            content.visibility = View.INVISIBLE
+            v.visibility = View.INVISIBLE
+            removeViewImmediateSafe(v)
         }
-        v.animate()
-            .translationY(-dp(90).toFloat())
+        content.animate()
+            .translationY(-dp(96).toFloat())
             .alpha(0f)
             .setDuration(160)
             .setInterpolator(AccelerateInterpolator())
@@ -500,6 +625,7 @@ class FloatingSearchService : Service() {
         if (!isRunning) return
         dismissQuickStrip(animated = false)
 
+        val wrapper = FrameLayout(this)
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
@@ -586,6 +712,10 @@ class FloatingSearchService : Service() {
         }
         scroll.addView(row)
         bar.addView(scroll)
+        wrapper.addView(bar, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT
+        ))
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -598,12 +728,13 @@ class FloatingSearchService : Service() {
             x = 0
             y = dp(42)
             width = resources.displayMetrics.widthPixels - dp(20)
+            windowAnimations = 0
         }
 
-        bar.translationY = -dp(90).toFloat()
+        bar.translationY = -dp(96).toFloat()
         bar.alpha = 0f
-        stripView = bar
-        wm.addView(bar, lp)
+        stripView = wrapper
+        wm.addView(wrapper, lp)
         bar.animate()
             .translationY(0f)
             .alpha(1f)
@@ -616,15 +747,14 @@ class FloatingSearchService : Service() {
         mainHandler.postDelayed(hideTask, 45_000L)
     }
 
-    // ==================== 2. Expandable Half-Screen Search Overlay (Animated + Full Detach on Close) ====================
+    // ==================== 2. Half-Screen <-> Full-Screen Draggable Bottom Sheet ====================
 
     private fun openPanel(prefillQuery: String? = null) {
         if (!isRunning) return
-        // If panel is mid-collapse animation, finalize detach immediately so rapid re-open never drops!
-        if (isPanelAnimatingOut && panelView != null) {
+        if (isPanelAnimatingOut && panelContainer != null) {
             collapsePanel(immediate = true)
         }
-        if (panelView != null) {
+        if (panelContainer != null) {
             if (!prefillQuery.isNullOrBlank()) {
                 lastManualQuery = prefillQuery
                 setQueryProgrammatically(prefillQuery, markSettled = true)
@@ -634,6 +764,7 @@ class FloatingSearchService : Service() {
         }
 
         isPanelAnimatingOut = false
+        isPanelFullScreen = false
         dismissQuickStrip(animated = false)
         bubbleView?.let { b ->
             b.animate().setListener(null).cancel()
@@ -649,12 +780,10 @@ class FloatingSearchService : Service() {
             scopeMode = "sample"
         }
 
-        // Priority: explicit prefill > fresh (<90s) auto-detected WeChat intent > user's last manual query
         val initialQuery = when {
             !prefillQuery.isNullOrBlank() -> prefillQuery
             lastAutoQuery.isNotBlank() && System.currentTimeMillis() - lastAutoTimeMs <= AUTO_SUGGEST_TTL_MS -> {
                 val q = lastAutoQuery
-                // Consume once so clearing inside the panel is never unexpectedly undone
                 lastAutoQuery = ""
                 lastAutoTimeMs = 0L
                 q
@@ -663,86 +792,201 @@ class FloatingSearchService : Service() {
         }
 
         val dm = resources.displayMetrics
-        val panelHeight = (dm.heightPixels * 0.62f).toInt()
+        val halfHeightPx = (dm.heightPixels * 0.62f).toInt()
 
-        val root = object : LinearLayout(this) {
-            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
-                    collapsePanel()
-                    return true
-                }
-                return super.dispatchKeyEvent(event)
-            }
+        // Full-screen transparent overlay host:
+        // 1) Guarantees reliable edge-back gesture on Launcher/Desktop & apps via OnBackInvokedCallback
+        // 2) Animates child sheetCard smoothly without WindowManager root-view flash-back
+        // 3) Supports buttery 60fps drag up to Full-Screen and down to Half-Screen / Close
+        val container = BackAwareFrameLayout(this) { collapsePanel() }
 
-            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                if (ev.action == MotionEvent.ACTION_OUTSIDE) {
-                    collapsePanel()
-                    return true
-                }
-                return super.dispatchTouchEvent(ev)
-            }
-        }.apply {
+        val dimScrim = View(this).apply {
+            setBackgroundColor(Color.parseColor("#66000000"))
+            alpha = 0f
+            setOnClickListener { collapsePanel() }
+        }
+        container.addView(dimScrim, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        val sheetCard = ResizableSheetLayout(this, halfHeightPx).apply {
             orientation = LinearLayout.VERTICAL
-            isFocusableInTouchMode = true
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FA0D1320"))
-                cornerRadii = floatArrayOf(
-                    dp(18).toFloat(), dp(18).toFloat(),
-                    dp(18).toFloat(), dp(18).toFloat(),
-                    0f, 0f, 0f, 0f
-                )
-                setStroke(dp(2), Color.parseColor("#38BDF8"))
-            }
-            setPadding(dp(10), dp(6), dp(10), dp(8))
+            isClickable = true
+            background = sheetBg(18)
+            setPadding(dp(10), dp(4), dp(10), dp(8))
         }
 
-        // Top Drag Handle Bar (supports swipe-down to smoothly dismiss like native bottom sheets!)
+        fun getFullHeightPx(): Int {
+            val ch = container.height
+            return if (ch > halfHeightPx) {
+                (ch - dp(6)).coerceAtLeast(halfHeightPx)
+            } else {
+                (dm.heightPixels * 0.92f).toInt()
+            }
+        }
+
+        fun updateFullToggleUi() {
+            fullToggleBtn?.text = if (isPanelFullScreen) "半屏" else "全屏"
+            sheetCard.background = sheetBg(if (isPanelFullScreen) 12 else 18)
+        }
+
+        fun snapSheetState(expanded: Boolean, animate: Boolean = true) {
+            sheetHeightAnimator?.cancel()
+            sheetHeightAnimator = null
+            val targetH = if (expanded) getFullHeightPx() else halfHeightPx
+            isPanelFullScreen = expanded
+            updateFullToggleUi()
+
+            if (!animate) {
+                sheetCard.animate().setListener(null).cancel()
+                sheetCard.translationY = 0f
+                sheetCard.desiredHeightPx = targetH
+                sheetCard.requestLayout()
+                dimScrim.animate().setListener(null).cancel()
+                dimScrim.alpha = 1f
+                return
+            }
+
+            if (sheetCard.translationY != 0f) {
+                sheetCard.animate()
+                    .setListener(null)
+                    .translationY(0f)
+                    .setDuration(190)
+                    .setInterpolator(DecelerateInterpolator(1.5f))
+                    .start()
+            }
+            dimScrim.animate().setListener(null).alpha(1f).setDuration(180).start()
+
+            val startH = sheetCard.desiredHeightPx
+            if (startH != targetH) {
+                val anim = ValueAnimator.ofInt(startH, targetH).apply {
+                    duration = 220
+                    interpolator = DecelerateInterpolator(1.6f)
+                    addUpdateListener { va ->
+                        sheetCard.desiredHeightPx = va.animatedValue as Int
+                        sheetCard.requestLayout()
+                    }
+                }
+                sheetHeightAnimator = anim
+                anim.start()
+            }
+        }
+
+        // Shared smooth vertical drag touch handler (works on top handle bar AND header title area!)
+        fun attachSheetDragTouch(targetView: View, toggleOnTap: Boolean) {
+            var downRawY = 0f
+            var startH = halfHeightPx
+            var moved = false
+            var vt: VelocityTracker? = null
+
+            fun recordRawVelocity(ev: MotionEvent) {
+                val rawEv = MotionEvent.obtain(ev)
+                try {
+                    rawEv.setLocation(ev.rawX, ev.rawY)
+                    vt?.addMovement(rawEv)
+                } finally {
+                    rawEv.recycle()
+                }
+            }
+
+            targetView.setOnTouchListener { _, ev ->
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        sheetHeightAnimator?.cancel()
+                        sheetHeightAnimator = null
+                        sheetCard.animate().setListener(null).cancel()
+                        downRawY = ev.rawY
+                        startH = sheetCard.desiredHeightPx
+                        moved = false
+                        vt?.recycle()
+                        vt = VelocityTracker.obtain()
+                        recordRawVelocity(ev)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        recordRawVelocity(ev)
+                        val dy = ev.rawY - downRawY
+                        if (!moved && abs(dy) > dp(5)) {
+                            moved = true
+                            searchInput?.let { hideKeyboard(it) }
+                        }
+                        if (moved) {
+                            val fullH = getFullHeightPx()
+                            val proposedH = startH - dy.toInt()
+                            if (proposedH >= halfHeightPx) {
+                                val clampedH = proposedH.coerceIn(halfHeightPx, fullH)
+                                sheetCard.translationY = 0f
+                                sheetCard.desiredHeightPx = clampedH
+                                sheetCard.requestLayout()
+                                dimScrim.alpha = 1f
+                            } else {
+                                if (sheetCard.desiredHeightPx != halfHeightPx) {
+                                    sheetCard.desiredHeightPx = halfHeightPx
+                                    sheetCard.requestLayout()
+                                }
+                                val downOffset = (halfHeightPx - proposedH).toFloat().coerceAtLeast(0f)
+                                sheetCard.translationY = downOffset
+                                dimScrim.alpha = (1f - (downOffset / halfHeightPx.toFloat())).coerceIn(0f, 1f)
+                            }
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        recordRawVelocity(ev)
+                        vt?.computeCurrentVelocity(1000)
+                        val vy = vt?.yVelocity ?: 0f
+                        vt?.recycle()
+                        vt = null
+
+                        if (!moved) {
+                            if (toggleOnTap) {
+                                snapSheetState(!isPanelFullScreen, animate = true)
+                            }
+                            return@setOnTouchListener true
+                        }
+
+                        val fullH = getFullHeightPx()
+                        val curH = sheetCard.desiredHeightPx
+                        val downOffset = sheetCard.translationY
+                        val midH = (halfHeightPx + fullH) / 2
+
+                        val shouldClose = downOffset > dp(72) ||
+                            (downOffset > dp(16) && vy > 750f) ||
+                            (!isPanelFullScreen && vy > 1200f && curH <= halfHeightPx + dp(12)) ||
+                            (isPanelFullScreen && downOffset > dp(36) && vy > 1400f)
+
+                        if (shouldClose) {
+                            collapsePanel()
+                        } else {
+                            val shouldExpand = when {
+                                vy < -750f -> true
+                                vy > 750f -> false
+                                !isPanelFullScreen -> curH > halfHeightPx + dp(52)
+                                else -> curH >= fullH - dp(56) && curH >= midH
+                            }
+                            snapSheetState(shouldExpand, animate = true)
+                        }
+                        moved = false
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+
+        // Top Drag Handle Bar (drag UP -> Full-Screen, drag DOWN -> Half-Screen / Close, tap -> toggle!)
         val handleWrap = FrameLayout(this).apply {
-            setPadding(0, dp(2), 0, dp(6))
+            setPadding(0, dp(8), 0, dp(10))
         }
         val handlePill = View(this).apply {
-            background = roundedBg(Color.parseColor("#64748B"), 0, 3)
+            background = roundedBg(Color.parseColor("#94A3B8"), 0, 3)
         }
-        handleWrap.addView(handlePill, FrameLayout.LayoutParams(dp(44), dp(4), Gravity.CENTER))
-        var dragStartRawY = 0f
-        var draggingPanel = false
-        handleWrap.setOnTouchListener { _, ev ->
-            when (ev.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    dragStartRawY = ev.rawY
-                    draggingPanel = false
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dy = ev.rawY - dragStartRawY
-                    if (dy > dp(6)) {
-                        draggingPanel = true
-                        root.translationY = dy
-                        root.alpha = (1f - (dy / panelHeight.toFloat()) * 0.7f).coerceIn(0.25f, 1f)
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val dy = ev.rawY - dragStartRawY
-                    if (draggingPanel && dy > dp(56)) {
-                        collapsePanel()
-                    } else if (draggingPanel) {
-                        root.animate()
-                            .translationY(0f)
-                            .alpha(1f)
-                            .setDuration(150)
-                            .setInterpolator(DecelerateInterpolator())
-                            .start()
-                    }
-                    draggingPanel = false
-                    true
-                }
-                else -> false
-            }
-        }
-        root.addView(handleWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        handleWrap.addView(handlePill, FrameLayout.LayoutParams(dp(48), dp(4), Gravity.CENTER))
+        attachSheetDragTouch(handleWrap, toggleOnTap = true)
+        sheetCard.addView(handleWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        // Row 1A: Header Bar (Status + Optional Update Pill + Private Toggle + Collapse)
+        // Row 1A: Header Bar (Status + Update Pill + Full/Half Toggle + Private Toggle + Collapse)
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -756,6 +1000,7 @@ class FloatingSearchService : Service() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        attachSheetDragTouch(statTv, toggleOnTap = false)
         statusText = statTv
 
         val updPill = Button(this).apply {
@@ -763,7 +1008,7 @@ class FloatingSearchService : Service() {
             textSize = 11f
             setTextColor(Color.parseColor("#052E16"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(8), 0, dp(8), 0)
+            setPadding(dp(7), 0, dp(7), 0)
             minWidth = 0
             minimumWidth = 0
             background = clickableBg(Color.parseColor("#10B981"), Color.parseColor("#059669"), Color.parseColor("#6EE7B7"), 8)
@@ -779,10 +1024,23 @@ class FloatingSearchService : Service() {
         }
         updatePillBtn = updPill
 
-        val priv = Button(this).apply {
-            textSize = 12f
+        val fullBtn = Button(this).apply {
+            text = "全屏"
+            textSize = 11.5f
+            setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(10), 0, dp(10), 0)
+            setPadding(dp(8), 0, dp(8), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = clickableBg(Color.parseColor("#1E3A5F"), Color.parseColor("#0284C7"), Color.parseColor("#38BDF8"), 8)
+            setOnClickListener { snapSheetState(!isPanelFullScreen, animate = true) }
+        }
+        fullToggleBtn = fullBtn
+
+        val priv = Button(this).apply {
+            textSize = 11.5f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), 0)
             minWidth = 0
             minimumWidth = 0
             setOnClickListener { cyclePrivateScope() }
@@ -791,21 +1049,22 @@ class FloatingSearchService : Service() {
 
         val closeBtn = Button(this).apply {
             text = "收起 ✕"
-            textSize = 12f
+            textSize = 11.5f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             minWidth = 0
             minimumWidth = 0
             background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), Color.parseColor("#FB923C"), 8)
             setOnClickListener { collapsePanel() }
         }
 
-        headerRow.addView(statTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        headerRow.addView(updPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(5) })
-        headerRow.addView(priv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(5) })
+        headerRow.addView(statTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        headerRow.addView(updPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(4) })
+        headerRow.addView(fullBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(4) })
+        headerRow.addView(priv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(4) })
         headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)))
-        root.addView(headerRow)
+        sheetCard.addView(headerRow)
 
         // Row 1B: Full-Width Search Input + Dedicated Clear Button + Big Voice Button
         val searchRow = LinearLayout(this).apply {
@@ -864,12 +1123,10 @@ class FloatingSearchService : Service() {
                     if (suppressWatcherOnce) return
                     val now = System.currentTimeMillis()
                     if (before == 0 && count == 1) {
-                        // Single-character typing (Pinyin / space / digit / handwriting): never auto-clear
                         lastKeystrokeTimeMs = now
                         querySettledForVoiceReplace = false
                         return
                     }
-                    // Detect keyboard voice dictation or phrase paste burst onto a settled previous query
                     if (prevSettled && before == 0 && count >= 2 && s != null) {
                         val inserted = s.subSequence(start, (start + count).coerceAtMost(s.length)).toString()
                         val looksLikePhrase = inserted.any { it.code in 0x4E00..0x9FFF } || inserted.trim().length >= 3
@@ -894,7 +1151,6 @@ class FloatingSearchService : Service() {
                             pendingTrimPrefixEnd = -1
                             suppressWatcherOnce = true
                             try {
-                                // Editable.delete preserves active IME voice composing spans & streaming!
                                 s.delete(0, cut)
                             } finally {
                                 suppressWatcherOnce = false
@@ -951,7 +1207,7 @@ class FloatingSearchService : Service() {
         searchRow.addView(input, LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(6) })
         searchRow.addView(clearBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(46)).apply { rightMargin = dp(6) })
         searchRow.addView(mic, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(46)))
-        root.addView(searchRow)
+        sheetCard.addView(searchRow)
 
         // Row 2: Quick Hot Brand Chips
         val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
@@ -979,7 +1235,7 @@ class FloatingSearchService : Service() {
             ).apply { rightMargin = dp(6) })
         }
         chipScroll.addView(chipRow)
-        root.addView(chipScroll)
+        sheetCard.addView(chipScroll)
 
         // Row 3: Live Intent Understanding Line
         val intentTv = TextView(this).apply {
@@ -990,7 +1246,7 @@ class FloatingSearchService : Service() {
             setPadding(dp(2), 0, dp(2), dp(4))
         }
         intentText = intentTv
-        root.addView(intentTv)
+        sheetCard.addView(intentTv)
 
         // Row 4: 3-Column Fast Thumbnail Grid
         val rv = RecyclerView(this).apply {
@@ -1002,7 +1258,7 @@ class FloatingSearchService : Service() {
         )
         adapter = thumbAdapter
         rv.adapter = thumbAdapter
-        root.addView(rv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        sheetCard.addView(rv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // Row 5: Bottom Multi-Select Action Bar
         val bottomBar = LinearLayout(this).apply {
@@ -1035,31 +1291,41 @@ class FloatingSearchService : Service() {
         bottomBar.addView(clearSelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { rightMargin = dp(8) })
         bottomBar.addView(sendMulti, LinearLayout.LayoutParams(0, dp(44), 1f))
         multiBar = bottomBar
-        root.addView(bottomBar)
+        sheetCard.addView(bottomBar)
+
+        container.addView(sheetCard, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ))
 
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
-            panelHeight,
+            WindowManager.LayoutParams.MATCH_PARENT,
             overlayType(),
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            0, // Focusable & modal while open -> reliable back gesture on Launcher/Desktop & apps
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            windowAnimations = 0 // Prevent OEM default window transitions from fighting our animations
         }
 
-        // Slide-up + fade-in entrance animation
-        root.translationY = panelHeight.toFloat()
-        root.alpha = 0f
-        panelView = root
+        sheetCard.translationY = halfHeightPx.toFloat()
+        panelContainer = container
+        panelDimScrim = dimScrim
+        panelSheet = sheetCard
         panelParams = lp
-        wm.addView(root, lp)
-        root.requestFocus()
-        root.animate()
+
+        wm.addView(container, lp)
+        sheetCard.animate()
             .translationY(0f)
-            .alpha(1f)
             .setDuration(220)
             .setInterpolator(DecelerateInterpolator(1.6f))
+            .start()
+        dimScrim.animate()
+            .alpha(1f)
+            .setDuration(200)
             .start()
 
         updatePrivateButtonUi()
@@ -1071,19 +1337,23 @@ class FloatingSearchService : Service() {
     }
 
     /**
-     * Smoothly animates panel downward and COMPLETELY detaches it from WindowManager.
-     * Immediately flips window to NOT_TOUCHABLE|NOT_FOCUSABLE at t=0ms so WeChat's
-     * bottom "按住 说话" bar receives touches with zero delay even during the 200ms slide-out!
+     * Smoothly slides child sheetCard off the bottom while fading scrim,
+     * hides views BEFORE immediate WindowManager detach -> ZERO 1-frame flash-back!
+     * Also releases touch/focus at t=0ms so WeChat's bottom "按住 说话" responds instantly.
      */
     private fun collapsePanel(immediate: Boolean = false) {
         if (isPanelAnimatingOut && !immediate) return
+        sheetHeightAnimator?.cancel()
+        sheetHeightAnimator = null
         stopVoiceRecognition()
         searchInput?.let { hideKeyboard(it) }
         closePreviewModal(immediate = true)
         lastCollapseTimeMs = System.currentTimeMillis()
 
-        val v = panelView
-        if (v == null) {
+        val container = panelContainer
+        val sheet = panelSheet
+        val scrim = panelDimScrim
+        if (container == null) {
             isPanelAnimatingOut = false
             showBubble(animatePop = !immediate)
             return
@@ -1093,14 +1363,25 @@ class FloatingSearchService : Service() {
         fun detachNow() {
             if (detached) return
             detached = true
-            removeViewSafe(v)
-            if (panelView === v) {
-                panelView = null
+            // Synchronously hide before immediate detach so SurfaceFlinger NEVER renders a flash-back frame!
+            sheet?.alpha = 0f
+            sheet?.visibility = View.INVISIBLE
+            scrim?.alpha = 0f
+            scrim?.visibility = View.INVISIBLE
+            container.visibility = View.INVISIBLE
+            removeViewImmediateSafe(container)
+
+            if (panelContainer === container) {
+                panelContainer = null
+                panelDimScrim = null
+                panelSheet = null
                 panelParams = null
+                isPanelFullScreen = false
                 searchInput = null
                 clearBtnView = null
                 micBtn = null
                 privBtn = null
+                fullToggleBtn = null
                 updatePillBtn = null
                 intentText = null
                 statusText = null
@@ -1112,28 +1393,37 @@ class FloatingSearchService : Service() {
             showBubble(animatePop = !immediate)
         }
 
-        v.animate().setListener(null).cancel()
-        if (immediate) {
+        sheet?.animate()?.setListener(null)?.cancel()
+        scrim?.animate()?.setListener(null)?.cancel()
+        if (immediate || sheet == null) {
             detachNow()
             return
         }
 
-        // Release focus & touch interception immediately at t=0ms!
+        // Release focus & touch interception immediately at t=0ms so WeChat underneath works right away
         panelParams?.let { lp ->
             lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             try {
-                wm.updateViewLayout(v, lp)
+                wm.updateViewLayout(container, lp)
             } catch (_: Exception) {
             }
         }
 
         isPanelAnimatingOut = true
-        val targetY = if (v.height > 0) v.height.toFloat() else (resources.displayMetrics.heightPixels * 0.62f)
-        v.animate()
-            .translationY(targetY)
-            .alpha(0f)
-            .setDuration(200)
-            .setInterpolator(AccelerateInterpolator(1.4f))
+        val sheetH = if (sheet.height > 0) sheet.height.toFloat() else sheet.desiredHeightPx.toFloat()
+        val slideTargetY = sheetH + dp(36)
+        val remainRatio = ((slideTargetY - sheet.translationY) / slideTargetY).coerceIn(0.25f, 1f)
+        val dur = (200L * remainRatio).toLong().coerceIn(90L, 210L)
+
+        scrim?.animate()
+            ?.alpha(0f)
+            ?.setDuration(dur)
+            ?.start()
+
+        sheet.animate()
+            .translationY(slideTargetY)
+            .setDuration(dur)
+            .setInterpolator(AccelerateInterpolator(1.3f))
             .setListener(object : AnimatorListenerAdapter() {
                 override fun onAnimationEnd(animation: Animator) = detachNow()
                 override fun onAnimationCancel(animation: Animator) = detachNow()
@@ -1265,7 +1555,6 @@ class FloatingSearchService : Service() {
         }
         try {
             stopVoiceRecognition()
-            // Always auto-clear old search box before listening so new voice never appends to old query!
             clearQueryCompletely(runEmptySearch = false)
             searchInput?.hint = "🎤 正在听，请说出车型或配件..."
 
@@ -1382,28 +1671,39 @@ class FloatingSearchService : Service() {
         }
     }
 
-    // ==================== 5. Fullscreen HD Preview (Animated Scale+Fade) ====================
+    // ==================== 5. Fullscreen HD Preview (Zero Flash-Back + Desktop Back Gesture) ====================
 
     private fun closePreviewModal(immediate: Boolean = false) {
         if (isPreviewAnimatingOut && !immediate) return
-        val v = previewView ?: return
-        v.animate().setListener(null).cancel()
+        val container = previewContainer ?: return
+        val card = previewCardView
+        card?.animate()?.setListener(null)?.cancel()
+        container.animate().setListener(null).cancel()
+
         var removed = false
         fun finishRemove() {
             if (removed) return
             removed = true
-            removeViewSafe(v)
-            if (previewView === v) previewView = null
+            card?.alpha = 0f
+            card?.visibility = View.INVISIBLE
+            container.visibility = View.INVISIBLE
+            removeViewImmediateSafe(container)
+            if (previewContainer === container) {
+                previewContainer = null
+                previewCardView = null
+            }
             isPreviewAnimatingOut = false
         }
-        if (immediate) {
+
+        if (immediate || card == null) {
             finishRemove()
             return
         }
+
         isPreviewAnimatingOut = true
-        v.animate()
-            .scaleX(0.94f)
-            .scaleY(0.94f)
+        card.animate()
+            .scaleX(0.93f)
+            .scaleY(0.93f)
             .alpha(0f)
             .setDuration(150)
             .setInterpolator(AccelerateInterpolator())
@@ -1419,16 +1719,7 @@ class FloatingSearchService : Service() {
         closePreviewModal(immediate = true)
         var idx = startIdx
 
-        val overlay = object : FrameLayout(this) {
-            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
-                    closePreviewModal()
-                    return true
-                }
-                return super.dispatchKeyEvent(event)
-            }
-        }.apply {
-            isFocusableInTouchMode = true
+        val overlay = BackAwareFrameLayout(this) { closePreviewModal() }.apply {
             setBackgroundColor(Color.parseColor("#E6000000"))
             setPadding(dp(12), dp(36), dp(12), dp(24))
             setOnClickListener { closePreviewModal() }
@@ -1589,14 +1880,16 @@ class FloatingSearchService : Service() {
             overlayType(),
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
-        )
-        overlay.scaleX = 0.93f
-        overlay.scaleY = 0.93f
-        overlay.alpha = 0f
-        previewView = overlay
+        ).apply {
+            windowAnimations = 0
+        }
+        card.scaleX = 0.93f
+        card.scaleY = 0.93f
+        card.alpha = 0f
+        previewContainer = overlay
+        previewCardView = card
         wm.addView(overlay, lp)
-        overlay.requestFocus()
-        overlay.animate()
+        card.animate()
             .scaleX(1f)
             .scaleY(1f)
             .alpha(1f)
