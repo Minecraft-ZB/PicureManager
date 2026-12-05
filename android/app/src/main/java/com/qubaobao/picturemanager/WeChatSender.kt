@@ -46,17 +46,21 @@ object WeChatSender {
                 false
             }
         } else {
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                "QuBaoBaoSend"
-            )
-            dir.mkdirs()
-            val dst = File(dir, safeName)
-            FileInputStream(sourceFile).use { inp ->
-                FileOutputStream(dst).use { out -> inp.copyTo(out) }
+            try {
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                    "QuBaoBaoSend"
+                )
+                dir.mkdirs()
+                val dst = File(dir, safeName)
+                FileInputStream(sourceFile).use { inp ->
+                    FileOutputStream(dst).use { out -> inp.copyTo(out) }
+                }
+                MediaScannerConnection.scanFile(ctx, arrayOf(dst.absolutePath), arrayOf("image/jpeg"), null)
+                true
+            } catch (_: Exception) {
+                false
             }
-            MediaScannerConnection.scanFile(ctx, arrayOf(dst.absolutePath), arrayOf("image/jpeg"), null)
-            true
         }
     }
 

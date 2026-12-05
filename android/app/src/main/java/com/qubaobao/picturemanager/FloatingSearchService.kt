@@ -1,6 +1,8 @@
 package com.qubaobao.picturemanager
 
 import android.Manifest
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -13,6 +15,7 @@ import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -30,6 +33,9 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.AccelerateInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
@@ -47,6 +53,7 @@ import androidx.recyclerview.widget.RecyclerView
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 class FloatingSearchService : Service() {
@@ -58,6 +65,7 @@ class FloatingSearchService : Service() {
         private const val NOTIF_ID = 202612
         private const val PRIVATE_AUTO_RESET_MS = 5 * 60 * 1000L
         private const val AUTO_SUGGEST_TTL_MS = 90 * 1000L
+        private const val UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private val QUICK_CHIPS = listOf(
             "库里南", "大G", "帕拉梅拉", "Urus", "揽胜", "卫士",
             "赛那", "坦克700", "Mansory", "前杠", "轮毂", "散件"
@@ -67,16 +75,20 @@ class FloatingSearchService : Service() {
     private lateinit var wm: WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
     private val netPool = Executors.newFixedThreadPool(4)
+    private val searchSeq = AtomicInteger(0)
 
     private var bubbleView: TextView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
     private var stripView: View? = null
     private var panelView: View? = null
+    private var panelParams: WindowManager.LayoutParams? = null
     private var previewView: View? = null
 
     private var searchInput: EditText? = null
+    private var clearBtnView: Button? = null
     private var micBtn: Button? = null
     private var privBtn: Button? = null
+    private var updatePillBtn: Button? = null
     private var intentText: TextView? = null
     private var statusText: TextView? = null
     private var multiBar: LinearLayout? = null
@@ -88,14 +100,25 @@ class FloatingSearchService : Service() {
     private var scopeMode: String = "sample" // sample | all | private
     private var canAccessPrivate: Boolean = true
     private var lastCollapseTimeMs: Long = 0L
+    private var lastManualQuery: String = ""
     private var searchDebounce: Runnable? = null
+    private var suppressWatcherOnce: Boolean = false
+    private var isPanelAnimatingOut: Boolean = false
+    private var isPreviewAnimatingOut: Boolean = false
 
+    // Voice & clear state guards
+    private var lastKeystrokeTimeMs: Long = 0L
+    private var querySettledForVoiceReplace: Boolean = false
     private var autoDebounce: Runnable? = null
     private var autoHideStripRunnable: Runnable? = null
     private var lastAutoQuery: String = ""
-    private var lastAutoTotal: Int = 0
     private var lastAutoTimeMs: Long = 0L
-    private var lastAutoItems: List<PictureItem> = emptyList()
+    private var dismissedAutoQuery: String = ""
+    private var dismissedAutoTimeMs: Long = 0L
+
+    // Silent update badge state
+    private var availableUpdate: AppUpdateInfo? = null
+    private var lastUpdateCheckMs: Long = 0L
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening: Boolean = false
@@ -108,7 +131,7 @@ class FloatingSearchService : Service() {
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         startAsForeground()
         showBubble()
-        checkCapabilitiesAsync()
+        checkCapabilitiesAndUpdateAsync()
         WeChatInputWatcherService.listener = { rawText ->
             onWeChatTextChanged(rawText)
         }
@@ -121,11 +144,19 @@ class FloatingSearchService : Service() {
     override fun onDestroy() {
         isRunning = false
         WeChatInputWatcherService.listener = null
+        searchDebounce?.let { mainHandler.removeCallbacks(it) }
+        autoDebounce?.let { mainHandler.removeCallbacks(it) }
+        autoHideStripRunnable?.let { mainHandler.removeCallbacks(it) }
         stopVoiceRecognition()
-        removeViewSafe(previewView)
-        removeViewSafe(stripView)
-        removeViewSafe(panelView)
-        removeViewSafe(bubbleView)
+        cancelAndRemoveView(previewView)
+        cancelAndRemoveView(stripView)
+        cancelAndRemoveView(panelView)
+        cancelAndRemoveView(bubbleView)
+        previewView = null
+        stripView = null
+        panelView = null
+        panelParams = null
+        bubbleView = null
         netPool.shutdownNow()
         super.onDestroy()
     }
@@ -137,6 +168,13 @@ class FloatingSearchService : Service() {
             setColor(fillColor)
             cornerRadius = dp(radiusDp).toFloat()
             if (strokeColor != 0) setStroke(dp(1), strokeColor)
+        }
+    }
+
+    private fun clickableBg(normalColor: Int, pressedColor: Int, strokeColor: Int = 0, radiusDp: Int = 10): StateListDrawable {
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), roundedBg(pressedColor, strokeColor, radiusDp))
+            addState(intArrayOf(), roundedBg(normalColor, strokeColor, radiusDp))
         }
     }
 
@@ -174,10 +212,14 @@ class FloatingSearchService : Service() {
         }
     }
 
-    private fun checkCapabilitiesAsync() {
+    private fun checkCapabilitiesAndUpdateAsync(forceUpdateCheck: Boolean = false) {
         val url = Prefs.getServerUrl(this)
         val tok = Prefs.getApiToken(this)
         if (url.isBlank() || tok.isBlank()) return
+        val now = System.currentTimeMillis()
+        val shouldCheckUpdate = forceUpdateCheck || (now - lastUpdateCheckMs > UPDATE_CHECK_INTERVAL_MS)
+        if (shouldCheckUpdate) lastUpdateCheckMs = now
+
         netPool.execute {
             try {
                 val stats = ApiClient.fetchStats(url, tok)
@@ -185,6 +227,20 @@ class FloatingSearchService : Service() {
                 if (!canAccessPrivate) scopeMode = "sample"
                 mainHandler.post { updatePrivateButtonUi() }
             } catch (_: Exception) {
+            }
+            if (shouldCheckUpdate) {
+                try {
+                    val curCode = AppUpdater.getCurrentVersionCode(this)
+                    val info = AppUpdater.checkLatest(url, tok)
+                    if (info.available && info.versionCode > curCode) {
+                        availableUpdate = info
+                        mainHandler.post { updateHeaderUpdatePillUi() }
+                    } else {
+                        availableUpdate = null
+                        mainHandler.post { updateHeaderUpdatePillUi() }
+                    }
+                } catch (_: Exception) {
+                }
             }
         }
     }
@@ -198,13 +254,81 @@ class FloatingSearchService : Service() {
         }
     }
 
+    private fun cancelAndRemoveView(v: View?) {
+        if (v != null) {
+            v.animate().setListener(null).cancel()
+            removeViewSafe(v)
+        }
+    }
+
+    private fun setQueryProgrammatically(text: String, markSettled: Boolean = true) {
+        val input = searchInput ?: return
+        suppressWatcherOnce = true
+        try {
+            input.text?.let { BaseInputConnection.removeComposingSpans(it) }
+            input.setText(text)
+            input.setSelection(text.length)
+        } finally {
+            suppressWatcherOnce = false
+        }
+        clearBtnView?.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
+        querySettledForVoiceReplace = markSettled && text.isNotBlank()
+    }
+
+    private fun clearQueryCompletely(runEmptySearch: Boolean = true) {
+        searchDebounce?.let { mainHandler.removeCallbacks(it) }
+        val prevShown = searchInput?.text?.toString()?.trim().orEmpty()
+        if (prevShown.isNotBlank()) {
+            dismissedAutoQuery = prevShown
+            dismissedAutoTimeMs = System.currentTimeMillis()
+        } else if (lastAutoQuery.isNotBlank()) {
+            dismissedAutoQuery = lastAutoQuery
+            dismissedAutoTimeMs = System.currentTimeMillis()
+        }
+        lastAutoQuery = ""
+        lastAutoTimeMs = 0L
+        lastManualQuery = ""
+        querySettledForVoiceReplace = false
+        updateBubbleBadge(0)
+        setQueryProgrammatically("", markSettled = false)
+        // Reset IME composing buffer (Sogou / WeChat IME / Baidu / iFlytek) so deleted text never bounces back!
+        searchInput?.let { inp ->
+            try {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.restartInput(inp)
+            } catch (_: Exception) {
+            }
+        }
+        if (runEmptySearch) {
+            triggerSearchNow()
+        }
+    }
+
     // ==================== 1. Edge-Snapping Floating Bubble ====================
 
-    private fun showBubble() {
-        if (bubbleView != null) {
-            bubbleView?.visibility = View.VISIBLE
+    private fun showBubble(animatePop: Boolean = false) {
+        if (!isRunning) return
+        val existing = bubbleView
+        if (existing != null) {
+            existing.animate().setListener(null).cancel()
+            existing.visibility = View.VISIBLE
+            if (animatePop) {
+                existing.scaleX = 0.65f
+                existing.scaleY = 0.65f
+                existing.alpha = 0f
+                existing.animate()
+                    .scaleX(1f).scaleY(1f).alpha(1f)
+                    .setDuration(170)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            } else {
+                existing.scaleX = 1f
+                existing.scaleY = 1f
+                existing.alpha = 1f
+            }
             return
         }
+
         val pill = TextView(this).apply {
             text = "找图"
             textSize = 13f
@@ -213,7 +337,7 @@ class FloatingSearchService : Service() {
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#E60284C7"))
-                cornerRadius = dp(24).toFloat()
+                cornerRadius = dp(26).toFloat()
                 setStroke(dp(2), Color.parseColor("#7DD3FC"))
             }
             elevation = dp(6).toFloat()
@@ -221,6 +345,8 @@ class FloatingSearchService : Service() {
 
         val dm = resources.displayMetrics
         val defaultY = dm.heightPixels / 3
+        val minY = dp(60)
+        val maxY = (dm.heightPixels - dp(140)).coerceAtLeast(minY)
         val lp = WindowManager.LayoutParams(
             dp(54),
             dp(54),
@@ -230,7 +356,7 @@ class FloatingSearchService : Service() {
         ).apply {
             gravity = Gravity.TOP or Gravity.END
             x = dp(6)
-            y = Prefs.getBubbleY(this@FloatingSearchService, defaultY)
+            y = Prefs.getBubbleY(this@FloatingSearchService, defaultY).coerceIn(minY, maxY)
         }
 
         var downRawX = 0f
@@ -252,8 +378,12 @@ class FloatingSearchService : Service() {
                     val dy = ev.rawY - downRawY
                     if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
                         moved = true
-                        lp.y = (startY + dy.toInt()).coerceIn(dp(60), dm.heightPixels - dp(120))
-                        wm.updateViewLayout(pill, lp)
+                        val curMaxY = (resources.displayMetrics.heightPixels - dp(140)).coerceAtLeast(dp(60))
+                        lp.y = (startY + dy.toInt()).coerceIn(dp(60), curMaxY)
+                        try {
+                            wm.updateViewLayout(pill, lp)
+                        } catch (_: Exception) {
+                        }
                     }
                     true
                 }
@@ -274,38 +404,42 @@ class FloatingSearchService : Service() {
         wm.addView(pill, lp)
     }
 
-    // ==================== 1B. Live Read-Only WeChat Input Auto-Suggest Strip ====================
+    // ==================== 1B. Live Read-Only WeChat Auto-Suggest Strip ====================
 
     private fun onWeChatTextChanged(rawText: String) {
+        if (!isRunning) return
         mainHandler.post {
             autoDebounce?.let { mainHandler.removeCallbacks(it) }
             val task = Runnable { fetchAutoSuggestion(rawText) }
             autoDebounce = task
-            mainHandler.postDelayed(task, 280)
+            mainHandler.postDelayed(task, 260)
         }
     }
 
     private fun fetchAutoSuggestion(rawSentence: String) {
+        if (!isRunning) return
         val url = Prefs.getServerUrl(this)
         val tok = Prefs.getApiToken(this)
         if (url.isBlank() || tok.isBlank()) return
 
         netPool.execute {
             try {
-                // mode=sentence is server-enforced scope=sample only and silent on casual chat
                 val res = ApiClient.search(url, tok, rawSentence, scope = "sample", limit = 12, offset = 0, mode = "sentence")
                 if (!res.triggered || res.items.isEmpty() || res.suggestedQuery.isBlank()) {
                     return@execute
                 }
                 mainHandler.post {
+                    if (!isRunning) return@post
+                    val now = System.currentTimeMillis()
+                    // Do not resurrect a query the user explicitly cleared recently
+                    if (res.suggestedQuery == dismissedAutoQuery && now - dismissedAutoTimeMs < AUTO_SUGGEST_TTL_MS) {
+                        return@post
+                    }
                     lastAutoQuery = res.suggestedQuery
-                    lastAutoTotal = res.total
-                    lastAutoItems = res.items
-                    lastAutoTimeMs = System.currentTimeMillis()
+                    lastAutoTimeMs = now
                     updateBubbleBadge(res.total)
 
-                    val panelVisible = panelView?.visibility == View.VISIBLE
-                    if (!panelVisible && previewView == null) {
+                    if (panelView == null && previewView == null) {
                         showQuickSuggestionStrip(res.suggestedQuery, res.total, res.items)
                     }
                 }
@@ -320,8 +454,8 @@ class FloatingSearchService : Service() {
             pill.text = "找图\n$matchCount"
             pill.textSize = 11f
             pill.background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EE059669"))
-                cornerRadius = dp(24).toFloat()
+                setColor(Color.parseColor("#EE07C160"))
+                cornerRadius = dp(26).toFloat()
                 setStroke(dp(2), Color.parseColor("#6EE7B7"))
             }
         } else {
@@ -329,33 +463,54 @@ class FloatingSearchService : Service() {
             pill.textSize = 13f
             pill.background = GradientDrawable().apply {
                 setColor(Color.parseColor("#E60284C7"))
-                cornerRadius = dp(24).toFloat()
+                cornerRadius = dp(26).toFloat()
                 setStroke(dp(2), Color.parseColor("#7DD3FC"))
             }
         }
     }
 
-    private fun dismissQuickStrip() {
+    private fun dismissQuickStrip(animated: Boolean = true) {
         autoHideStripRunnable?.let { mainHandler.removeCallbacks(it) }
-        removeViewSafe(stripView)
+        val v = stripView ?: return
         stripView = null
+        v.animate().setListener(null).cancel()
+        if (!animated) {
+            removeViewSafe(v)
+            return
+        }
+        var removed = false
+        fun finishRemove() {
+            if (removed) return
+            removed = true
+            removeViewSafe(v)
+        }
+        v.animate()
+            .translationY(-dp(90).toFloat())
+            .alpha(0f)
+            .setDuration(160)
+            .setInterpolator(AccelerateInterpolator())
+            .setListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) = finishRemove()
+                override fun onAnimationCancel(animation: Animator) = finishRemove()
+            })
+            .start()
     }
 
     private fun showQuickSuggestionStrip(suggestedQuery: String, total: Int, items: List<PictureItem>) {
-        dismissQuickStrip()
+        if (!isRunning) return
+        dismissQuickStrip(animated = false)
 
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F00B0F17"))
+                setColor(Color.parseColor("#F50B0F17"))
                 cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#38BDF8"))
+                setStroke(dp(2), Color.parseColor("#38BDF8"))
             }
             setPadding(dp(10), dp(8), dp(10), dp(8))
             elevation = dp(8).toFloat()
         }
 
-        // Top row: matched concept label + Expand All + Dismiss
         val hdr = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -370,29 +525,30 @@ class FloatingSearchService : Service() {
         }
         val expandBtn = TextView(this).apply {
             text = "展开全部"
-            textSize = 11f
-            setTextColor(Color.parseColor("#082F49"))
+            textSize = 12f
+            setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#38BDF8"), 0, 8)
-            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = clickableBg(Color.parseColor("#0EA5E9"), Color.parseColor("#0284C7"), Color.parseColor("#7DD3FC"), 8)
+            setPadding(dp(9), dp(4), dp(9), dp(4))
             setOnClickListener {
-                dismissQuickStrip()
+                dismissQuickStrip(animated = false)
                 openPanel(prefillQuery = suggestedQuery)
             }
         }
         val closeX = TextView(this).apply {
-            text = " × "
-            textSize = 15f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(dp(6), 0, dp(2), 0)
-            setOnClickListener { dismissQuickStrip() }
+            text = " ✕ "
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), 0, 8)
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+            setOnClickListener { dismissQuickStrip(animated = true) }
         }
         hdr.addView(label, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        hdr.addView(expandBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        hdr.addView(expandBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
         hdr.addView(closeX, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         bar.addView(hdr)
 
-        // Horizontal quick thumbnail row (tap any thumbnail -> instant HD preview & send!)
         val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -407,7 +563,7 @@ class FloatingSearchService : Service() {
                 background = roundedBg(Color.parseColor("#131926"), Color.parseColor("#334155"), 8)
                 clipToOutline = true
                 setOnClickListener {
-                    dismissQuickStrip()
+                    dismissQuickStrip(animated = false)
                     currentItems = items
                     openPreviewModal(idx)
                 }
@@ -435,7 +591,6 @@ class FloatingSearchService : Service() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             overlayType(),
-            // FLAG_NOT_FOCUSABLE ensures this strip NEVER steals WeChat keyboard focus while typing!
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -445,64 +600,86 @@ class FloatingSearchService : Service() {
             width = resources.displayMetrics.widthPixels - dp(20)
         }
 
+        bar.translationY = -dp(90).toFloat()
+        bar.alpha = 0f
         stripView = bar
         wm.addView(bar, lp)
+        bar.animate()
+            .translationY(0f)
+            .alpha(1f)
+            .setDuration(200)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
 
-        val hideTask = Runnable { dismissQuickStrip() }
+        val hideTask = Runnable { dismissQuickStrip(animated = true) }
         autoHideStripRunnable = hideTask
         mainHandler.postDelayed(hideTask, 45_000L)
     }
 
-    // ==================== 2. Expandable Half-Screen Search Overlay ====================
+    // ==================== 2. Expandable Half-Screen Search Overlay (Animated + Full Detach on Close) ====================
 
     private fun openPanel(prefillQuery: String? = null) {
-        dismissQuickStrip()
-        bubbleView?.visibility = View.GONE
-        updateBubbleBadge(0)
-        // Auto-reset private scope back to 'sample' after idle > 5 min to prevent accidental leaks
-        if (lastCollapseTimeMs > 0 && System.currentTimeMillis() - lastCollapseTimeMs > PRIVATE_AUTO_RESET_MS) {
-            scopeMode = "sample"
+        if (!isRunning) return
+        // If panel is mid-collapse animation, finalize detach immediately so rapid re-open never drops!
+        if (isPanelAnimatingOut && panelView != null) {
+            collapsePanel(immediate = true)
         }
-
-        // Determine auto-prefill: explicit query OR fresh (<90s) WeChat auto-detected car intent!
-        val autoQuery = prefillQuery ?: if (
-            lastAutoQuery.isNotBlank() &&
-            System.currentTimeMillis() - lastAutoTimeMs <= AUTO_SUGGEST_TTL_MS
-        ) lastAutoQuery else null
-
         if (panelView != null) {
-            panelView?.visibility = View.VISIBLE
-            panelView?.requestFocus()
-            updatePrivateButtonUi()
-            if (!autoQuery.isNullOrBlank()) {
-                searchInput?.setText(autoQuery)
-                searchInput?.setSelection(autoQuery.length)
-                triggerSearchNow()
-            } else if (currentItems.isEmpty()) {
+            if (!prefillQuery.isNullOrBlank()) {
+                lastManualQuery = prefillQuery
+                setQueryProgrammatically(prefillQuery, markSettled = true)
                 triggerSearchNow()
             }
             return
         }
 
+        isPanelAnimatingOut = false
+        dismissQuickStrip(animated = false)
+        bubbleView?.let { b ->
+            b.animate().setListener(null).cancel()
+            b.scaleX = 1f
+            b.scaleY = 1f
+            b.alpha = 1f
+            b.visibility = View.GONE
+        }
+        updateBubbleBadge(0)
+        checkCapabilitiesAndUpdateAsync(forceUpdateCheck = false)
+
+        if (lastCollapseTimeMs > 0 && System.currentTimeMillis() - lastCollapseTimeMs > PRIVATE_AUTO_RESET_MS) {
+            scopeMode = "sample"
+        }
+
+        // Priority: explicit prefill > fresh (<90s) auto-detected WeChat intent > user's last manual query
+        val initialQuery = when {
+            !prefillQuery.isNullOrBlank() -> prefillQuery
+            lastAutoQuery.isNotBlank() && System.currentTimeMillis() - lastAutoTimeMs <= AUTO_SUGGEST_TTL_MS -> {
+                val q = lastAutoQuery
+                // Consume once so clearing inside the panel is never unexpectedly undone
+                lastAutoQuery = ""
+                lastAutoTimeMs = 0L
+                q
+            }
+            else -> lastManualQuery
+        }
+
         val dm = resources.displayMetrics
         val panelHeight = (dm.heightPixels * 0.62f).toInt()
 
-        // Custom root intercepts system Back gesture AND outside taps to auto-collapse smoothly
         val root = object : LinearLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
                     collapsePanel()
                     return true
                 }
                 return super.dispatchKeyEvent(event)
             }
 
-            override fun onTouchEvent(event: MotionEvent): Boolean {
-                if (event.action == MotionEvent.ACTION_OUTSIDE) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.action == MotionEvent.ACTION_OUTSIDE) {
                     collapsePanel()
                     return true
                 }
-                return super.onTouchEvent(event)
+                return super.dispatchTouchEvent(ev)
             }
         }.apply {
             orientation = LinearLayout.VERTICAL
@@ -510,16 +687,62 @@ class FloatingSearchService : Service() {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#FA0D1320"))
                 cornerRadii = floatArrayOf(
-                    dp(16).toFloat(), dp(16).toFloat(),
-                    dp(16).toFloat(), dp(16).toFloat(),
+                    dp(18).toFloat(), dp(18).toFloat(),
+                    dp(18).toFloat(), dp(18).toFloat(),
                     0f, 0f, 0f, 0f
                 )
                 setStroke(dp(2), Color.parseColor("#38BDF8"))
             }
-            setPadding(dp(10), dp(10), dp(10), dp(8))
+            setPadding(dp(10), dp(6), dp(10), dp(8))
         }
 
-        // Row 1A: Compact Header Bar (Title + Status + Private Toggle + Collapse)
+        // Top Drag Handle Bar (supports swipe-down to smoothly dismiss like native bottom sheets!)
+        val handleWrap = FrameLayout(this).apply {
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        val handlePill = View(this).apply {
+            background = roundedBg(Color.parseColor("#64748B"), 0, 3)
+        }
+        handleWrap.addView(handlePill, FrameLayout.LayoutParams(dp(44), dp(4), Gravity.CENTER))
+        var dragStartRawY = 0f
+        var draggingPanel = false
+        handleWrap.setOnTouchListener { _, ev ->
+            when (ev.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    dragStartRawY = ev.rawY
+                    draggingPanel = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = ev.rawY - dragStartRawY
+                    if (dy > dp(6)) {
+                        draggingPanel = true
+                        root.translationY = dy
+                        root.alpha = (1f - (dy / panelHeight.toFloat()) * 0.7f).coerceIn(0.25f, 1f)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val dy = ev.rawY - dragStartRawY
+                    if (draggingPanel && dy > dp(56)) {
+                        collapsePanel()
+                    } else if (draggingPanel) {
+                        root.animate()
+                            .translationY(0f)
+                            .alpha(1f)
+                            .setDuration(150)
+                            .setInterpolator(DecelerateInterpolator())
+                            .start()
+                    }
+                    draggingPanel = false
+                    true
+                }
+                else -> false
+            }
+        }
+        root.addView(handleWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        // Row 1A: Header Bar (Status + Optional Update Pill + Private Toggle + Collapse)
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -534,6 +757,27 @@ class FloatingSearchService : Service() {
             ellipsize = TextUtils.TruncateAt.END
         }
         statusText = statTv
+
+        val updPill = Button(this).apply {
+            text = "🆕 更新"
+            textSize = 11f
+            setTextColor(Color.parseColor("#052E16"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = clickableBg(Color.parseColor("#10B981"), Color.parseColor("#059669"), Color.parseColor("#6EE7B7"), 8)
+            visibility = View.GONE
+            setOnClickListener {
+                collapsePanel(immediate = true)
+                val intent = Intent(this@FloatingSearchService, MainActivity::class.java).apply {
+                    putExtra(MainActivity.EXTRA_AUTO_UPDATE, true)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(intent)
+            }
+        }
+        updatePillBtn = updPill
 
         val priv = Button(this).apply {
             textSize = 12f
@@ -553,34 +797,35 @@ class FloatingSearchService : Service() {
             setPadding(dp(12), 0, dp(12), 0)
             minWidth = 0
             minimumWidth = 0
-            background = roundedBg(Color.parseColor("#EA580C"), Color.parseColor("#FB923C"), 8)
+            background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), Color.parseColor("#FB923C"), 8)
             setOnClickListener { collapsePanel() }
         }
 
         headerRow.addView(statTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        headerRow.addView(priv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)).apply { rightMargin = dp(6) })
-        headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)))
+        headerRow.addView(updPill, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(5) })
+        headerRow.addView(priv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(5) })
+        headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)))
         root.addView(headerRow)
 
-        // Row 1B: Spacious Full-Width Search Input (with embedded clear X) + Big Voice Button
+        // Row 1B: Full-Width Search Input + Dedicated Clear Button + Big Voice Button
         val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val inputWrap = FrameLayout(this)
-        val clearBtn = TextView(this).apply {
-            text = "✕"
-            textSize = 15f
-            setTextColor(Color.parseColor("#F8FAFC"))
+        val clearBtn = Button(this).apply {
+            text = "清空"
+            textSize = 12f
+            setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            gravity = Gravity.CENTER
-            visibility = View.GONE
-            setOnClickListener {
-                searchInput?.setText("")
-                triggerSearchNow()
-            }
+            setPadding(dp(10), 0, dp(10), 0)
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            background = clickableBg(Color.parseColor("#D97706"), Color.parseColor("#B45309"), Color.parseColor("#FDE68A"), 10)
+            visibility = if (initialQuery.isEmpty()) View.GONE else View.VISIBLE
+            setOnClickListener { clearQueryCompletely(runEmptySearch = true) }
         }
+        clearBtnView = clearBtn
 
         val input = EditText(this).apply {
             hint = "说话或输入车型（如：库里南前杠、大鸡63）"
@@ -588,8 +833,9 @@ class FloatingSearchService : Service() {
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#94A3B8"))
             background = roundedBg(Color.parseColor("#182338"), Color.parseColor("#38BDF8"), 10)
-            setPadding(dp(12), dp(8), dp(36), dp(8))
+            setPadding(dp(12), dp(8), dp(10), dp(8))
             isSingleLine = true
+            setSelectAllOnFocus(true)
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) {
@@ -599,18 +845,95 @@ class FloatingSearchService : Service() {
                 } else false
             }
             addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                private var prevLen = 0
+                private var prevSettled = false
+                private var pendingTrimPrefixEnd = -1
+                private var pendingTrimSuffixFrom = -1
+
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
+                    pendingTrimPrefixEnd = -1
+                    pendingTrimSuffixFrom = -1
+                    if (suppressWatcherOnce) return
+                    val oldStr = s?.toString().orEmpty()
+                    prevLen = oldStr.length
+                    prevSettled = oldStr.trim().length >= 2 &&
+                        (querySettledForVoiceReplace || (System.currentTimeMillis() - lastKeystrokeTimeMs > 1200L))
+                }
+
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    if (suppressWatcherOnce) return
+                    val now = System.currentTimeMillis()
+                    if (before == 0 && count == 1) {
+                        // Single-character typing (Pinyin / space / digit / handwriting): never auto-clear
+                        lastKeystrokeTimeMs = now
+                        querySettledForVoiceReplace = false
+                        return
+                    }
+                    // Detect keyboard voice dictation or phrase paste burst onto a settled previous query
+                    if (prevSettled && before == 0 && count >= 2 && s != null) {
+                        val inserted = s.subSequence(start, (start + count).coerceAtMost(s.length)).toString()
+                        val looksLikePhrase = inserted.any { it.code in 0x4E00..0x9FFF } || inserted.trim().length >= 3
+                        if (looksLikePhrase) {
+                            if (start == prevLen) {
+                                pendingTrimPrefixEnd = start
+                                return
+                            } else if (start == 0) {
+                                pendingTrimSuffixFrom = count
+                                return
+                            }
+                        }
+                    }
+                    lastKeystrokeTimeMs = now
+                    querySettledForVoiceReplace = false
+                }
+
                 override fun afterTextChanged(s: Editable?) {
-                    clearBtn.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
-                    scheduleSearch()
+                    if (!suppressWatcherOnce && s != null) {
+                        if (pendingTrimPrefixEnd in 1..s.length) {
+                            val cut = pendingTrimPrefixEnd
+                            pendingTrimPrefixEnd = -1
+                            suppressWatcherOnce = true
+                            try {
+                                // Editable.delete preserves active IME voice composing spans & streaming!
+                                s.delete(0, cut)
+                            } finally {
+                                suppressWatcherOnce = false
+                            }
+                            lastKeystrokeTimeMs = System.currentTimeMillis()
+                            querySettledForVoiceReplace = false
+                        } else if (pendingTrimSuffixFrom in 1 until s.length) {
+                            val cut = pendingTrimSuffixFrom
+                            pendingTrimSuffixFrom = -1
+                            suppressWatcherOnce = true
+                            try {
+                                s.delete(cut, s.length)
+                            } finally {
+                                suppressWatcherOnce = false
+                            }
+                            lastKeystrokeTimeMs = System.currentTimeMillis()
+                            querySettledForVoiceReplace = false
+                        }
+                    }
+
+                    val cur = s?.toString().orEmpty()
+                    clearBtn.visibility = if (cur.isEmpty()) View.GONE else View.VISIBLE
+                    if (cur.isEmpty() && !suppressWatcherOnce) {
+                        if (lastManualQuery.isNotBlank()) {
+                            dismissedAutoQuery = lastManualQuery
+                            dismissedAutoTimeMs = System.currentTimeMillis()
+                        }
+                        lastAutoQuery = ""
+                        lastAutoTimeMs = 0L
+                        querySettledForVoiceReplace = false
+                    }
+                    lastManualQuery = cur.trim()
+                    if (!suppressWatcherOnce) {
+                        scheduleSearch()
+                    }
                 }
             })
         }
         searchInput = input
-
-        inputWrap.addView(input, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(46)))
-        inputWrap.addView(clearBtn, FrameLayout.LayoutParams(dp(36), dp(46), Gravity.END or Gravity.CENTER_VERTICAL))
 
         val mic = Button(this).apply {
             text = "🎤 说话"
@@ -620,16 +943,17 @@ class FloatingSearchService : Service() {
             setPadding(dp(10), 0, dp(10), 0)
             minWidth = 0
             minimumWidth = 0
-            background = roundedBg(Color.parseColor("#0EA5E9"), Color.parseColor("#7DD3FC"), 10)
             setOnClickListener { toggleVoiceInput() }
         }
         micBtn = mic
+        setMicVisual(listening = false)
 
-        searchRow.addView(inputWrap, LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(6) })
+        searchRow.addView(input, LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(6) })
+        searchRow.addView(clearBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(46)).apply { rightMargin = dp(6) })
         searchRow.addView(mic, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(46)))
         root.addView(searchRow)
 
-        // Row 2: Quick Hot Brand Chips (High-Contrast)
+        // Row 2: Quick Hot Brand Chips
         val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val chipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -641,11 +965,11 @@ class FloatingSearchService : Service() {
                 textSize = 13f
                 setTextColor(Color.WHITE)
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
-                background = roundedBg(Color.parseColor("#1E3A5F"), Color.parseColor("#38BDF8"), 16)
+                background = clickableBg(Color.parseColor("#1E3A5F"), Color.parseColor("#0284C7"), Color.parseColor("#38BDF8"), 16)
                 setPadding(dp(12), dp(5), dp(12), dp(5))
                 setOnClickListener {
-                    searchInput?.setText(kw)
-                    searchInput?.setSelection(kw.length)
+                    lastManualQuery = kw
+                    setQueryProgrammatically(kw, markSettled = true)
                     triggerSearchNow()
                 }
             }
@@ -680,11 +1004,11 @@ class FloatingSearchService : Service() {
         rv.adapter = thumbAdapter
         root.addView(rv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Row 5: Bottom Multi-Select Action Bar (hidden until >=1 selected)
+        // Row 5: Bottom Multi-Select Action Bar
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
+            visibility = if (selectedMap.isNotEmpty()) View.VISIBLE else View.GONE
             setPadding(0, dp(6), 0, dp(2))
         }
         val clearSelBtn = Button(this).apply {
@@ -692,7 +1016,7 @@ class FloatingSearchService : Service() {
             textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#EA580C"), Color.parseColor("#FB923C"), 10)
+            background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), Color.parseColor("#FB923C"), 10)
             setOnClickListener {
                 selectedMap.clear()
                 updateMultiBarUi()
@@ -700,11 +1024,11 @@ class FloatingSearchService : Service() {
             }
         }
         val sendMulti = Button(this).apply {
-            text = "发给微信好友"
+            text = "发给微信好友（已选 ${selectedMap.size} 张）"
             textSize = 15f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#07C160"), Color.parseColor("#4ADE80"), 10)
+            background = clickableBg(Color.parseColor("#07C160"), Color.parseColor("#059669"), Color.parseColor("#4ADE80"), 10)
             setOnClickListener { shareSelectedBatch() }
         }
         multiSendBtn = sendMulti
@@ -724,30 +1048,127 @@ class FloatingSearchService : Service() {
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         }
 
+        // Slide-up + fade-in entrance animation
+        root.translationY = panelHeight.toFloat()
+        root.alpha = 0f
         panelView = root
+        panelParams = lp
         wm.addView(root, lp)
         root.requestFocus()
+        root.animate()
+            .translationY(0f)
+            .alpha(1f)
+            .setDuration(220)
+            .setInterpolator(DecelerateInterpolator(1.6f))
+            .start()
+
         updatePrivateButtonUi()
-        if (!autoQuery.isNullOrBlank()) {
-            searchInput?.setText(autoQuery)
-            searchInput?.setSelection(autoQuery.length)
+        updateHeaderUpdatePillUi()
+        if (initialQuery.isNotBlank()) {
+            setQueryProgrammatically(initialQuery, markSettled = true)
         }
         triggerSearchNow()
     }
 
-    private fun collapsePanel() {
+    /**
+     * Smoothly animates panel downward and COMPLETELY detaches it from WindowManager.
+     * Immediately flips window to NOT_TOUCHABLE|NOT_FOCUSABLE at t=0ms so WeChat's
+     * bottom "按住 说话" bar receives touches with zero delay even during the 200ms slide-out!
+     */
+    private fun collapsePanel(immediate: Boolean = false) {
+        if (isPanelAnimatingOut && !immediate) return
         stopVoiceRecognition()
         searchInput?.let { hideKeyboard(it) }
-        removeViewSafe(previewView)
-        previewView = null
-        panelView?.visibility = View.GONE
-        bubbleView?.visibility = View.VISIBLE
+        closePreviewModal(immediate = true)
         lastCollapseTimeMs = System.currentTimeMillis()
+
+        val v = panelView
+        if (v == null) {
+            isPanelAnimatingOut = false
+            showBubble(animatePop = !immediate)
+            return
+        }
+
+        var detached = false
+        fun detachNow() {
+            if (detached) return
+            detached = true
+            removeViewSafe(v)
+            if (panelView === v) {
+                panelView = null
+                panelParams = null
+                searchInput = null
+                clearBtnView = null
+                micBtn = null
+                privBtn = null
+                updatePillBtn = null
+                intentText = null
+                statusText = null
+                multiBar = null
+                multiSendBtn = null
+                adapter = null
+            }
+            isPanelAnimatingOut = false
+            showBubble(animatePop = !immediate)
+        }
+
+        v.animate().setListener(null).cancel()
+        if (immediate) {
+            detachNow()
+            return
+        }
+
+        // Release focus & touch interception immediately at t=0ms!
+        panelParams?.let { lp ->
+            lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            try {
+                wm.updateViewLayout(v, lp)
+            } catch (_: Exception) {
+            }
+        }
+
+        isPanelAnimatingOut = true
+        val targetY = if (v.height > 0) v.height.toFloat() else (resources.displayMetrics.heightPixels * 0.62f)
+        v.animate()
+            .translationY(targetY)
+            .alpha(0f)
+            .setDuration(200)
+            .setInterpolator(AccelerateInterpolator(1.4f))
+            .setListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) = detachNow()
+                override fun onAnimationCancel(animation: Animator) = detachNow()
+            })
+            .start()
     }
 
     private fun hideKeyboard(view: View) {
-        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.hideSoftInputFromWindow(view.windowToken, 0)
+        try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(view.windowToken, 0)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun showKeyboard(view: View) {
+        view.requestFocus()
+        view.postDelayed({
+            try {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+            } catch (_: Exception) {
+            }
+        }, 60)
+    }
+
+    private fun updateHeaderUpdatePillUi() {
+        val pill = updatePillBtn ?: return
+        val upd = availableUpdate
+        if (upd != null) {
+            pill.text = "🆕 更新"
+            pill.visibility = View.VISIBLE
+        } else {
+            pill.visibility = View.GONE
+        }
     }
 
     private fun cyclePrivateScope() {
@@ -772,18 +1193,29 @@ class FloatingSearchService : Service() {
             "sample" -> {
                 btn.text = "私密:关"
                 btn.setTextColor(Color.parseColor("#E0E7FF"))
-                btn.background = roundedBg(Color.parseColor("#312E81"), Color.parseColor("#818CF8"), 8)
+                btn.background = clickableBg(Color.parseColor("#312E81"), Color.parseColor("#3730A3"), Color.parseColor("#818CF8"), 8)
             }
             "all" -> {
                 btn.text = "含私密"
                 btn.setTextColor(Color.WHITE)
-                btn.background = roundedBg(Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 8)
+                btn.background = clickableBg(Color.parseColor("#B91C1C"), Color.parseColor("#991B1B"), Color.parseColor("#FCA5A5"), 8)
             }
             else -> {
                 btn.text = "仅私密"
                 btn.setTextColor(Color.WHITE)
-                btn.background = roundedBg(Color.parseColor("#DC2626"), Color.parseColor("#FECACA"), 8)
+                btn.background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FECACA"), 8)
             }
+        }
+    }
+
+    private fun setMicVisual(listening: Boolean) {
+        val btn = micBtn ?: return
+        if (listening) {
+            btn.text = "⏹ 停止"
+            btn.background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 10)
+        } else {
+            btn.text = "🎤 说话"
+            btn.background = clickableBg(Color.parseColor("#0EA5E9"), Color.parseColor("#0284C7"), Color.parseColor("#7DD3FC"), 10)
         }
     }
 
@@ -807,7 +1239,16 @@ class FloatingSearchService : Service() {
         multiSendBtn?.text = "发给微信好友（已选 $n 张）"
     }
 
-    // ==================== 3. Live Voice Recognition (with Graceful Fallback) ====================
+    // ==================== 3. Live Voice Recognition (Auto-Clears Old Query!) ====================
+
+    private fun fallbackToKeyboardVoice(reasonToast: String) {
+        clearQueryCompletely(runEmptySearch = false)
+        searchInput?.let { inp ->
+            inp.hint = "已清空，请点键盘自带语音键说话"
+            showKeyboard(inp)
+        }
+        Toast.makeText(this, reasonToast, Toast.LENGTH_LONG).show()
+    }
 
     private fun toggleVoiceInput() {
         if (isListening) {
@@ -815,51 +1256,63 @@ class FloatingSearchService : Service() {
             return
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            Toast.makeText(this, "请先在主界面开启麦克风权限，或直接点搜索框用输入法语音键说话", Toast.LENGTH_LONG).show()
+            fallbackToKeyboardVoice("未授予录音权限：已自动清框，可直接点键盘自带语音键说话")
             return
         }
         if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            Toast.makeText(this, "当前系统未装语音识别服务：直接点输入框用键盘自带语音键说话即可！", Toast.LENGTH_LONG).show()
-            searchInput?.requestFocus()
+            fallbackToKeyboardVoice("已自动清框：请直接点键盘自带语音键说话！")
             return
         }
         try {
             stopVoiceRecognition()
+            // Always auto-clear old search box before listening so new voice never appends to old query!
+            clearQueryCompletely(runEmptySearch = false)
+            searchInput?.hint = "🎤 正在听，请说出车型或配件..."
+
             val sr = SpeechRecognizer.createSpeechRecognizer(this)
             sr.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     isListening = true
-                    micBtn?.background = roundedBg(Color.parseColor("#DC2626"), 0, 10)
-                    statusText?.text = "🎤 请说话..."
+                    setMicVisual(listening = true)
+                    statusText?.text = "🎤 正在听，请说话..."
                 }
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {
                     isListening = false
-                    micBtn?.background = roundedBg(Color.parseColor("#0284C7"), 0, 10)
+                    setMicVisual(listening = false)
                 }
                 override fun onError(error: Int) {
                     isListening = false
-                    micBtn?.background = roundedBg(Color.parseColor("#0284C7"), 0, 10)
-                    statusText?.text = "语音未听清（可直接点输入框用键盘语音）"
+                    setMicVisual(listening = false)
+                    searchInput?.hint = "说话或输入车型（如：库里南前杠、大鸡63）"
+                    val isServiceBroken = error == SpeechRecognizer.ERROR_CLIENT ||
+                        error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                        error == SpeechRecognizer.ERROR_NETWORK ||
+                        error == SpeechRecognizer.ERROR_SERVER
+                    if (isServiceBroken) {
+                        statusText?.text = "系统语音暂不可用，请用键盘语音"
+                        searchInput?.let { showKeyboard(it) }
+                    } else {
+                        statusText?.text = "语音未听清（可直接点输入框用键盘语音）"
+                    }
                 }
                 override fun onResults(results: Bundle?) {
                     isListening = false
-                    micBtn?.background = roundedBg(Color.parseColor("#0284C7"), 0, 10)
-                    val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val spoken = list?.firstOrNull()?.trim().orEmpty()
+                    setMicVisual(listening = false)
+                    searchInput?.hint = "说话或输入车型（如：库里南前杠、大鸡63）"
+                    val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                     if (spoken.isNotEmpty()) {
-                        searchInput?.setText(spoken)
-                        searchInput?.setSelection(spoken.length)
+                        lastManualQuery = spoken
+                        setQueryProgrammatically(spoken, markSettled = true)
                         triggerSearchNow()
                     }
                 }
                 override fun onPartialResults(partialResults: Bundle?) {
                     val spoken = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                     if (spoken.isNotEmpty()) {
-                        searchInput?.setText(spoken)
-                        searchInput?.setSelection(spoken.length)
+                        setQueryProgrammatically(spoken, markSettled = false)
                     }
                 }
                 override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -873,13 +1326,13 @@ class FloatingSearchService : Service() {
             speechRecognizer = sr
             sr.startListening(intent)
         } catch (_: Exception) {
-            Toast.makeText(this, "调起系统语音失败，可直接点搜索框用输入法语音键说话", Toast.LENGTH_LONG).show()
+            fallbackToKeyboardVoice("已自动清框，请直接点键盘自带语音键说话")
         }
     }
 
     private fun stopVoiceRecognition() {
         isListening = false
-        micBtn?.background = roundedBg(Color.parseColor("#0284C7"), 0, 10)
+        setMicVisual(listening = false)
         try {
             speechRecognizer?.stopListening()
             speechRecognizer?.destroy()
@@ -888,7 +1341,7 @@ class FloatingSearchService : Service() {
         speechRecognizer = null
     }
 
-    // ==================== 4. Search Execution ====================
+    // ==================== 4. Search Execution (Sequence-Guarded Against Out-of-Order Overwrites!) ====================
 
     private fun scheduleSearch() {
         searchDebounce?.let { mainHandler.removeCallbacks(it) }
@@ -906,38 +1359,70 @@ class FloatingSearchService : Service() {
         }
         val query = searchInput?.text?.toString()?.trim().orEmpty()
         val scope = scopeMode
-        statusText?.text = "搜图中..."
+        val reqSeq = searchSeq.incrementAndGet()
+        statusText?.text = "取宝宝找图 · 搜索中..."
 
         netPool.execute {
             try {
                 val res = ApiClient.search(url, tok, query, scope, limit = 60, offset = 0)
                 mainHandler.post {
+                    if (reqSeq != searchSeq.get()) return@post
                     currentItems = res.items
                     adapter?.notifyDataSetChanged()
-                    statusText?.text = "${res.total}张 · ${res.latencyMs}ms"
+                    statusText?.text = "取宝宝找图 · ${res.total}张 (${res.latencyMs}ms)"
                     val notes = (res.parsedNotes + res.residuals).joinToString(" · ")
                     intentText?.text = if (notes.isNotBlank()) "理解：$notes" else ""
                 }
             } catch (e: Exception) {
                 mainHandler.post {
-                    statusText?.text = "失败：${e.message?.take(18)}"
+                    if (reqSeq != searchSeq.get()) return@post
+                    statusText?.text = "搜索失败：${e.message?.take(18)}"
                 }
             }
         }
     }
 
-    // ==================== 5. Fullscreen HD Preview & Dual-Channel WeChat Send ====================
+    // ==================== 5. Fullscreen HD Preview (Animated Scale+Fade) ====================
+
+    private fun closePreviewModal(immediate: Boolean = false) {
+        if (isPreviewAnimatingOut && !immediate) return
+        val v = previewView ?: return
+        v.animate().setListener(null).cancel()
+        var removed = false
+        fun finishRemove() {
+            if (removed) return
+            removed = true
+            removeViewSafe(v)
+            if (previewView === v) previewView = null
+            isPreviewAnimatingOut = false
+        }
+        if (immediate) {
+            finishRemove()
+            return
+        }
+        isPreviewAnimatingOut = true
+        v.animate()
+            .scaleX(0.94f)
+            .scaleY(0.94f)
+            .alpha(0f)
+            .setDuration(150)
+            .setInterpolator(AccelerateInterpolator())
+            .setListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) = finishRemove()
+                override fun onAnimationCancel(animation: Animator) = finishRemove()
+            })
+            .start()
+    }
 
     private fun openPreviewModal(startIdx: Int) {
-        if (startIdx !in currentItems.indices) return
-        removeViewSafe(previewView)
+        if (!isRunning || startIdx !in currentItems.indices) return
+        closePreviewModal(immediate = true)
         var idx = startIdx
 
         val overlay = object : FrameLayout(this) {
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                    removeViewSafe(previewView)
-                    previewView = null
+                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                    closePreviewModal()
                     return true
                 }
                 return super.dispatchKeyEvent(event)
@@ -946,11 +1431,7 @@ class FloatingSearchService : Service() {
             isFocusableInTouchMode = true
             setBackgroundColor(Color.parseColor("#E6000000"))
             setPadding(dp(12), dp(36), dp(12), dp(24))
-            // Tap dark area outside preview card to dismiss immediately
-            setOnClickListener {
-                removeViewSafe(previewView)
-                previewView = null
-            }
+            setOnClickListener { closePreviewModal() }
         }
 
         val card = LinearLayout(this).apply {
@@ -976,11 +1457,8 @@ class FloatingSearchService : Service() {
             textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#EA580C"), Color.parseColor("#FB923C"), 8)
-            setOnClickListener {
-                removeViewSafe(previewView)
-                previewView = null
-            }
+            background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), Color.parseColor("#FB923C"), 8)
+            setOnClickListener { closePreviewModal() }
         }
         headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
         headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
@@ -1017,7 +1495,6 @@ class FloatingSearchService : Service() {
         }
         card.addView(descTv)
 
-        // Prev / Select / Next row (High-Contrast)
         val navRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(8), 0, dp(8))
@@ -1027,41 +1504,39 @@ class FloatingSearchService : Service() {
             textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#1D4ED8"), Color.parseColor("#60A5FA"), 8)
+            background = clickableBg(Color.parseColor("#1D4ED8"), Color.parseColor("#1E40AF"), Color.parseColor("#60A5FA"), 8)
         }
         val selBtn = Button(this).apply {
             textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#B45309"), Color.parseColor("#FBBF24"), 8)
         }
         val nextBtn = Button(this).apply {
             text = "下一张 ▶"
             textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#1D4ED8"), Color.parseColor("#60A5FA"), 8)
+            background = clickableBg(Color.parseColor("#1D4ED8"), Color.parseColor("#1E40AF"), Color.parseColor("#60A5FA"), 8)
         }
         navRow.addView(prevBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
         navRow.addView(selBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
         navRow.addView(nextBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
         card.addView(navRow)
 
-        // Dual zero-risk send buttons (Bright Sky Blue + Official WeChat Green #07C160)
         val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val bubbleSendBtn = Button(this).apply {
             text = "⚡ 存最新(微信+气泡)"
             textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#0284C7"), Color.parseColor("#7DD3FC"), 10)
+            background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), Color.parseColor("#7DD3FC"), 10)
         }
         val wxShareBtn = Button(this).apply {
             text = "📤 发给微信好友"
             textSize = 14f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#07C160"), Color.parseColor("#4ADE80"), 10)
+            background = clickableBg(Color.parseColor("#07C160"), Color.parseColor("#059669"), Color.parseColor("#4ADE80"), 10)
         }
         actionRow.addView(bubbleSendBtn, LinearLayout.LayoutParams(0, dp(50), 1f).apply { rightMargin = dp(8) })
         actionRow.addView(wxShareBtn, LinearLayout.LayoutParams(0, dp(50), 1f))
@@ -1074,13 +1549,13 @@ class FloatingSearchService : Service() {
             descTv.text = "${item.summary}\n${item.parts.joinToString("·")}  ${item.color}  ${item.width}×${item.height}".trim()
             val isSel = selectedMap.containsKey(item.id)
             selBtn.text = if (isSel) "✅ 已勾选(${selectedMap.size})" else "☐ 勾选多发"
-            selBtn.background = roundedBg(
-                if (isSel) Color.parseColor("#07C160") else Color.parseColor("#B45309"),
-                if (isSel) Color.parseColor("#4ADE80") else Color.parseColor("#FBBF24"),
+            selBtn.background = clickableBg(
+                if (isSel) Color.parseColor("#07C160") else Color.parseColor("#D97706"),
+                if (isSel) Color.parseColor("#059669") else Color.parseColor("#B45309"),
+                if (isSel) Color.parseColor("#4ADE80") else Color.parseColor("#FDE68A"),
                 8
             )
 
-            // Show cached thumb immediately while HD preview loads
             imgView.setImageBitmap(ApiClient.getCachedBitmap("t_${item.id}"))
             val url = Prefs.getServerUrl(this)
             val tok = Prefs.getApiToken(this)
@@ -1097,22 +1572,11 @@ class FloatingSearchService : Service() {
             }
         }
 
-        prevBtn.setOnClickListener {
-            if (idx > 0) { idx--; bindCurrent() }
-        }
-        nextBtn.setOnClickListener {
-            if (idx < currentItems.size - 1) { idx++; bindCurrent() }
-        }
-        selBtn.setOnClickListener {
-            toggleSelect(currentItems[idx])
-            bindCurrent()
-        }
-        bubbleSendBtn.setOnClickListener {
-            sendSingleViaGalleryBubble(currentItems[idx])
-        }
-        wxShareBtn.setOnClickListener {
-            shareSingleToWeChat(currentItems[idx])
-        }
+        prevBtn.setOnClickListener { if (idx > 0) { idx--; bindCurrent() } }
+        nextBtn.setOnClickListener { if (idx < currentItems.size - 1) { idx++; bindCurrent() } }
+        selBtn.setOnClickListener { toggleSelect(currentItems[idx]); bindCurrent() }
+        bubbleSendBtn.setOnClickListener { sendSingleViaGalleryBubble(currentItems[idx]) }
+        wxShareBtn.setOnClickListener { shareSingleToWeChat(currentItems[idx]) }
 
         overlay.addView(card, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1126,9 +1590,19 @@ class FloatingSearchService : Service() {
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
+        overlay.scaleX = 0.93f
+        overlay.scaleY = 0.93f
+        overlay.alpha = 0f
         previewView = overlay
         wm.addView(overlay, lp)
         overlay.requestFocus()
+        overlay.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(170)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
         bindCurrent()
     }
 
@@ -1141,7 +1615,7 @@ class FloatingSearchService : Service() {
             val ok = if (file != null) WeChatSender.saveToLatestGallery(this, file, item.id) else false
             mainHandler.post {
                 if (ok) {
-                    collapsePanel()
+                    collapsePanel(immediate = true)
                     Toast.makeText(this, "✅ 已存最新照片！点微信右下角「+」即可看到发图气泡", Toast.LENGTH_LONG).show()
                 } else {
                     Toast.makeText(this, "保存失败，请检查网络或相册权限", Toast.LENGTH_SHORT).show()
@@ -1158,7 +1632,7 @@ class FloatingSearchService : Service() {
             val file = ApiClient.ensureDiskFile(this, url, tok, item.previewUrl, "share/p_${item.id}.jpg")
             mainHandler.post {
                 if (file != null) {
-                    collapsePanel()
+                    collapsePanel(immediate = true)
                     WeChatSender.shareImagesToWeChat(this, listOf(file))
                 } else {
                     Toast.makeText(this, "图片下载失败", Toast.LENGTH_SHORT).show()
@@ -1184,7 +1658,7 @@ class FloatingSearchService : Service() {
                     selectedMap.clear()
                     updateMultiBarUi()
                     adapter?.notifyDataSetChanged()
-                    collapsePanel()
+                    collapsePanel(immediate = true)
                     WeChatSender.shareImagesToWeChat(this, files)
                 } else {
                     Toast.makeText(this, "高清图下载失败", Toast.LENGTH_SHORT).show()
@@ -1271,8 +1745,8 @@ class FloatingSearchService : Service() {
             val selected = selectedMap.containsKey(item.id)
             holder.checkBtn.text = if (selected) "✓" else ""
             holder.checkBtn.background = roundedBg(
-                if (selected) Color.parseColor("#10B981") else Color.parseColor("#880F172A"),
-                if (selected) Color.parseColor("#6EE7B7") else Color.parseColor("#94A3B8"),
+                if (selected) Color.parseColor("#07C160") else Color.parseColor("#990F172A"),
+                if (selected) Color.parseColor("#6EE7B7") else Color.parseColor("#CBD5E1"),
                 13
             )
 

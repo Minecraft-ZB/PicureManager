@@ -293,7 +293,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { available: true, ...meta });
     }
 
-    if (pathname === '/api/app/download.apk' && req.method === 'GET') {
+    if (pathname === '/api/app/download.apk' && (req.method === 'GET' || req.method === 'HEAD')) {
       const apkPath = path.join(APK_ROOT, 'latest.apk');
       if (!fs.existsSync(apkPath)) {
         return sendJson(res, 404, { error: 'APK not published on server yet' });
@@ -305,6 +305,7 @@ const server = http.createServer(async (req, res) => {
         'Content-Disposition': 'attachment; filename="PictureManager-latest.apk"',
         'Cache-Control': 'no-store',
       });
+      if (req.method === 'HEAD') return res.end();
       return fs.createReadStream(apkPath).pipe(res);
     }
 

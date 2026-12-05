@@ -5,12 +5,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
-import android.view.Gravity
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -20,9 +20,14 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        const val EXTRA_AUTO_UPDATE = "extra_auto_update"
+    }
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private lateinit var urlInput: EditText
@@ -36,19 +41,36 @@ class MainActivity : AppCompatActivity() {
     private lateinit var checkUpdateBtn: Button
     private var pendingUpdateInfo: AppUpdateInfo? = null
     private var isUpdating: Boolean = false
+    private var resumeUpdateAfterInstallPerm: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
         refreshPermissionBadges()
+        val autoUpdateNow = intent?.getBooleanExtra(EXTRA_AUTO_UPDATE, false) == true
         if (Prefs.isConfigured(this)) {
-            checkForUpdates(silent = true)
+            checkForUpdates(silent = !autoUpdateNow)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_AUTO_UPDATE, false) && Prefs.isConfigured(this)) {
+            checkForUpdates(silent = false)
         }
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionBadges()
+        if (resumeUpdateAfterInstallPerm && AppUpdater.canInstallApks(this)) {
+            resumeUpdateAfterInstallPerm = false
+            val info = pendingUpdateInfo
+            if (info != null && !isUpdating) {
+                startDownloadAndInstall(info)
+            }
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -58,6 +80,13 @@ class MainActivity : AppCompatActivity() {
             setColor(fillColor)
             cornerRadius = dp(radiusDp).toFloat()
             if (strokeColor != 0) setStroke(dp(1), strokeColor)
+        }
+    }
+
+    private fun clickableBg(normalColor: Int, pressedColor: Int, strokeColor: Int = 0, radiusDp: Int = 12): StateListDrawable {
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), roundedBg(pressedColor, strokeColor, radiusDp))
+            addState(intArrayOf(), roundedBg(normalColor, strokeColor, radiusDp))
         }
     }
 
@@ -89,9 +118,9 @@ class MainActivity : AppCompatActivity() {
         updateBannerBtn = Button(this).apply {
             visibility = android.view.View.GONE
             textSize = 14f
-            setTextColor(Color.parseColor("#082F49"))
+            setTextColor(Color.parseColor("#052E16"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#10B981"), Color.parseColor("#6EE7B7"), 12)
+            background = clickableBg(Color.parseColor("#10B981"), Color.parseColor("#059669"), Color.parseColor("#6EE7B7"), 12)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             setOnClickListener {
                 val info = pendingUpdateInfo
@@ -151,7 +180,7 @@ class MainActivity : AppCompatActivity() {
         val testBtn = Button(this).apply {
             text = "保存并测试连接"
             setTextColor(Color.parseColor("#082F49"))
-            background = roundedBg(Color.parseColor("#38BDF8"), 0, 10)
+            background = clickableBg(Color.parseColor("#38BDF8"), Color.parseColor("#0284C7"), 0, 10)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setOnClickListener { saveAndTest() }
         }
@@ -238,8 +267,8 @@ class MainActivity : AppCompatActivity() {
         checkUpdateBtn = Button(this).apply {
             text = "🔄 检查应用内自动更新（当前 v$curVerName）"
             textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            background = roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 10)
+            setTextColor(Color.parseColor("#E2E8F0"))
+            background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 10)
             setOnClickListener { checkForUpdates(silent = false) }
         }
         permCard.addView(checkUpdateBtn, LinearLayout.LayoutParams(
@@ -261,10 +290,11 @@ class MainActivity : AppCompatActivity() {
             setLineSpacing(dp(4).toFloat(), 1.0f)
             text = """
 使用小贴士（零门槛）：
-1. 开启「3. 微信边打字边出图（只读感应）」后：在微信里照常用习惯的输入法打字或语音输入（如“给你发库里南曼索里前杠”），屏幕上方会自动浮出一排匹配小图，完全不用重打一遍，点图即预览、确认即发！
-2. 安卓 13/14/15 首次开无障碍如遇开关变灰（“受限设置”）：进手机【设置 → 应用管理 → 取宝宝找图助手 → 右上角三个点 ⋮ → 允许受限设置】，再回来一开即通。
-3. 发完消息清空微信输入框也不丢图：自动保留 90 秒匹配结果，点右侧小球自动带词展开全部。
-4. 双通道 0 风控发图：单图用「存最新(微信+气泡发)」免选人；多图勾选 1～9 张走「发给微信好友」。私密照默认隐藏且绝不自动弹出。
+1. 微信边聊边出图：开启「3. 微信边打字边出图（只读感应）」后，微信里正常打字、用输入法语音输入、按住说话上滑到「文」转文字、或长按语音条点转文字，上方会自动浮出一排匹配图，完全不用重打一遍！
+2. 顺手收起面板：展开搜图面板后，点屏幕上方空白区、侧滑返回手势、下滑顶部把手或点「收起 ✕」，都会平滑收起并完全释放微信底部「按住 说话」区域。
+3. 语音自动清框：点「🎤 说话」或直接用键盘语音输入新车型时，会自动替换旧搜索词，不用手动删字；想清空点「清空」按钮即可彻底清除。
+4. 0 风控发图：单图用「存最新(微信+气泡)」免选人；多图勾选 1～9 张走「发给微信好友」。私密照默认隐藏且绝不自动弹出。
+5. 自动更新：打开 App 或展开悬浮面板时会自动静默检测广州服务器新版，有新版本一键高速覆盖升级。
             """.trimIndent()
         }
         root.addView(tipCard)
@@ -298,6 +328,7 @@ class MainActivity : AppCompatActivity() {
                     val privNote = if (stats.canAccessPrivate) "，私密相册 ${stats.privateActive} 张（默认隐藏）" else "（当前为客服只读模式）"
                     statusText.text = "✅ 连接成功！当前在线改装样品 ${stats.sampleActive} 张$privNote"
                     statusText.setTextColor(Color.parseColor("#10B981"))
+                    checkForUpdates(silent = true)
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -333,32 +364,36 @@ class MainActivity : AppCompatActivity() {
         val hasMic = hasMicPermission()
 
         overlayBtn.text = if (hasOverlay) "✅ 1. 悬浮窗权限已开启" else "⚠️ 1. 点此开启「悬浮窗」权限（必需）"
-        overlayBtn.background = roundedBg(
-            if (hasOverlay) Color.parseColor("#064E3B") else Color.parseColor("#78350F"),
+        overlayBtn.background = clickableBg(
+            if (hasOverlay) Color.parseColor("#064E3B") else Color.parseColor("#92400E"),
+            if (hasOverlay) Color.parseColor("#047857") else Color.parseColor("#B45309"),
             if (hasOverlay) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"),
             10
         )
 
         micBtn.text = if (hasMic) "✅ 2. 语音麦克风与通知权限已开启" else "🎤 2. 点此开启「语音说话」权限（推荐）"
-        micBtn.background = roundedBg(
+        micBtn.background = clickableBg(
             if (hasMic) Color.parseColor("#064E3B") else Color.parseColor("#1E293B"),
-            if (hasMic) Color.parseColor("#10B981") else Color.parseColor("#475569"),
+            if (hasMic) Color.parseColor("#047857") else Color.parseColor("#334155"),
+            if (hasMic) Color.parseColor("#10B981") else Color.parseColor("#64748B"),
             10
         )
 
         val hasWatcher = WeChatInputWatcherService.isConnected || WeChatInputWatcherService.isEnabledInSettings(this)
         watcherBtn.text = if (hasWatcher) "✅ 3. 微信边打字边出图（只读感应）已开启" else "✨ 3. 点此开启「微信边打字边出图」（推荐）"
-        watcherBtn.background = roundedBg(
+        watcherBtn.background = clickableBg(
             if (hasWatcher) Color.parseColor("#064E3B") else Color.parseColor("#1E3A5F"),
+            if (hasWatcher) Color.parseColor("#047857") else Color.parseColor("#1D4ED8"),
             if (hasWatcher) Color.parseColor("#10B981") else Color.parseColor("#38BDF8"),
             10
         )
 
         val running = FloatingSearchService.isRunning
         toggleServiceBtn.text = if (running) "🛑 关闭微信贴边悬浮搜图球" else "🚀 开启微信贴边悬浮搜图球"
-        toggleServiceBtn.setTextColor(if (running) Color.WHITE else Color.parseColor("#082F49"))
-        toggleServiceBtn.background = roundedBg(
+        toggleServiceBtn.setTextColor(if (running) Color.WHITE else Color.parseColor("#052E16"))
+        toggleServiceBtn.background = clickableBg(
             if (running) Color.parseColor("#DC2626") else Color.parseColor("#10B981"),
+            if (running) Color.parseColor("#B91C1C") else Color.parseColor("#059669"),
             0,
             12
         )
@@ -370,7 +405,6 @@ class MainActivity : AppCompatActivity() {
             toggleServiceBtn.postDelayed({ refreshPermissionBadges() }, 250)
             return
         }
-        // Save current inputs before launch
         val url = urlInput.text.toString().trim().trimEnd('/')
         val tok = tokenInput.text.toString().trim()
         if (url.startsWith("http") && tok.length >= 8) {
@@ -412,7 +446,7 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (info.available && info.versionCode > curCode) {
                         pendingUpdateInfo = info
-                        val sizeMb = if (info.sizeBytes > 0) String.format("%.1fMB", info.sizeBytes / 1048576.0) else ""
+                        val sizeMb = if (info.sizeBytes > 0) String.format(Locale.US, "%.1fMB", info.sizeBytes / 1048576.0) else ""
                         val noteLine = if (info.notes.isNotBlank()) "\n${info.notes.take(48)}" else ""
                         updateBannerBtn.text = "🆕 发现新版本 v${info.versionName} $sizeMb · 点此一键极速更新$noteLine"
                         updateBannerBtn.visibility = android.view.View.VISIBLE
@@ -442,7 +476,8 @@ class MainActivity : AppCompatActivity() {
     private fun startDownloadAndInstall(info: AppUpdateInfo) {
         if (isUpdating) return
         if (!AppUpdater.canInstallApks(this)) {
-            Toast.makeText(this, "请开启“允许来自此来源的应用”，开启后返回再点一次即可自动更新", Toast.LENGTH_LONG).show()
+            resumeUpdateAfterInstallPerm = true
+            Toast.makeText(this, "请开启“允许来自此来源的应用”，开启后返回会自动开始更新", Toast.LENGTH_LONG).show()
             AppUpdater.openInstallPermissionSettings(this)
             return
         }

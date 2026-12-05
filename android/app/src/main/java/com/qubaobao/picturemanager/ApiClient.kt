@@ -170,7 +170,12 @@ object ApiClient {
     fun loadBitmap(ctx: Context, serverUrl: String, token: String, relUrl: String, cacheKey: String, diskSubdir: String): Bitmap? {
         memCache.get(cacheKey)?.let { return it }
         val file = ensureDiskFile(ctx, serverUrl, token, relUrl, "$diskSubdir/$cacheKey.jpg") ?: return null
-        val bmp = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+        val bmp = BitmapFactory.decodeFile(file.absolutePath)
+        if (bmp == null) {
+            // Remove corrupt/truncated cache file so next load retries cleanly
+            file.delete()
+            return null
+        }
         memCache.put(cacheKey, bmp)
         return bmp
     }
@@ -183,19 +188,25 @@ object ApiClient {
         val conn = openAuthed("$serverUrl$relUrl", token, connectMs = 8000, readMs = 25000)
         try {
             if (conn.responseCode != 200) return null
-            val tmp = File(target.parentFile, "${target.name}.tmp")
+            // Thread-unique temp file prevents 4-thread pool races from corrupting shared JPEGs
+            val tmp = File(target.parentFile, "${target.name}.${Thread.currentThread().id}.${System.nanoTime()}.tmp")
             BufferedInputStream(conn.inputStream).use { inp ->
                 FileOutputStream(tmp).use { out ->
                     inp.copyTo(out, 16 * 1024)
                 }
             }
-            if (tmp.length() > 0) {
-                if (target.exists()) target.delete()
-                tmp.renameTo(target)
-                return target
+            if (tmp.length() > 128) {
+                if (tmp.renameTo(target)) {
+                    return target
+                }
+                // Another thread already wrote target concurrently
+                tmp.delete()
+                if (target.exists() && target.length() > 128) return target
             }
             tmp.delete()
             return null
+        } catch (_: Exception) {
+            return if (target.exists() && target.length() > 128) target else null
         } finally {
             conn.disconnect()
         }
