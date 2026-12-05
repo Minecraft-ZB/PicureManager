@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">取宝宝找图助手</string>
+    <string name="accessibility_desc">仅用于只读感知微信/企业微信输入框中的车型与改装配件关键词，自动推荐匹配样品图（绝不模拟点击、不自动发送、不记录聊天内容）。</string>
 </resources>

@@ -45,6 +45,19 @@
                 android:value="Floating sample picture search bar for quick photo sharing in chat apps" />
         </service>
 
+        <service
+            android:name=".WeChatInputWatcherService"
+            android:exported="true"
+            android:label="取宝宝找图 · 微信输入框只读感应"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_config" />
+        </service>
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

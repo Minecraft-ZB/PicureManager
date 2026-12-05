@@ -42,6 +42,8 @@ data class PictureItem(
 data class SearchResponse(
     val total: Int,
     val latencyMs: Int,
+    val triggered: Boolean,
+    val suggestedQuery: String,
     val parsedNotes: List<String>,
     val residuals: List<String>,
     val items: List<PictureItem>,
@@ -93,9 +95,10 @@ object ApiClient {
         scope: String,
         limit: Int = 60,
         offset: Int = 0,
+        mode: String = "query",
     ): SearchResponse {
         val qEnc = URLEncoder.encode(query, "UTF-8")
-        val url = "$serverUrl/api/search?q=$qEnc&scope=$scope&limit=$limit&offset=$offset"
+        val url = "$serverUrl/api/search?q=$qEnc&scope=$scope&mode=$mode&limit=$limit&offset=$offset"
         val conn = openAuthed(url, token)
         try {
             val code = conn.responseCode
@@ -151,6 +154,8 @@ object ApiClient {
             return SearchResponse(
                 total = j.optInt("total", items.size),
                 latencyMs = j.optInt("latency_ms", 0),
+                triggered = j.optBoolean("triggered", true),
+                suggestedQuery = j.optString("suggested_query", ""),
                 parsedNotes = notes,
                 residuals = residuals,
                 items = items,

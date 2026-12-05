@@ -298,16 +298,49 @@ const server = http.createServer(async (req, res) => {
     if (pathname === '/api/search' && req.method === 'GET') {
       const t0 = Date.now();
       const q = (urlObj.searchParams.get('q') || '').trim();
-      // Default strictly to 'sample' — staff tokens are hard-locked to 'sample'
+      const mode = (urlObj.searchParams.get('mode') || 'query').toLowerCase(); // 'query' | 'sentence'
+      const isSentenceMode = mode === 'sentence';
+      // Default strictly to 'sample'; staff tokens & auto-sentence suggestions are ALWAYS hard-locked to 'sample'
       const rawScope = (urlObj.searchParams.get('scope') || 'sample').toLowerCase();
-      const scope = !canAccessPrivate
+      const scope = (!canAccessPrivate || isSentenceMode)
         ? 'sample'
         : ['sample', 'private', 'all'].includes(rawScope) ? rawScope : 'sample';
       const standaloneOnly = urlObj.searchParams.get('standalone') === '1';
       const limit = Math.min(120, Math.max(1, Number(urlObj.searchParams.get('limit') || 60)));
       const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0));
 
-      const parsed = q ? parseQuery(q) : null;
+      const rawParsed = q ? parseQuery(q) : null;
+      // In sentence mode (watching live WeChat chat text), extract ONLY automotive domain concepts
+      // and ignore casual conversational residuals ("老板我给你发一下...的照片").
+      // Require at least 1 automotive concept (excluding screenshot/private_photo) so casual chat stays silent.
+      const NON_AUTO_CONCEPTS = new Set(['screenshot', 'private_photo']);
+      const parsed = isSentenceMode
+        ? (rawParsed && rawParsed.concepts.some((c) => !NON_AUTO_CONCEPTS.has(c.id))
+            ? {
+                concepts: rawParsed.concepts.filter((c) => !NON_AUTO_CONCEPTS.has(c.id)),
+                residuals: [],
+                notes: rawParsed.notes.filter((n) => !n.includes('截图') && !n.includes('生活照')),
+              }
+            : null)
+        : rawParsed;
+
+      if (isSentenceMode && !parsed) {
+        return sendJson(res, 200, {
+          q,
+          mode,
+          scope,
+          triggered: false,
+          suggested_query: '',
+          parsed_notes: [],
+          residuals: [],
+          total: 0,
+          offset: 0,
+          limit,
+          latency_ms: Date.now() - t0,
+          items: [],
+        });
+      }
+
       const matched = [];
 
       for (const item of state.items) {
@@ -327,6 +360,10 @@ const server = http.createServer(async (req, res) => {
       if (parsed) {
         matched.sort((a, b) => b.score - a.score || (b.item.cap || '').localeCompare(a.item.cap || ''));
       }
+
+      const suggestedQuery = parsed
+        ? parsed.concepts.map((c) => c.canonical.split('/')[0]).join(' ')
+        : '';
 
       const page = matched.slice(offset, offset + limit).map(({ item, score, reasons }) => {
         const isPriv = item.scope === 'private_family';
@@ -358,7 +395,10 @@ const server = http.createServer(async (req, res) => {
 
       return sendJson(res, 200, {
         q,
+        mode,
         scope,
+        triggered: isSentenceMode ? matched.length > 0 : true,
+        suggested_query: suggestedQuery,
         parsed_notes: parsed ? parsed.notes : [],
         residuals: parsed ? parsed.residuals : [],
         total: matched.length,

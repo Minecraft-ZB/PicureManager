@@ -56,6 +56,7 @@ class FloatingSearchService : Service() {
         private const val CHANNEL_ID = "qbb_floating_search"
         private const val NOTIF_ID = 202612
         private const val PRIVATE_AUTO_RESET_MS = 5 * 60 * 1000L
+        private const val AUTO_SUGGEST_TTL_MS = 90 * 1000L
         private val QUICK_CHIPS = listOf(
             "库里南", "大G", "帕拉梅拉", "Urus", "揽胜", "卫士",
             "赛那", "坦克700", "Mansory", "前杠", "轮毂", "散件"
@@ -66,8 +67,9 @@ class FloatingSearchService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val netPool = Executors.newFixedThreadPool(4)
 
-    private var bubbleView: View? = null
+    private var bubbleView: TextView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
+    private var stripView: View? = null
     private var panelView: View? = null
     private var previewView: View? = null
 
@@ -87,6 +89,13 @@ class FloatingSearchService : Service() {
     private var lastCollapseTimeMs: Long = 0L
     private var searchDebounce: Runnable? = null
 
+    private var autoDebounce: Runnable? = null
+    private var autoHideStripRunnable: Runnable? = null
+    private var lastAutoQuery: String = ""
+    private var lastAutoTotal: Int = 0
+    private var lastAutoTimeMs: Long = 0L
+    private var lastAutoItems: List<PictureItem> = emptyList()
+
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening: Boolean = false
 
@@ -99,6 +108,9 @@ class FloatingSearchService : Service() {
         startAsForeground()
         showBubble()
         checkCapabilitiesAsync()
+        WeChatInputWatcherService.listener = { rawText ->
+            onWeChatTextChanged(rawText)
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -107,8 +119,10 @@ class FloatingSearchService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        WeChatInputWatcherService.listener = null
         stopVoiceRecognition()
         removeViewSafe(previewView)
+        removeViewSafe(stripView)
         removeViewSafe(panelView)
         removeViewSafe(bubbleView)
         netPool.shutdownNow()
@@ -259,19 +273,212 @@ class FloatingSearchService : Service() {
         wm.addView(pill, lp)
     }
 
+    // ==================== 1B. Live Read-Only WeChat Input Auto-Suggest Strip ====================
+
+    private fun onWeChatTextChanged(rawText: String) {
+        mainHandler.post {
+            autoDebounce?.let { mainHandler.removeCallbacks(it) }
+            val task = Runnable { fetchAutoSuggestion(rawText) }
+            autoDebounce = task
+            mainHandler.postDelayed(task, 280)
+        }
+    }
+
+    private fun fetchAutoSuggestion(rawSentence: String) {
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        if (url.isBlank() || tok.isBlank()) return
+
+        netPool.execute {
+            try {
+                // mode=sentence is server-enforced scope=sample only and silent on casual chat
+                val res = ApiClient.search(url, tok, rawSentence, scope = "sample", limit = 12, offset = 0, mode = "sentence")
+                if (!res.triggered || res.items.isEmpty() || res.suggestedQuery.isBlank()) {
+                    return@execute
+                }
+                mainHandler.post {
+                    lastAutoQuery = res.suggestedQuery
+                    lastAutoTotal = res.total
+                    lastAutoItems = res.items
+                    lastAutoTimeMs = System.currentTimeMillis()
+                    updateBubbleBadge(res.total)
+
+                    val panelVisible = panelView?.visibility == View.VISIBLE
+                    if (!panelVisible && previewView == null) {
+                        showQuickSuggestionStrip(res.suggestedQuery, res.total, res.items)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun updateBubbleBadge(matchCount: Int) {
+        val pill = bubbleView ?: return
+        if (matchCount > 0) {
+            pill.text = "找图\n$matchCount"
+            pill.textSize = 11f
+            pill.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EE059669"))
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(2), Color.parseColor("#6EE7B7"))
+            }
+        } else {
+            pill.text = "找图"
+            pill.textSize = 13f
+            pill.background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E60284C7"))
+                cornerRadius = dp(24).toFloat()
+                setStroke(dp(2), Color.parseColor("#7DD3FC"))
+            }
+        }
+    }
+
+    private fun dismissQuickStrip() {
+        autoHideStripRunnable?.let { mainHandler.removeCallbacks(it) }
+        removeViewSafe(stripView)
+        stripView = null
+    }
+
+    private fun showQuickSuggestionStrip(suggestedQuery: String, total: Int, items: List<PictureItem>) {
+        dismissQuickStrip()
+
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F00B0F17"))
+                cornerRadius = dp(12).toFloat()
+                setStroke(dp(1), Color.parseColor("#38BDF8"))
+            }
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            elevation = dp(8).toFloat()
+        }
+
+        // Top row: matched concept label + Expand All + Dismiss
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val label = TextView(this).apply {
+            text = "✨ 识别：$suggestedQuery（${total}张）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val expandBtn = TextView(this).apply {
+            text = "展开全部"
+            textSize = 11f
+            setTextColor(Color.parseColor("#082F49"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = roundedBg(Color.parseColor("#38BDF8"), 0, 8)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setOnClickListener {
+                dismissQuickStrip()
+                openPanel(prefillQuery = suggestedQuery)
+            }
+        }
+        val closeX = TextView(this).apply {
+            text = " × "
+            textSize = 15f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(6), 0, dp(2), 0)
+            setOnClickListener { dismissQuickStrip() }
+        }
+        hdr.addView(label, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        hdr.addView(expandBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        hdr.addView(closeX, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        bar.addView(hdr)
+
+        // Horizontal quick thumbnail row (tap any thumbnail -> instant HD preview & send!)
+        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+
+        items.take(10).forEachIndexed { idx, item ->
+            val thumb = ImageView(this).apply {
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                background = roundedBg(Color.parseColor("#131926"), Color.parseColor("#334155"), 8)
+                clipToOutline = true
+                setOnClickListener {
+                    dismissQuickStrip()
+                    currentItems = items
+                    openPreviewModal(idx)
+                }
+            }
+            val lpImg = LinearLayout.LayoutParams(dp(68), dp(68)).apply { rightMargin = dp(6) }
+            row.addView(thumb, lpImg)
+
+            val cacheKey = "t_${item.id}"
+            val cached = ApiClient.getCachedBitmap(cacheKey)
+            if (cached != null) {
+                thumb.setImageBitmap(cached)
+            } else {
+                netPool.execute {
+                    val bmp = ApiClient.loadBitmap(this, url, tok, item.thumbUrl, cacheKey, "thumbs")
+                    if (bmp != null) {
+                        mainHandler.post { thumb.setImageBitmap(bmp) }
+                    }
+                }
+            }
+        }
+        scroll.addView(row)
+        bar.addView(scroll)
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayType(),
+            // FLAG_NOT_FOCUSABLE ensures this strip NEVER steals WeChat keyboard focus while typing!
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = dp(42)
+            width = resources.displayMetrics.widthPixels - dp(20)
+        }
+
+        stripView = bar
+        wm.addView(bar, lp)
+
+        val hideTask = Runnable { dismissQuickStrip() }
+        autoHideStripRunnable = hideTask
+        mainHandler.postDelayed(hideTask, 45_000L)
+    }
+
     // ==================== 2. Expandable Half-Screen Search Overlay ====================
 
-    private fun openPanel() {
+    private fun openPanel(prefillQuery: String? = null) {
+        dismissQuickStrip()
         bubbleView?.visibility = View.GONE
+        updateBubbleBadge(0)
         // Auto-reset private scope back to 'sample' after idle > 5 min to prevent accidental leaks
         if (lastCollapseTimeMs > 0 && System.currentTimeMillis() - lastCollapseTimeMs > PRIVATE_AUTO_RESET_MS) {
             scopeMode = "sample"
         }
 
+        // Determine auto-prefill: explicit query OR fresh (<90s) WeChat auto-detected car intent!
+        val autoQuery = prefillQuery ?: if (
+            lastAutoQuery.isNotBlank() &&
+            System.currentTimeMillis() - lastAutoTimeMs <= AUTO_SUGGEST_TTL_MS
+        ) lastAutoQuery else null
+
         if (panelView != null) {
             panelView?.visibility = View.VISIBLE
             updatePrivateButtonUi()
-            if (currentItems.isEmpty()) triggerSearchNow()
+            if (!autoQuery.isNullOrBlank()) {
+                searchInput?.setText(autoQuery)
+                searchInput?.setSelection(autoQuery.length)
+                triggerSearchNow()
+            } else if (currentItems.isEmpty()) {
+                triggerSearchNow()
+            }
             return
         }
 
@@ -476,6 +683,10 @@ class FloatingSearchService : Service() {
         panelView = root
         wm.addView(root, lp)
         updatePrivateButtonUi()
+        if (!autoQuery.isNullOrBlank()) {
+            searchInput?.setText(autoQuery)
+            searchInput?.setSelection(autoQuery.length)
+        }
         triggerSearchNow()
     }
 

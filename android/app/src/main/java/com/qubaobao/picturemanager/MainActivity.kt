@@ -30,6 +30,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var overlayBtn: Button
     private lateinit var micBtn: Button
+    private lateinit var watcherBtn: Button
     private lateinit var toggleServiceBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -176,6 +177,18 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.WHITE)
             setOnClickListener { requestRuntimePermissions() }
         }
+        watcherBtn = Button(this).apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setOnClickListener {
+                Toast.makeText(
+                    this@MainActivity,
+                    "请在列表找到「取宝宝找图 · 微信输入框只读感应」并开启；若开关变灰，请到应用详情右上角点“允许受限设置”",
+                    Toast.LENGTH_LONG
+                ).show()
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        }
         toggleServiceBtn = Button(this).apply {
             textSize = 16f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -189,6 +202,7 @@ class MainActivity : AppCompatActivity() {
 
         permCard.addView(overlayBtn, lpBtn)
         permCard.addView(micBtn, lpBtn)
+        permCard.addView(watcherBtn, lpBtn)
         permCard.addView(toggleServiceBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             dp(54)
@@ -208,12 +222,10 @@ class MainActivity : AppCompatActivity() {
             setLineSpacing(dp(4).toFloat(), 1.0f)
             text = """
 使用小贴士（零门槛）：
-1. 启动后屏幕右侧会出现半透明「找图」小圆球，可上下拖动贴边，切回微信聊天即可使用。
-2. 点小圆球弹出搜图面板：可点麦克风说话、打字（支持谐音与无空格连打）或直接点车型大按钮。
-3. 点小图可放大预览：
-   • 发 1 张：点「存最新相册(微信+气泡)」，回微信点 + 号气泡直接发，不用选人；
-   • 发 1～9 张：勾选多张点「发给微信好友」，走微信官方分享一次发完，零封号风险。
-4. 私密照片默认隐藏，防误发给客户；如需查看可在面板右上角手动切开。
+1. 开启「3. 微信边打字边出图（只读感应）」后：在微信里照常用习惯的输入法打字或语音输入（如“给你发库里南曼索里前杠”），屏幕上方会自动浮出一排匹配小图，完全不用重打一遍，点图即预览、确认即发！
+2. 安卓 13/14/15 首次开无障碍如遇开关变灰（“受限设置”）：进手机【设置 → 应用管理 → 取宝宝找图助手 → 右上角三个点 ⋮ → 允许受限设置】，再回来一开即通。
+3. 发完消息清空微信输入框也不丢图：自动保留 90 秒匹配结果，点右侧小球自动带词展开全部。
+4. 双通道 0 风控发图：单图用「存最新(微信+气泡发)」免选人；多图勾选 1～9 张走「发给微信好友」。私密照默认隐藏且绝不自动弹出。
             """.trimIndent()
         }
         root.addView(tipCard)
@@ -292,6 +304,14 @@ class MainActivity : AppCompatActivity() {
         micBtn.background = roundedBg(
             if (hasMic) Color.parseColor("#064E3B") else Color.parseColor("#1E293B"),
             if (hasMic) Color.parseColor("#10B981") else Color.parseColor("#475569"),
+            10
+        )
+
+        val hasWatcher = WeChatInputWatcherService.isConnected || WeChatInputWatcherService.isEnabledInSettings(this)
+        watcherBtn.text = if (hasWatcher) "✅ 3. 微信边打字边出图（只读感应）已开启" else "✨ 3. 点此开启「微信边打字边出图」（推荐）"
+        watcherBtn.background = roundedBg(
+            if (hasWatcher) Color.parseColor("#064E3B") else Color.parseColor("#1E3A5F"),
+            if (hasWatcher) Color.parseColor("#10B981") else Color.parseColor("#38BDF8"),
             10
         )
 
