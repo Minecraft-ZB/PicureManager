@@ -8,6 +8,7 @@ id_ed25519*
 rclone.conf
 *.jks
 *.keystore
+!android/app/debug.keystore
 
 # Personal / local-only operational notes, IPs, inventory & sync scripts (keep out of public Git)
 NEXT.md

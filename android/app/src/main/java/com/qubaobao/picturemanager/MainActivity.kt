@@ -32,11 +32,18 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micBtn: Button
     private lateinit var watcherBtn: Button
     private lateinit var toggleServiceBtn: Button
+    private lateinit var updateBannerBtn: Button
+    private lateinit var checkUpdateBtn: Button
+    private var pendingUpdateInfo: AppUpdateInfo? = null
+    private var isUpdating: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         buildUi()
         refreshPermissionBadges()
+        if (Prefs.isConfigured(this)) {
+            checkForUpdates(silent = true)
+        }
     }
 
     override fun onResume() {
@@ -77,6 +84,25 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(title)
         root.addView(subtitle)
+
+        // Hidden-by-default Auto-Update Banner (appears automatically when server has newer APK)
+        updateBannerBtn = Button(this).apply {
+            visibility = android.view.View.GONE
+            textSize = 14f
+            setTextColor(Color.parseColor("#082F49"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = roundedBg(Color.parseColor("#10B981"), Color.parseColor("#6EE7B7"), 12)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setOnClickListener {
+                val info = pendingUpdateInfo
+                if (info != null) startDownloadAndInstall(info)
+                else checkForUpdates(silent = false)
+            }
+        }
+        root.addView(updateBannerBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
 
         // Card 1: Server & Token Config
         val cfgCard = LinearLayout(this).apply {
@@ -207,6 +233,19 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT,
             dp(54)
         ).apply { topMargin = dp(6) })
+
+        val curVerName = AppUpdater.getCurrentVersionName(this)
+        checkUpdateBtn = Button(this).apply {
+            text = "🔄 检查应用内自动更新（当前 v$curVerName）"
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            background = roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 10)
+            setOnClickListener { checkForUpdates(silent = false) }
+        }
+        permCard.addView(checkUpdateBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(44)
+        ).apply { topMargin = dp(10) })
 
         root.addView(permCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -351,6 +390,96 @@ class MainActivity : AppCompatActivity() {
         ContextCompat.startForegroundService(this, intent)
         Toast.makeText(this, "悬浮搜图球已启动！切到微信试试吧", Toast.LENGTH_SHORT).show()
         toggleServiceBtn.postDelayed({ refreshPermissionBadges() }, 300)
+    }
+
+    private fun checkForUpdates(silent: Boolean) {
+        if (isUpdating) return
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        if (!url.startsWith("http") || tok.length < 8) {
+            if (!silent) Toast.makeText(this, "请先保存服务地址和访问口令", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!silent) {
+            checkUpdateBtn.text = "正在检查更新..."
+        }
+        val curCode = AppUpdater.getCurrentVersionCode(this)
+        val curName = AppUpdater.getCurrentVersionName(this)
+
+        ioExecutor.execute {
+            try {
+                val info = AppUpdater.checkLatest(url, tok)
+                runOnUiThread {
+                    if (info.available && info.versionCode > curCode) {
+                        pendingUpdateInfo = info
+                        val sizeMb = if (info.sizeBytes > 0) String.format("%.1fMB", info.sizeBytes / 1048576.0) else ""
+                        val noteLine = if (info.notes.isNotBlank()) "\n${info.notes.take(48)}" else ""
+                        updateBannerBtn.text = "🆕 发现新版本 v${info.versionName} $sizeMb · 点此一键极速更新$noteLine"
+                        updateBannerBtn.visibility = android.view.View.VISIBLE
+                        checkUpdateBtn.text = "⬇️ 立即更新到 v${info.versionName}（当前 v$curName）"
+                        if (!silent) {
+                            startDownloadAndInstall(info)
+                        }
+                    } else {
+                        updateBannerBtn.visibility = android.view.View.GONE
+                        checkUpdateBtn.text = "✅ 已是最新版本（v$curName）· 点此重新检查"
+                        if (!silent) {
+                            Toast.makeText(this, "当前 v$curName 已经是最新版本", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    checkUpdateBtn.text = "🔄 检查应用内自动更新（当前 v$curName）"
+                    if (!silent) {
+                        Toast.makeText(this, "检查更新失败：${e.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startDownloadAndInstall(info: AppUpdateInfo) {
+        if (isUpdating) return
+        if (!AppUpdater.canInstallApks(this)) {
+            Toast.makeText(this, "请开启“允许来自此来源的应用”，开启后返回再点一次即可自动更新", Toast.LENGTH_LONG).show()
+            AppUpdater.openInstallPermissionSettings(this)
+            return
+        }
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        isUpdating = true
+        updateBannerBtn.isEnabled = false
+        checkUpdateBtn.isEnabled = false
+        updateBannerBtn.text = "⬇️ 正在高速下载 v${info.versionName} (0%)..."
+
+        ioExecutor.execute {
+            try {
+                val apkFile = AppUpdater.downloadAndVerify(this, url, tok, info) { pct ->
+                    runOnUiThread {
+                        updateBannerBtn.text = "⬇️ 正在高速下载 v${info.versionName} ($pct%)..."
+                        checkUpdateBtn.text = "⬇️ 下载进度 $pct%..."
+                    }
+                }
+                runOnUiThread {
+                    isUpdating = false
+                    updateBannerBtn.isEnabled = true
+                    checkUpdateBtn.isEnabled = true
+                    updateBannerBtn.text = "✅ 下载并校验通过 · 点此安装 v${info.versionName}"
+                    checkUpdateBtn.text = "🔄 检查应用内自动更新（当前 v${AppUpdater.getCurrentVersionName(this)}）"
+                    AppUpdater.launchSystemInstaller(this, apkFile)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    isUpdating = false
+                    updateBannerBtn.isEnabled = true
+                    checkUpdateBtn.isEnabled = true
+                    updateBannerBtn.text = "❌ 更新失败，点此重试：${e.message?.take(30)}"
+                    checkUpdateBtn.text = "🔄 重新检查更新"
+                    Toast.makeText(this, "下载更新失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     override fun onDestroy() {

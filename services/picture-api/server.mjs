@@ -15,6 +15,7 @@ const API_TOKEN = (process.env.PM_API_TOKEN || '').trim();
 const STAFF_TOKEN = (process.env.PM_STAFF_TOKEN || '').trim();
 const SAMPLES_ROOT = path.resolve(process.env.SAMPLES_ROOT || '/data/samples');
 const PRIVATE_ROOT = path.resolve(process.env.PRIVATE_ROOT || '/data/private-media');
+const APK_ROOT = path.resolve(process.env.APK_ROOT || '/data/apk');
 const CATALOG_PATH = path.resolve(process.env.CATALOG_PATH || '/data/catalog/search_catalog.json');
 const INDEX_HTML_PATH = path.join(__dirname, 'public', 'index.html');
 
@@ -281,6 +282,30 @@ const server = http.createServer(async (req, res) => {
         sample_active: state.sampleActive,
         private_active: state.privateActive,
       });
+    }
+
+    if (pathname === '/api/app/latest' && req.method === 'GET') {
+      const metaPath = path.join(APK_ROOT, 'latest.json');
+      if (!fs.existsSync(metaPath)) {
+        return sendJson(res, 200, { available: false, version_code: 0, version_name: '' });
+      }
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+      return sendJson(res, 200, { available: true, ...meta });
+    }
+
+    if (pathname === '/api/app/download.apk' && req.method === 'GET') {
+      const apkPath = path.join(APK_ROOT, 'latest.apk');
+      if (!fs.existsSync(apkPath)) {
+        return sendJson(res, 404, { error: 'APK not published on server yet' });
+      }
+      const stat = fs.statSync(apkPath);
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Length': stat.size,
+        'Content-Disposition': 'attachment; filename="PictureManager-latest.apk"',
+        'Cache-Control': 'no-store',
+      });
+      return fs.createReadStream(apkPath).pipe(res);
     }
 
     if (pathname === '/api/stats' && req.method === 'GET') {
