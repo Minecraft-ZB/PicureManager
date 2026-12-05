@@ -15,12 +15,15 @@ import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import android.text.InputType
+import android.view.Gravity
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -37,6 +40,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var urlInput: EditText
     private lateinit var tokenInput: EditText
     private lateinit var statusText: TextView
+    private lateinit var accountSummaryText: TextView
+    private lateinit var accountActionRow: LinearLayout
+    private lateinit var serverConfigBox: LinearLayout
+    private lateinit var toggleServerCfgBtn: TextView
     private lateinit var overlayBtn: Button
     private lateinit var micBtn: Button
     private lateinit var watcherBtn: Button
@@ -45,6 +52,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var toggleServiceBtn: Button
     private lateinit var updateBannerBtn: Button
     private lateinit var checkUpdateBtn: Button
+    private var currentProfile: UserProfile? = null
     private var pendingUpdateInfo: AppUpdateInfo? = null
     private var isUpdating: Boolean = false
     private var resumeUpdateAfterInstallPerm: Boolean = false
@@ -53,8 +61,10 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         buildUi()
         refreshPermissionBadges()
+        renderAccountCardUi()
         val autoUpdateNow = intent?.getBooleanExtra(EXTRA_AUTO_UPDATE, false) == true
         if (Prefs.isConfigured(this)) {
+            refreshAccountProfileAsync()
             checkForUpdates(silent = !autoUpdateNow)
         }
     }
@@ -141,19 +151,59 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(12) })
 
-        // Card 1: Server & Token Config
+        // Card 1: Email Account + Collapsible Server/Token Config
         val cfgCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(Color.parseColor("#131926"), Color.parseColor("#263147"), 14)
-            setPadding(dp(16), dp(16), dp(16), dp(16))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
         }
-        cfgCard.addView(TextView(this).apply {
-            text = "第一步：填写图库服务地址与访问口令（仅需配一次）"
+        val cfgHdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        cfgHdr.addView(TextView(this).apply {
+            text = "第一步：邮箱账号与独立图库"
             textSize = 14f
             setTextColor(Color.parseColor("#E6EDF7"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(0, 0, 0, dp(10))
-        })
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        toggleServerCfgBtn = TextView(this).apply {
+            text = if (Prefs.isConfigured(this@MainActivity)) "⚙ 服务器/口令 ▾" else "⚙ 收起配置 ▴"
+            textSize = 12f
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#334155"), 8)
+            setOnClickListener {
+                val show = serverConfigBox.visibility != View.VISIBLE
+                serverConfigBox.visibility = if (show) View.VISIBLE else View.GONE
+                text = if (show) "⚙ 收起配置 ▴" else "⚙ 服务器/口令 ▾"
+            }
+        }
+        cfgHdr.addView(toggleServerCfgBtn)
+        cfgCard.addView(cfgHdr)
+
+        accountSummaryText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(0, 0, 0, dp(8))
+        }
+        cfgCard.addView(accountSummaryText)
+
+        accountActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        cfgCard.addView(accountActionRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        serverConfigBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (Prefs.isConfigured(this@MainActivity)) View.GONE else View.VISIBLE
+            setPadding(0, dp(6), 0, 0)
+        }
 
         urlInput = EditText(this).apply {
             hint = "服务地址，例如 http://你的服务器IP"
@@ -166,7 +216,7 @@ class MainActivity : AppCompatActivity() {
             isSingleLine = true
         }
         tokenInput = EditText(this).apply {
-            hint = "输入访问口令"
+            hint = "（可选）输入旧版访问口令，或直接点上方邮箱登录"
             setText(Prefs.getApiToken(this@MainActivity))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             setTextColor(Color.WHITE)
@@ -180,35 +230,36 @@ class MainActivity : AppCompatActivity() {
         val lpField = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(10) }
+        ).apply { bottomMargin = dp(8) }
 
-        cfgCard.addView(urlInput, lpField)
-        cfgCard.addView(tokenInput, lpField)
+        serverConfigBox.addView(urlInput, lpField)
+        serverConfigBox.addView(tokenInput, lpField)
 
         val testBtn = Button(this).apply {
-            text = "保存并测试连接"
+            text = "保存服务地址 / 口令并测试"
             setTextColor(Color.parseColor("#082F49"))
             background = clickableBg(Color.parseColor("#38BDF8"), Color.parseColor("#0284C7"), 0, 10)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setOnClickListener { saveAndTest() }
         }
-        cfgCard.addView(testBtn, LinearLayout.LayoutParams(
+        serverConfigBox.addView(testBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(46)
+            dp(44)
         ))
+        cfgCard.addView(serverConfigBox)
 
         statusText = TextView(this).apply {
-            text = "填写后点“保存并测试连接”确认通畅"
+            text = if (Prefs.isConfigured(this@MainActivity)) "正在同步图库账号状态..." else "先填写服务器地址，再用邮箱登录或输入邀请码注册"
             textSize = 12f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(10), 0, 0)
+            setPadding(0, dp(6), 0, 0)
         }
         cfgCard.addView(statusText)
 
         root.addView(cfgCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(16) })
+        ).apply { bottomMargin = dp(14) })
 
         // Card 2: Permissions & Launch
         val permCard = LinearLayout(this).apply {
@@ -324,6 +375,327 @@ class MainActivity : AppCompatActivity() {
         setContentView(scroll)
     }
 
+    private fun ensureServerUrlReady(): String? {
+        val fromInput = urlInput.text.toString().trim().trimEnd('/')
+        val url = if (fromInput.startsWith("http://") || fromInput.startsWith("https://")) {
+            Prefs.setServerUrl(this, fromInput)
+            fromInput
+        } else {
+            Prefs.getServerUrl(this)
+        }
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            serverConfigBox.visibility = View.VISIBLE
+            toggleServerCfgBtn.text = "⚙ 收起配置 ▴"
+            Toast.makeText(this, "请先在上方填写服务器地址（http://...）", Toast.LENGTH_LONG).show()
+            return null
+        }
+        return url
+    }
+
+    private fun renderAccountCardUi() {
+        accountActionRow.removeAllViews()
+        val configured = Prefs.isConfigured(this)
+        val prof = currentProfile
+        val email = prof?.email?.ifBlank { Prefs.getUserEmail(this) } ?: Prefs.getUserEmail(this)
+        val isOwner = prof?.isOwner ?: Prefs.isOwner(this)
+
+        fun makeActionBtn(label: String, bg: String, pressed: String, stroke: String, onClick: () -> Unit): Button {
+            return Button(this).apply {
+                text = label
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                background = clickableBg(Color.parseColor(bg), Color.parseColor(pressed), Color.parseColor(stroke), 10)
+                setOnClickListener { onClick() }
+            }
+        }
+
+        if (!configured) {
+            accountSummaryText.text = "尚未登录独立图库账号（支持邮箱登录或凭邀请码注册）"
+            accountSummaryText.setTextColor(Color.parseColor("#94A3B8"))
+            val loginBtn = makeActionBtn("📧 邮箱登录", "#0284C7", "#0369A1", "#38BDF8") { showEmailLoginDialog() }
+            val regBtn = makeActionBtn("✨ 邀请码注册", "#059669", "#047857", "#34D399") { showEmailRegisterDialog() }
+            accountActionRow.addView(loginBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(8) })
+            accountActionRow.addView(regBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
+            return
+        }
+
+        if (email.isBlank()) {
+            val totalNote = prof?.let { "（${it.totalItems}张）" }.orEmpty()
+            accountSummaryText.text = if (isOwner) {
+                "👑 主管理员图库已连接$totalNote · 建议绑定邮箱免输口令"
+            } else {
+                "🔑 已通过口令连接图库$totalNote"
+            }
+            accountSummaryText.setTextColor(Color.parseColor("#FDE68A"))
+            val bindBtn = makeActionBtn("📧 绑定主邮箱", "#0284C7", "#0369A1", "#38BDF8") { showBindEmailDialog() }
+            val invBtn = makeActionBtn("🎟️ 生成邀请码", "#7C3AED", "#6D28D9", "#A78BFA") { showCreateInviteDialog() }
+            val logoutBtn = makeActionBtn("🔄 切换账号", "#334155", "#475569", "#64748B") { performLogout() }
+            accountActionRow.addView(bindBtn, LinearLayout.LayoutParams(0, dp(42), 1.05f).apply { rightMargin = dp(6) })
+            if (isOwner) {
+                accountActionRow.addView(invBtn, LinearLayout.LayoutParams(0, dp(42), 1.05f).apply { rightMargin = dp(6) })
+            }
+            accountActionRow.addView(logoutBtn, LinearLayout.LayoutParams(0, dp(42), 0.9f))
+        } else {
+            val roleTag = if (isOwner) "👑 主管理员" else "📁 独立图库"
+            val totalNote = prof?.let { " · ${it.totalItems}张" }.orEmpty()
+            accountSummaryText.text = "$roleTag：$email$totalNote"
+            accountSummaryText.setTextColor(Color.parseColor("#6EE7B7"))
+            if (isOwner) {
+                val invBtn = makeActionBtn("🎟️ 生成邀请码", "#7C3AED", "#6D28D9", "#A78BFA") { showCreateInviteDialog() }
+                val logoutBtn = makeActionBtn("🔄 切换 / 退出", "#334155", "#475569", "#64748B") { performLogout() }
+                accountActionRow.addView(invBtn, LinearLayout.LayoutParams(0, dp(42), 1.15f).apply { rightMargin = dp(8) })
+                accountActionRow.addView(logoutBtn, LinearLayout.LayoutParams(0, dp(42), 0.85f))
+            } else {
+                val bindBtn = makeActionBtn("📧 修改邮箱", "#1D4ED8", "#1E40AF", "#60A5FA") { showBindEmailDialog() }
+                val logoutBtn = makeActionBtn("🔄 切换 / 退出", "#334155", "#475569", "#64748B") { performLogout() }
+                accountActionRow.addView(bindBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(8) })
+                accountActionRow.addView(logoutBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
+            }
+        }
+    }
+
+    private fun refreshAccountProfileAsync() {
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        if (url.isBlank() || tok.isBlank()) return
+        ioExecutor.execute {
+            try {
+                val prof = ApiClient.fetchMe(url, tok)
+                val stats = ApiClient.fetchStats(url, tok)
+                Prefs.setUserEmail(this, prof.email)
+                Prefs.setUserDisplayName(this, prof.displayName)
+                Prefs.setIsOwner(this, prof.isOwner)
+                runOnUiThread {
+                    currentProfile = prof
+                    renderAccountCardUi()
+                    val privNote = if (stats.canAccessPrivate && stats.privateActive > 0) "，私密 ${stats.privateActive} 张" else ""
+                    statusText.text = "✅ 图库就绪：${stats.sampleActive} 张图$privNote · ${stats.folderCount} 个文件夹"
+                    statusText.setTextColor(Color.parseColor("#10B981"))
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    statusText.text = "连接提示：${e.message}"
+                    statusText.setTextColor(Color.parseColor("#F59E0B"))
+                }
+            }
+        }
+    }
+
+    private fun buildDialogInput(hintText: String, isPassword: Boolean = false, preset: String = ""): EditText {
+        return EditText(this).apply {
+            hint = hintText
+            setText(preset)
+            isSingleLine = true
+            textSize = 14f
+            inputType = if (isPassword) {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            } else {
+                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+    }
+
+    private fun showEmailLoginDialog() {
+        val url = ensureServerUrlReady() ?: return
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val emailEt = buildDialogInput("输入已绑定的邮箱", preset = Prefs.getUserEmail(this))
+        val pwdEt = buildDialogInput("输入登录密码", isPassword = true)
+        box.addView(emailEt)
+        box.addView(pwdEt)
+
+        AlertDialog.Builder(this)
+            .setTitle("📧 邮箱账号登录")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("登录") { _, _ ->
+                val em = emailEt.text.toString().trim()
+                val pw = pwdEt.text.toString()
+                statusText.text = "正在登录 $em ..."
+                statusText.setTextColor(Color.parseColor("#38BDF8"))
+                ioExecutor.execute {
+                    try {
+                        val res = ApiClient.loginWithEmail(url, em, pw)
+                        Prefs.saveAccountSession(this, res.token, res.user.email, res.user.displayName, res.user.isOwner)
+                        ApiClient.clearMemoryCache()
+                        runOnUiThread {
+                            currentProfile = res.user
+                            tokenInput.setText(res.token)
+                            serverConfigBox.visibility = View.GONE
+                            toggleServerCfgBtn.text = "⚙ 服务器/口令 ▾"
+                            renderAccountCardUi()
+                            refreshAccountProfileAsync()
+                            Toast.makeText(this, "✅ 欢迎回来：${res.user.email}", Toast.LENGTH_SHORT).show()
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            statusText.text = "❌ 登录失败：${e.message}"
+                            statusText.setTextColor(Color.parseColor("#F87171"))
+                            Toast.makeText(this, "登录失败：${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showEmailRegisterDialog() {
+        val url = ensureServerUrlReady() ?: return
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val emailEt = buildDialogInput("输入你的邮箱（每个邮箱独立图库）")
+        val pwdEt = buildDialogInput("设置登录密码（至少 6 位）", isPassword = true)
+        val invEt = buildDialogInput("输入管理员邀请码（如 QBB-XXXX-YYYY）")
+        box.addView(emailEt)
+        box.addView(pwdEt)
+        box.addView(invEt)
+
+        AlertDialog.Builder(this)
+            .setTitle("✨ 邀请码注册独立图库")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("注册并登录") { _, _ ->
+                val em = emailEt.text.toString().trim()
+                val pw = pwdEt.text.toString()
+                val code = invEt.text.toString().trim()
+                statusText.text = "正在注册独立图库..."
+                statusText.setTextColor(Color.parseColor("#38BDF8"))
+                ioExecutor.execute {
+                    try {
+                        val res = ApiClient.registerWithEmail(url, em, pw, code)
+                        Prefs.saveAccountSession(this, res.token, res.user.email, res.user.displayName, res.user.isOwner)
+                        ApiClient.clearMemoryCache()
+                        runOnUiThread {
+                            currentProfile = res.user
+                            tokenInput.setText(res.token)
+                            serverConfigBox.visibility = View.GONE
+                            toggleServerCfgBtn.text = "⚙ 服务器/口令 ▾"
+                            renderAccountCardUi()
+                            refreshAccountProfileAsync()
+                            Toast.makeText(this, "✅ 注册成功！已进入你的独立图库", Toast.LENGTH_LONG).show()
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            statusText.text = "❌ 注册失败：${e.message}"
+                            statusText.setTextColor(Color.parseColor("#F87171"))
+                            Toast.makeText(this, "注册失败：${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showBindEmailDialog() {
+        val url = ensureServerUrlReady() ?: return
+        val tok = Prefs.getApiToken(this)
+        if (tok.isBlank()) return
+        val alreadyBound = currentProfile?.emailBound == true
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val emailEt = buildDialogInput("输入要绑定的邮箱", preset = Prefs.getUserEmail(this))
+        val curPwdEt = if (alreadyBound) buildDialogInput("输入当前密码", isPassword = true) else null
+        val newPwdEt = buildDialogInput(if (alreadyBound) "新密码（不改可留空）" else "设置至少 6 位登录密码", isPassword = true)
+        box.addView(emailEt)
+        if (curPwdEt != null) box.addView(curPwdEt)
+        box.addView(newPwdEt)
+
+        AlertDialog.Builder(this)
+            .setTitle(if (alreadyBound) "📧 修改绑定邮箱" else "📧 绑定主管理员邮箱")
+            .setMessage("绑定后可在任意设备直接用「邮箱 + 密码」登录你的完整图库，无需再记长口令。")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("确定绑定") { _, _ ->
+                val em = emailEt.text.toString().trim()
+                val curPw = curPwdEt?.text?.toString().orEmpty()
+                val newPw = newPwdEt.text.toString()
+                ioExecutor.execute {
+                    try {
+                        val res = ApiClient.bindEmail(url, tok, em, newPw, curPw)
+                        Prefs.saveAccountSession(this, res.token, res.user.email, res.user.displayName, res.user.isOwner)
+                        runOnUiThread {
+                            currentProfile = res.user
+                            tokenInput.setText(res.token)
+                            renderAccountCardUi()
+                            refreshAccountProfileAsync()
+                            Toast.makeText(this, "✅ 邮箱绑定成功：${res.user.email}", Toast.LENGTH_LONG).show()
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            Toast.makeText(this, "绑定失败：${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showCreateInviteDialog() {
+        val url = ensureServerUrlReady() ?: return
+        val tok = Prefs.getApiToken(this)
+        if (tok.isBlank()) return
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val noteEt = buildDialogInput("备注（例如：同事老张，可留空）")
+        box.addView(noteEt)
+
+        AlertDialog.Builder(this)
+            .setTitle("🎟️ 生成独立图库邀请码")
+            .setMessage("对方注册后会拥有完全独立的私人图库，无法看到你的照片。")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("生成并复制") { _, _ ->
+                val note = noteEt.text.toString().trim()
+                ioExecutor.execute {
+                    try {
+                        val inv = ApiClient.createInviteCode(url, tok, note = note, maxUses = 1)
+                        runOnUiThread {
+                            WeChatSender.copyTextToClipboard(this, "InviteCode", inv.code)
+                            AlertDialog.Builder(this)
+                                .setTitle("✅ 邀请码已复制到剪贴板")
+                                .setMessage("邀请码：${inv.code}\n可用次数：${inv.maxUses} 次\n\n直接发给朋友，让对方点「邀请码注册」绑定自己邮箱即可拥有独立图库。")
+                                .setPositiveButton("知道了", null)
+                                .show()
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            Toast.makeText(this, "生成失败：${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun performLogout() {
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        if (FloatingSearchService.isRunning) {
+            stopService(Intent(this, FloatingSearchService::class.java))
+        }
+        if (url.isNotBlank() && tok.isNotBlank()) {
+            ioExecutor.execute { ApiClient.logout(url, tok) }
+        }
+        Prefs.clearAccountSession(this)
+        ApiClient.clearMemoryCache()
+        currentProfile = null
+        tokenInput.setText("")
+        statusText.text = "已退出当前账号，可用其他邮箱登录或注册"
+        statusText.setTextColor(Color.parseColor("#94A3B8"))
+        renderAccountCardUi()
+        refreshPermissionBadges()
+    }
+
     private fun saveAndTest() {
         val url = urlInput.text.toString().trim().trimEnd('/')
         val tok = tokenInput.text.toString().trim()
@@ -333,8 +705,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (tok.length < 8) {
-            statusText.text = "访问口令长度不足"
-            statusText.setTextColor(Color.parseColor("#F87171"))
+            Prefs.setServerUrl(this, url)
+            statusText.text = "✅ 服务器地址已保存，现在可以点上方「邮箱登录」或「邀请码注册」"
+            statusText.setTextColor(Color.parseColor("#10B981"))
             return
         }
         Prefs.setServerUrl(this, url)
@@ -345,9 +718,17 @@ class MainActivity : AppCompatActivity() {
         ioExecutor.execute {
             try {
                 val stats = ApiClient.fetchStats(url, tok)
+                val prof = ApiClient.fetchMe(url, tok)
+                Prefs.setUserEmail(this, prof.email)
+                Prefs.setUserDisplayName(this, prof.displayName)
+                Prefs.setIsOwner(this, prof.isOwner)
                 runOnUiThread {
+                    currentProfile = prof
+                    serverConfigBox.visibility = View.GONE
+                    toggleServerCfgBtn.text = "⚙ 服务器/口令 ▾"
+                    renderAccountCardUi()
                     val privNote = if (stats.canAccessPrivate) "，私密相册 ${stats.privateActive} 张（默认隐藏）" else "（当前为客服只读模式）"
-                    statusText.text = "✅ 连接成功！当前在线改装样品 ${stats.sampleActive} 张$privNote"
+                    statusText.text = "✅ 连接成功！当前在线 ${stats.sampleActive} 张$privNote · ${stats.folderCount} 个目录"
                     statusText.setTextColor(Color.parseColor("#10B981"))
                     checkForUpdates(silent = true)
                 }

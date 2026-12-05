@@ -49,6 +49,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import android.window.OnBackInvokedCallback
@@ -323,6 +324,7 @@ class FloatingSearchService : Service() {
 
     private var previewContainer: View? = null
     private var previewCardView: View? = null
+    private var folderPickerContainer: View? = null
 
     private var searchInput: EditText? = null
     private var clearBtnView: Button? = null
@@ -330,6 +332,7 @@ class FloatingSearchService : Service() {
     private var privBtn: Button? = null
     private var fullToggleBtn: Button? = null
     private var updatePillBtn: Button? = null
+    private var folderFilterBtn: TextView? = null
     private var intentText: TextView? = null
     private var statusText: TextView? = null
     private var multiBar: LinearLayout? = null
@@ -342,8 +345,12 @@ class FloatingSearchService : Service() {
     private var currentTotalMatches: Int = 0
     private var currentLoadedQuery: String = ""
     private var currentLoadedScope: String = "sample"
+    private var currentLoadedFolders: List<String> = emptyList()
     private var isLoadingMore: Boolean = false
     private val selectedMap = LinkedHashMap<String, PictureItem>()
+    private var selectedFolders: LinkedHashSet<String> = LinkedHashSet()
+    private var cachedFolders: List<FolderItem> = emptyList()
+    private var cachedFoldersScope: String = ""
     private var scopeMode: String = "sample" // sample | all | private
     private var canAccessPrivate: Boolean = true
     private var lastCollapseTimeMs: Long = 0L
@@ -405,11 +412,13 @@ class FloatingSearchService : Service() {
         sheetHeightAnimator?.cancel()
         sheetHeightAnimator = null
         stopVoiceRecognition()
+        cancelAndRemoveView(folderPickerContainer)
         cancelAndRemoveView(previewContainer)
         cancelAndRemoveView(stripView)
         cancelAndRemoveView(contactStripView)
         cancelAndRemoveView(panelContainer)
         cancelAndRemoveView(bubbleView)
+        folderPickerContainer = null
         previewContainer = null
         previewCardView = null
         stripView = null
@@ -739,7 +748,17 @@ class FloatingSearchService : Service() {
 
         netPool.execute {
             try {
-                val res = ApiClient.search(url, tok, rawSentence, scope = "sample", limit = 12, offset = 0, mode = "sentence")
+                val activeFolders = Prefs.getSelectedFolders(this)
+                val res = ApiClient.search(
+                    url,
+                    tok,
+                    rawSentence,
+                    scope = "sample",
+                    limit = 12,
+                    offset = 0,
+                    mode = "sentence",
+                    folders = activeFolders
+                )
                 if (!res.triggered || res.items.isEmpty() || res.suggestedQuery.isBlank()) {
                     return@execute
                 }
@@ -1082,6 +1101,7 @@ class FloatingSearchService : Service() {
 
         isPanelAnimatingOut = false
         isPanelFullScreen = false
+        selectedFolders = Prefs.getSelectedFolders(this)
         // Capture the live WeChat chat header right BEFORE adding our overlay so even switching chats without typing shows the exact contact name!
         WeChatInputWatcherService.refreshChatTitleNow()
         dismissQuickStrip(animated = false)
@@ -1533,11 +1553,31 @@ class FloatingSearchService : Service() {
         searchRow.addView(mic, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(46)))
         sheetCard.addView(searchRow)
 
-        // Row 2: Quick Hot Brand Chips
+        // Row 2: Sticky Folder Scope Pill + Quick Hot Brand Chips
+        val chipBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(6))
+        }
+        val folderPill = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setOnClickListener { openFolderPickerModal() }
+        }
+        folderFilterBtn = folderPill
+        updateFolderFilterPillUi()
+        chipBar.addView(folderPill, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) })
+
         val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
         val chipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, dp(6))
         }
         for (kw in QUICK_CHIPS) {
             val chip = TextView(this).apply {
@@ -1559,7 +1599,8 @@ class FloatingSearchService : Service() {
             ).apply { rightMargin = dp(6) })
         }
         chipScroll.addView(chipRow)
-        sheetCard.addView(chipScroll)
+        chipBar.addView(chipScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        sheetCard.addView(chipBar)
 
         // Row 3: Live Intent Understanding Line
         val intentTv = TextView(this).apply {
@@ -1601,7 +1642,7 @@ class FloatingSearchService : Service() {
         sheetCard.isExcludedFromPullIntercept = { ev ->
             isPointInView(handleWrap, ev.rawX, ev.rawY) ||
                 isPointInView(statTv, ev.rawX, ev.rawY) ||
-                isPointInView(chipScroll, ev.rawX, ev.rawY)
+                isPointInView(chipBar, ev.rawX, ev.rawY)
         }
         sheetCard.onPullStart = {
             sheetHeightAnimator?.cancel()
@@ -1718,6 +1759,7 @@ class FloatingSearchService : Service() {
         sheetHeightAnimator = null
         stopVoiceRecognition()
         searchInput?.let { hideKeyboard(it) }
+        closeFolderPicker()
         closePreviewModal(immediate = true)
         lastCollapseTimeMs = System.currentTimeMillis()
 
@@ -1753,6 +1795,7 @@ class FloatingSearchService : Service() {
                 privBtn = null
                 fullToggleBtn = null
                 updatePillBtn = null
+                folderFilterBtn = null
                 intentText = null
                 statusText = null
                 multiBar = null
@@ -1841,8 +1884,262 @@ class FloatingSearchService : Service() {
             "all" -> "private"
             else -> "sample"
         }
+        cachedFolders = emptyList()
+        cachedFoldersScope = ""
         updatePrivateButtonUi()
         triggerSearchNow()
+    }
+
+    private fun updateFolderFilterPillUi() {
+        val pill = folderFilterBtn ?: return
+        val count = selectedFolders.size
+        if (count == 0) {
+            pill.text = "📁 全部 ▾"
+            pill.setTextColor(Color.parseColor("#CBD5E1"))
+            pill.background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 16)
+        } else {
+            val label = if (count == 1) {
+                val first = selectedFolders.first()
+                if (first.length > 6) first.take(5) + "…" else first
+            } else {
+                "${count}目录"
+            }
+            pill.text = "📁 $label ▾"
+            pill.setTextColor(Color.WHITE)
+            pill.background = clickableBg(Color.parseColor("#0F766E"), Color.parseColor("#0D9488"), Color.parseColor("#2DD4BF"), 16)
+        }
+    }
+
+    private fun closeFolderPicker() {
+        val v = folderPickerContainer ?: return
+        folderPickerContainer = null
+        removeViewImmediateSafe(v)
+    }
+
+    private fun openFolderPickerModal() {
+        if (!isRunning) return
+        closeFolderPicker()
+        searchInput?.let { hideKeyboard(it) }
+
+        val draft = LinkedHashSet(selectedFolders)
+
+        val overlay = BackAwareFrameLayout(this, edgeSlopDp = 24) { closeFolderPicker() }.apply {
+            setBackgroundColor(Color.parseColor("#CC000000"))
+            setPadding(dp(18), dp(64), dp(18), dp(48))
+            setOnClickListener { closeFolderPicker() }
+        }
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#131926"), Color.parseColor("#2DD4BF"), 14)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            isClickable = true
+        }
+
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        hdr.addView(TextView(this).apply {
+            text = "📁 限定搜索文件夹（可多选）"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val closeBtn = Button(this).apply {
+            text = "关闭"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            background = clickableBg(Color.parseColor("#334155"), Color.parseColor("#475569"), 0, 8)
+            setOnClickListener { closeFolderPicker() }
+        }
+        hdr.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)))
+        card.addView(hdr)
+
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val scroll = ScrollView(this).apply {
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(listContainer)
+        }
+        card.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            0,
+            1f
+        ).apply { bottomMargin = dp(10) })
+
+        fun applySelectionAndClose() {
+            selectedFolders = LinkedHashSet(draft)
+            Prefs.setSelectedFolders(this, selectedFolders)
+            updateFolderFilterPillUi()
+            closeFolderPicker()
+            triggerSearchNow()
+        }
+
+        fun renderFolderRows(folders: List<FolderItem>) {
+            listContainer.removeAllViews()
+
+            val allSelected = draft.isEmpty()
+            val allRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(11), dp(12), dp(11))
+                background = clickableBg(
+                    if (allSelected) Color.parseColor("#0F766E") else Color.parseColor("#0F172A"),
+                    Color.parseColor("#115E59"),
+                    if (allSelected) Color.parseColor("#2DD4BF") else Color.parseColor("#334155"),
+                    10
+                )
+                setOnClickListener {
+                    draft.clear()
+                    applySelectionAndClose()
+                }
+            }
+            allRow.addView(TextView(this).apply {
+                text = if (allSelected) "✅ 全部文件夹（不限范围）" else "🌐 全部文件夹（不限范围）"
+                textSize = 13.5f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            val totalSum = folders.sumOf { it.count }
+            allRow.addView(TextView(this).apply {
+                text = "${totalSum}张"
+                textSize = 12f
+                setTextColor(Color.parseColor("#99F6E4"))
+            })
+            listContainer.addView(allRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) })
+
+            if (folders.isEmpty()) {
+                listContainer.addView(TextView(this).apply {
+                    text = "当前图库暂无文件夹记录"
+                    textSize = 13f
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    setPadding(dp(8), dp(12), dp(8), dp(12))
+                })
+                return
+            }
+
+            for (f in folders) {
+                val checked = draft.contains(f.name)
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    background = clickableBg(
+                        if (checked) Color.parseColor("#134E4A") else Color.parseColor("#1E293B"),
+                        Color.parseColor("#0F766E"),
+                        if (checked) Color.parseColor("#2DD4BF") else Color.parseColor("#334155"),
+                        10
+                    )
+                    setOnClickListener {
+                        if (draft.contains(f.name)) draft.remove(f.name) else draft.add(f.name)
+                        renderFolderRows(folders)
+                    }
+                }
+                row.addView(TextView(this).apply {
+                    text = if (checked) "☑ ${f.name}" else "☐ ${f.name}"
+                    textSize = 13.5f
+                    setTextColor(if (checked) Color.parseColor("#CCFBF1") else Color.WHITE)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+                row.addView(TextView(this).apply {
+                    text = "${f.count}张"
+                    textSize = 12f
+                    setTextColor(if (checked) Color.parseColor("#5EEAD4") else Color.parseColor("#94A3B8"))
+                })
+                listContainer.addView(row, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) })
+            }
+        }
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val resetBtn = Button(this).apply {
+            text = "重置全部"
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#334155"), Color.parseColor("#475569"), 0, 10)
+            setOnClickListener {
+                draft.clear()
+                applySelectionAndClose()
+            }
+        }
+        val confirmBtn = Button(this).apply {
+            text = "✅ 确定筛选"
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#0D9488"), Color.parseColor("#0F766E"), Color.parseColor("#2DD4BF"), 10)
+            setOnClickListener { applySelectionAndClose() }
+        }
+        btnRow.addView(resetBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(8) })
+        btnRow.addView(confirmBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+        card.addView(btnRow)
+
+        overlay.addView(card, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply { windowAnimations = 0 }
+
+        folderPickerContainer = overlay
+        wm.addView(overlay, lp)
+
+        val curScope = scopeMode
+        if (cachedFolders.isNotEmpty() && cachedFoldersScope == curScope) {
+            renderFolderRows(cachedFolders)
+        } else {
+            listContainer.addView(TextView(this).apply {
+                text = "正在加载文件夹列表..."
+                textSize = 13f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(dp(8), dp(14), dp(8), dp(14))
+            })
+        }
+
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        if (url.isNotBlank() && tok.isNotBlank()) {
+            netPool.execute {
+                try {
+                    val fresh = ApiClient.fetchFolders(url, tok, curScope)
+                    mainHandler.post {
+                        cachedFolders = fresh
+                        cachedFoldersScope = curScope
+                        if (folderPickerContainer === overlay) {
+                            renderFolderRows(fresh)
+                        }
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post {
+                        if (folderPickerContainer === overlay && cachedFolders.isEmpty()) {
+                            listContainer.removeAllViews()
+                            listContainer.addView(TextView(this@FloatingSearchService).apply {
+                                text = "加载文件夹失败：${e.message?.take(30)}"
+                                textSize = 13f
+                                setTextColor(Color.parseColor("#F87171"))
+                                setPadding(dp(8), dp(12), dp(8), dp(12))
+                            })
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun updatePrivateButtonUi() {
@@ -2023,15 +2320,17 @@ class FloatingSearchService : Service() {
         }
         val query = searchInput?.text?.toString()?.trim().orEmpty()
         val scope = scopeMode
+        val folders = selectedFolders.toList()
         val reqSeq = searchSeq.incrementAndGet()
         isLoadingMore = false
         currentLoadedQuery = query
         currentLoadedScope = scope
+        currentLoadedFolders = folders
         statusText?.text = "取宝宝找图 · 搜索中..."
 
         netPool.execute {
             try {
-                val res = ApiClient.search(url, tok, query, scope, limit = 60, offset = 0)
+                val res = ApiClient.search(url, tok, query, scope, limit = 60, offset = 0, folders = folders)
                 mainHandler.post {
                     if (reqSeq != searchSeq.get()) return@post
                     currentItems = res.items
@@ -2040,7 +2339,13 @@ class FloatingSearchService : Service() {
                     gridRv?.scrollToPosition(0)
                     statusText?.text = "取宝宝找图 · ${res.total}张 (${res.latencyMs}ms)"
                     val notes = (res.parsedNotes + res.residuals).joinToString(" · ")
-                    intentText?.text = if (notes.isNotBlank()) "理解：$notes" else ""
+                    val folderNote = if (folders.isNotEmpty()) "📁 ${folders.joinToString("、")}" else ""
+                    intentText?.text = when {
+                        notes.isNotBlank() && folderNote.isNotBlank() -> "$folderNote  |  理解：$notes"
+                        notes.isNotBlank() -> "理解：$notes"
+                        folderNote.isNotBlank() -> "限定范围：$folderNote"
+                        else -> ""
+                    }
                 }
             } catch (e: Exception) {
                 mainHandler.post {
@@ -2059,12 +2364,13 @@ class FloatingSearchService : Service() {
         val reqSeq = searchSeq.get()
         val query = currentLoadedQuery
         val scope = currentLoadedScope
+        val folders = currentLoadedFolders
         val nextOffset = currentItems.size
         isLoadingMore = true
 
         netPool.execute {
             try {
-                val res = ApiClient.search(url, tok, query, scope, limit = 60, offset = nextOffset)
+                val res = ApiClient.search(url, tok, query, scope, limit = 60, offset = nextOffset, folders = folders)
                 mainHandler.post {
                     isLoadingMore = false
                     if (reqSeq != searchSeq.get() || res.items.isEmpty()) return@post
