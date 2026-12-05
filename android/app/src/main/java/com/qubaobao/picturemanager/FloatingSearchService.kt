@@ -29,6 +29,7 @@ import android.speech.SpeechRecognizer
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -334,9 +335,14 @@ class FloatingSearchService : Service() {
     private var multiBar: LinearLayout? = null
     private var multiSaveBtn: Button? = null
     private var multiSendBtn: Button? = null
+    private var gridRv: RecyclerView? = null
     private var adapter: ThumbAdapter? = null
 
     private var currentItems: List<PictureItem> = emptyList()
+    private var currentTotalMatches: Int = 0
+    private var currentLoadedQuery: String = ""
+    private var currentLoadedScope: String = "sample"
+    private var isLoadingMore: Boolean = false
     private val selectedMap = LinkedHashMap<String, PictureItem>()
     private var scopeMode: String = "sample" // sample | all | private
     private var canAccessPrivate: Boolean = true
@@ -1050,6 +1056,8 @@ class FloatingSearchService : Service() {
 
         isPanelAnimatingOut = false
         isPanelFullScreen = false
+        // Capture the live WeChat chat header right BEFORE adding our overlay so even switching chats without typing shows the exact contact name!
+        WeChatInputWatcherService.refreshChatTitleNow()
         dismissQuickStrip(animated = false)
         dismissContactHelperStrip(animated = false)
         bubbleView?.let { b ->
@@ -1538,8 +1546,9 @@ class FloatingSearchService : Service() {
         sheetCard.addView(intentTv)
 
         // Row 4: 3-Column Fast Thumbnail Grid (OVER_SCROLL_NEVER enables seamless list-top pull-down-to-close!)
+        val gridLm = GridLayoutManager(this@FloatingSearchService, 3)
         val rv = RecyclerView(this).apply {
-            layoutManager = GridLayoutManager(this@FloatingSearchService, 3)
+            layoutManager = gridLm
             overScrollMode = View.OVER_SCROLL_NEVER
         }
         val thumbAdapter = ThumbAdapter(
@@ -1547,7 +1556,17 @@ class FloatingSearchService : Service() {
             onSelectToggle = { item -> toggleSelect(item) }
         )
         adapter = thumbAdapter
+        gridRv = rv
         rv.adapter = thumbAdapter
+        rv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
+            override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
+                if (dy <= 0 || isLoadingMore) return
+                val lastVis = gridLm.findLastVisibleItemPosition()
+                if (currentItems.size < currentTotalMatches && lastVis >= currentItems.size - 9) {
+                    loadMoreResults()
+                }
+            }
+        })
         sheetCard.addView(rv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // Wire list-top seamless pull-down-to-close into ResizableSheetLayout!
@@ -1712,6 +1731,7 @@ class FloatingSearchService : Service() {
                 multiBar = null
                 multiSaveBtn = null
                 multiSendBtn = null
+                gridRv = null
                 adapter = null
             }
             isPanelAnimatingOut = false
@@ -1727,6 +1747,8 @@ class FloatingSearchService : Service() {
 
         panelParams?.let { lp ->
             lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            // Android 12+ requires <= 0.80 alpha for untrusted touch-through windows
+            lp.alpha = 0.79f
             try {
                 wm.updateViewLayout(container, lp)
             } catch (_: Exception) {
@@ -1975,6 +1997,9 @@ class FloatingSearchService : Service() {
         val query = searchInput?.text?.toString()?.trim().orEmpty()
         val scope = scopeMode
         val reqSeq = searchSeq.incrementAndGet()
+        isLoadingMore = false
+        currentLoadedQuery = query
+        currentLoadedScope = scope
         statusText?.text = "取宝宝找图 · 搜索中..."
 
         netPool.execute {
@@ -1983,7 +2008,9 @@ class FloatingSearchService : Service() {
                 mainHandler.post {
                     if (reqSeq != searchSeq.get()) return@post
                     currentItems = res.items
+                    currentTotalMatches = res.total
                     adapter?.notifyDataSetChanged()
+                    gridRv?.scrollToPosition(0)
                     statusText?.text = "取宝宝找图 · ${res.total}张 (${res.latencyMs}ms)"
                     val notes = (res.parsedNotes + res.residuals).joinToString(" · ")
                     intentText?.text = if (notes.isNotBlank()) "理解：$notes" else ""
@@ -1993,6 +2020,40 @@ class FloatingSearchService : Service() {
                     if (reqSeq != searchSeq.get()) return@post
                     statusText?.text = "搜索失败：${e.message?.take(18)}"
                 }
+            }
+        }
+    }
+
+    private fun loadMoreResults() {
+        if (isLoadingMore || currentItems.size >= currentTotalMatches) return
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        if (url.isBlank() || tok.isBlank()) return
+        val reqSeq = searchSeq.get()
+        val query = currentLoadedQuery
+        val scope = currentLoadedScope
+        val nextOffset = currentItems.size
+        isLoadingMore = true
+
+        netPool.execute {
+            try {
+                val res = ApiClient.search(url, tok, query, scope, limit = 60, offset = nextOffset)
+                mainHandler.post {
+                    isLoadingMore = false
+                    if (reqSeq != searchSeq.get() || res.items.isEmpty()) return@post
+                    val oldSize = currentItems.size
+                    val existingIds = currentItems.mapTo(HashSet(oldSize)) { it.id }
+                    val fresh = res.items.filter { it.id !in existingIds }
+                    if (fresh.isNotEmpty()) {
+                        currentItems = currentItems + fresh
+                        currentTotalMatches = res.total
+                        adapter?.notifyItemRangeInserted(oldSize, fresh.size)
+                    } else {
+                        currentTotalMatches = currentItems.size
+                    }
+                }
+            } catch (_: Exception) {
+                mainHandler.post { isLoadingMore = false }
             }
         }
     }
@@ -2192,7 +2253,7 @@ class FloatingSearchService : Service() {
             val item = previewItems[idx]
             titleTv.text = "(${idx + 1}/${previewItems.size}) ${item.displayTitle()}"
             warnTv.visibility = if (item.isPrivate) View.VISIBLE else View.GONE
-            descTv.text = "${item.summary}\n${item.parts.joinToString("·")}  ${item.color}  ${item.width}×${item.height}  (左右滑切图)".trim()
+            descTv.text = "${item.summary}\n${item.parts.joinToString("·")}  ${item.color}  ${item.width}×${item.height}  (左右滑切图 · 双击放大)".trim()
             val isSel = selectedMap.containsKey(item.id)
             selBtn.text = if (isSel) "✅ 已勾选(${selectedMap.size})" else "☐ 勾选多发"
             selBtn.background = clickableBg(
@@ -2404,7 +2465,7 @@ class FloatingSearchService : Service() {
         private val items: List<PictureItem>,
     ) : RecyclerView.Adapter<PreviewPagerAdapter.PVH>() {
 
-        inner class PVH(val img: ImageView) : RecyclerView.ViewHolder(img)
+        inner class PVH(val img: ImageView, var zoomed: Boolean = false) : RecyclerView.ViewHolder(img)
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): PVH {
             val iv = ImageView(parent.context).apply {
@@ -2414,13 +2475,45 @@ class FloatingSearchService : Service() {
                 )
                 scaleType = ImageView.ScaleType.FIT_CENTER
                 setBackgroundColor(Color.BLACK)
+                isClickable = true
             }
-            return PVH(iv)
+            val holder = PVH(iv)
+            val gd = GestureDetector(parent.context, object : GestureDetector.SimpleOnGestureListener() {
+                override fun onDown(e: MotionEvent): Boolean = true
+                override fun onDoubleTap(e: MotionEvent): Boolean {
+                    holder.zoomed = !holder.zoomed
+                    if (holder.zoomed) {
+                        iv.pivotX = e.x
+                        iv.pivotY = e.y
+                        iv.animate().scaleX(2.2f).scaleY(2.2f).setDuration(180).setInterpolator(DecelerateInterpolator()).start()
+                    } else {
+                        iv.animate().scaleX(1f).scaleY(1f).setDuration(160).setInterpolator(DecelerateInterpolator()).start()
+                    }
+                    return true
+                }
+            })
+            iv.setOnTouchListener { _, ev ->
+                gd.onTouchEvent(ev)
+                false
+            }
+            return holder
+        }
+
+        override fun onViewRecycled(holder: PVH) {
+            holder.zoomed = false
+            holder.img.animate().cancel()
+            holder.img.scaleX = 1f
+            holder.img.scaleY = 1f
+            super.onViewRecycled(holder)
         }
 
         override fun getItemCount(): Int = items.size
 
         override fun onBindViewHolder(holder: PVH, position: Int) {
+            holder.zoomed = false
+            holder.img.animate().cancel()
+            holder.img.scaleX = 1f
+            holder.img.scaleY = 1f
             val item = items[position]
             val hdKey = "p_${item.id}"
             holder.img.tag = hdKey

@@ -11,6 +11,7 @@ import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import android.text.InputType
@@ -40,6 +41,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var micBtn: Button
     private lateinit var watcherBtn: Button
     private lateinit var bgPopupBtn: Button
+    private lateinit var keepAliveBtn: Button
     private lateinit var toggleServiceBtn: Button
     private lateinit var updateBannerBtn: Button
     private lateinit var checkUpdateBtn: Button
@@ -254,6 +256,11 @@ class MainActivity : AppCompatActivity() {
             visibility = android.view.View.GONE
             setOnClickListener { openMiuiPermissionSettings() }
         }
+        keepAliveBtn = Button(this).apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setOnClickListener { openKeepAliveSettings() }
+        }
         toggleServiceBtn = Button(this).apply {
             textSize = 16f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -269,6 +276,7 @@ class MainActivity : AppCompatActivity() {
         permCard.addView(micBtn, lpBtn)
         permCard.addView(watcherBtn, lpBtn)
         permCard.addView(bgPopupBtn, lpBtn)
+        permCard.addView(keepAliveBtn, lpBtn)
         permCard.addView(toggleServiceBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             dp(54)
@@ -375,7 +383,7 @@ class MainActivity : AppCompatActivity() {
         return m.contains("xiaomi") || m.contains("redmi") || m.contains("poco")
     }
 
-    private fun isMiuiBgStartAllowed(): Boolean {
+    private fun isMiuiOpAllowed(opCode: Int): Boolean {
         return try {
             val ops = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
             val method = ops.javaClass.getMethod(
@@ -384,11 +392,61 @@ class MainActivity : AppCompatActivity() {
                 Int::class.javaPrimitiveType,
                 String::class.java
             )
-            val result = method.invoke(ops, 10021, Process.myUid(), packageName) as Int
+            val result = method.invoke(ops, opCode, Process.myUid(), packageName) as Int
             result == AppOpsManager.MODE_ALLOWED
         } catch (_: Exception) {
             true
         }
+    }
+
+    private fun isMiuiBgStartAllowed(): Boolean = isMiuiOpAllowed(10021)
+
+    private fun isMiuiAutostartAllowed(): Boolean = !isXiaomiDevice() || isMiuiOpAllowed(10008)
+
+    private fun isIgnoringBatteryOptimizations(): Boolean {
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
+    private fun openKeepAliveSettings() {
+        if (!isIgnoringBatteryOptimizations()) {
+            Toast.makeText(this, "请点「允许」加入电池无限制白名单，防止息屏后无障碍掉线", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+                return
+            } catch (_: Exception) {
+            }
+        }
+        if (isXiaomiDevice() && !isMiuiAutostartAllowed()) {
+            Toast.makeText(this, "请打开「取宝宝找图助手」的自启动开关，防止小米省电策略杀掉无障碍", Toast.LENGTH_LONG).show()
+            try {
+                startActivity(
+                    Intent().apply {
+                        setClassName(
+                            "com.miui.securitycenter",
+                            "com.miui.permcenter.autostart.AutoStartManagementActivity"
+                        )
+                    }
+                )
+                return
+            } catch (_: Exception) {
+            }
+        }
+        startActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.parse("package:$packageName")
+            )
+        )
     }
 
     private fun openMiuiPermissionSettings() {
@@ -481,6 +539,21 @@ class MainActivity : AppCompatActivity() {
         } else {
             bgPopupBtn.visibility = android.view.View.GONE
         }
+
+        val batteryOk = isIgnoringBatteryOptimizations()
+        val autostartOk = isMiuiAutostartAllowed()
+        val keepAliveOk = batteryOk && autostartOk
+        keepAliveBtn.text = when {
+            keepAliveOk -> "✅ 5. 防杀无障碍保活已开启（省电无限制）"
+            !batteryOk -> "🛡️ 5. 开启「省电无限制」（防无障碍掉线 · 推荐）"
+            else -> "🛡️ 5. 开启小米「允许自启动」（防无障碍掉线 · 推荐）"
+        }
+        keepAliveBtn.background = clickableBg(
+            if (keepAliveOk) Color.parseColor("#064E3B") else Color.parseColor("#1E3A5F"),
+            if (keepAliveOk) Color.parseColor("#047857") else Color.parseColor("#1D4ED8"),
+            if (keepAliveOk) Color.parseColor("#10B981") else Color.parseColor("#38BDF8"),
+            10
+        )
 
         val running = FloatingSearchService.isRunning
         toggleServiceBtn.text = if (running) "🛑 关闭微信贴边悬浮搜图球" else "🚀 开启微信贴边悬浮搜图球"

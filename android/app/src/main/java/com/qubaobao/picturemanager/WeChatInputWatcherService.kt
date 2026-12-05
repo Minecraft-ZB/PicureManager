@@ -69,6 +69,22 @@ class WeChatInputWatcherService : AccessibilityService() {
         @Volatile
         var listener: ((String) -> Unit)? = null
 
+        @Volatile
+        private var activeInstance: WeChatInputWatcherService? = null
+
+        /**
+         * On-demand read-only scan of the current WeChat chat header title right before
+         * opening our overlay panel, so switching between customers without typing still
+         * picks up the exact current contact name immediately!
+         */
+        fun refreshChatTitleNow(): String {
+            try {
+                activeInstance?.scanChatTitleOnlySync()
+            } catch (_: Exception) {
+            }
+            return getFreshChatTitle()
+        }
+
         fun getFreshChatTitle(maxAgeMs: Long = 10 * 60 * 1000L): String {
             val t = lastChatTitle.trim()
             if (t.isEmpty()) return ""
@@ -95,13 +111,82 @@ class WeChatInputWatcherService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        activeInstance = this
         isConnected = true
+    }
+
+    override fun onUnbind(intent: android.content.Intent?): Boolean {
+        isConnected = false
+        if (activeInstance === this) activeInstance = null
+        return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         isConnected = false
+        if (activeInstance === this) activeInstance = null
         scanRunnable?.let { mainHandler.removeCallbacks(it) }
         super.onDestroy()
+    }
+
+    private fun scanChatTitleOnlySync() {
+        val roots = collectTargetRoots()
+        if (roots.isEmpty()) return
+        val owned = ArrayList<AccessibilityNodeInfo>(96)
+        owned.addAll(roots)
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels.coerceAtLeast(360)
+        val screenH = dm.heightPixels.coerceAtLeast(640)
+        val headerMinTop = (screenH * 0.02f).toInt()
+        val headerMaxBottom = (screenH * 0.145f).toInt()
+        val rect = Rect()
+        var hasChatBarMarker = false
+        val headerCandidates = mutableListOf<Pair<Int, String>>()
+        try {
+            fun walk(node: AccessibilityNodeInfo, depth: Int, insideList: Boolean) {
+                if (depth > 18) return
+                val cls = node.className?.toString().orEmpty()
+                val txt = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val isList = cls.contains("RecyclerView") || cls.contains("ListView")
+                val nowInsideList = insideList || isList
+                if ((node.isEditable || cls.contains("EditText", ignoreCase = true)) && !node.isPassword) {
+                    hasChatBarMarker = true
+                }
+                if (txt == "按住 说话" || txt == "按住说话" || txt == "可按住 转文字" || txt == "可按住转文字" ||
+                    txt == "发送" || desc.contains("切换到按住说话") || desc.contains("切换到键盘")
+                ) {
+                    hasChatBarMarker = true
+                }
+                if (!nowInsideList && cls.contains("TextView", ignoreCase = true) && !node.isPassword &&
+                    txt.isNotEmpty() && txt.length <= 40 && isValidChatTitleCandidate(txt)
+                ) {
+                    node.getBoundsInScreen(rect)
+                    if (rect.top >= headerMinTop &&
+                        rect.bottom in (rect.top + 16)..headerMaxBottom &&
+                        rect.centerX() in (screenW * 0.12f).toInt()..(screenW * 0.85f).toInt()
+                    ) {
+                        headerCandidates.add(rect.top to txt)
+                    }
+                }
+                for (i in 0 until node.childCount) {
+                    val ch = node.getChild(i) ?: continue
+                    owned.add(ch)
+                    walk(ch, depth + 1, nowInsideList)
+                }
+            }
+            for (r in roots) walk(r, 0, false)
+            if (hasChatBarMarker && headerCandidates.isNotEmpty()) {
+                val rawTitle = headerCandidates.minByOrNull { it.first }?.second.orEmpty()
+                val cleanedTitle = rawTitle.replace(GROUP_COUNT_SUFFIX_REGEX, "").trim()
+                if (cleanedTitle.isNotEmpty() && cleanedTitle !in HEADER_NOISE_EXACT) {
+                    lastChatTitle = cleanedTitle
+                    lastChatTitleTimeMs = System.currentTimeMillis()
+                }
+            }
+        } catch (_: Exception) {
+        } finally {
+            for (n in owned) recycleSafe(n)
+        }
     }
 
     override fun onInterrupt() {
