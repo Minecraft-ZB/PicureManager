@@ -499,19 +499,73 @@ class FloatingSearchService : Service() {
             setPadding(dp(10), dp(10), dp(10), dp(8))
         }
 
-        // Row 1: Search Box + Voice Mic + Private Toggle + Collapse
-        val topBar = LinearLayout(this).apply {
+        // Row 1A: Compact Header Bar (Title + Status + Private Toggle + Collapse)
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, 0, dp(6))
+        }
+        val statTv = TextView(this).apply {
+            text = "取宝宝找图 · 加载中..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        statusText = statTv
+
+        val priv = Button(this).apply {
+            textSize = 11f
+            setPadding(dp(8), 0, dp(8), 0)
+            minWidth = 0
+            minimumWidth = 0
+            setOnClickListener { cyclePrivateScope() }
+        }
+        privBtn = priv
+
+        val closeBtn = Button(this).apply {
+            text = "收起"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(dp(10), 0, dp(10), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = roundedBg(Color.parseColor("#334155"), 0, 8)
+            setOnClickListener { collapsePanel() }
+        }
+
+        headerRow.addView(statTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        headerRow.addView(priv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)).apply { rightMargin = dp(6) })
+        headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(32)))
+        root.addView(headerRow)
+
+        // Row 1B: Spacious Full-Width Search Input (with embedded clear X) + Big Voice Button
+        val searchRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val input = EditText(this).apply {
-            hint = "说话或输入车型（支持谐音无空格）"
+        val inputWrap = FrameLayout(this)
+        val clearBtn = TextView(this).apply {
+            text = "✕"
             textSize = 14f
+            setTextColor(Color.parseColor("#94A3B8"))
+            gravity = Gravity.CENTER
+            visibility = View.GONE
+            setOnClickListener {
+                searchInput?.setText("")
+                triggerSearchNow()
+            }
+        }
+
+        val input = EditText(this).apply {
+            hint = "说话或输入车型（如：库里南前杠、大鸡63）"
+            textSize = 15f
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
-            background = roundedBg(Color.parseColor("#151D2E"), Color.parseColor("#334155"), 10)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = roundedBg(Color.parseColor("#151D2E"), Color.parseColor("#38BDF8"), 10)
+            setPadding(dp(12), dp(8), dp(36), dp(8))
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setOnEditorActionListener { _, actionId, _ ->
@@ -525,55 +579,32 @@ class FloatingSearchService : Service() {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
+                    clearBtn.visibility = if (s.isNullOrEmpty()) View.GONE else View.VISIBLE
                     scheduleSearch()
                 }
             })
         }
         searchInput = input
 
+        inputWrap.addView(input, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, dp(46)))
+        inputWrap.addView(clearBtn, FrameLayout.LayoutParams(dp(34), dp(46), Gravity.END or Gravity.CENTER_VERTICAL))
+
         val mic = Button(this).apply {
-            text = "🎤"
-            textSize = 16f
-            setPadding(0, 0, 0, 0)
+            text = "🎤 说话"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), 0)
+            minWidth = 0
+            minimumWidth = 0
             background = roundedBg(Color.parseColor("#0284C7"), 0, 10)
             setOnClickListener { toggleVoiceInput() }
         }
         micBtn = mic
 
-        val clearBtn = Button(this).apply {
-            text = "×"
-            textSize = 15f
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, 0, 0, 0)
-            background = roundedBg(Color.parseColor("#1E293B"), 0, 10)
-            setOnClickListener {
-                searchInput?.setText("")
-                triggerSearchNow()
-            }
-        }
-
-        val priv = Button(this).apply {
-            textSize = 11f
-            setPadding(dp(6), 0, dp(6), 0)
-            setOnClickListener { cyclePrivateScope() }
-        }
-        privBtn = priv
-
-        val closeBtn = Button(this).apply {
-            text = "收起"
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setPadding(dp(8), 0, dp(8), 0)
-            background = roundedBg(Color.parseColor("#334155"), 0, 10)
-            setOnClickListener { collapsePanel() }
-        }
-
-        topBar.addView(input, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(6) })
-        topBar.addView(mic, LinearLayout.LayoutParams(dp(42), dp(40)).apply { rightMargin = dp(4) })
-        topBar.addView(clearBtn, LinearLayout.LayoutParams(dp(34), dp(40)).apply { rightMargin = dp(4) })
-        topBar.addView(priv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply { rightMargin = dp(4) })
-        topBar.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)))
-        root.addView(topBar)
+        searchRow.addView(inputWrap, LinearLayout.LayoutParams(0, dp(46), 1f).apply { rightMargin = dp(6) })
+        searchRow.addView(mic, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(46)))
+        root.addView(searchRow)
 
         // Row 2: Quick Hot Brand Chips
         val chipScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
@@ -602,28 +633,16 @@ class FloatingSearchService : Service() {
         chipScroll.addView(chipRow)
         root.addView(chipScroll)
 
-        // Row 3: Search Understanding + Status Line
-        val infoRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(2), dp(2), dp(2), dp(4))
-        }
+        // Row 3: Live Intent Understanding Line
         val intentTv = TextView(this).apply {
             textSize = 11f
             setTextColor(Color.parseColor("#6EE7B7"))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), 0, dp(2), dp(4))
         }
         intentText = intentTv
-        val statTv = TextView(this).apply {
-            text = "加载中..."
-            textSize = 11f
-            setTextColor(Color.parseColor("#94A3B8"))
-            gravity = Gravity.END
-        }
-        statusText = statTv
-        infoRow.addView(intentTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        infoRow.addView(statTv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        root.addView(infoRow)
+        root.addView(intentTv)
 
         // Row 4: 3-Column Fast Thumbnail Grid
         val rv = RecyclerView(this).apply {
