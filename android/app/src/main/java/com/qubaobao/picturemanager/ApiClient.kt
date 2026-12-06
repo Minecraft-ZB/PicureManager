@@ -34,11 +34,14 @@ data class PictureItem(
     val originalUrl: String = previewUrl,
     val ext: String = "jpg",
     val mime: String = "image/jpeg",
-    val mediaKind: String = "image", // image | gif | video
+    val mediaKind: String = "image",
     val sizeBytes: Long = 0L,
     val durationMs: Long = 0L,
     val origName: String = "",
     val tagStatus: String = "done",
+    val libraryId: String = "",
+    val libraryName: String = "",
+    val canDelete: Boolean = false,
 ) {
     fun displayTitle(): String {
         if (isPrivate) {
@@ -91,7 +94,10 @@ data class StatsResponse(
     val isOwner: Boolean = false,
     val usedBytes: Long = 0L,
     val quotaMaxBytes: Long = 0L,
-    val uploadedItems: Int = 0,
+    val enabledLibraryCount: Int = 0,
+    val totalLibraryCount: Int = 0,
+    val uploadLibraryId: String = "",
+    val uploadLibraryName: String = "",
 )
 
 data class UserProfile(
@@ -104,8 +110,10 @@ data class UserProfile(
     val canAccessPrivate: Boolean,
     val totalItems: Int,
     val quotaMaxItems: Int,
-    val uploadedItems: Int = 0,
-    val pendingTagCount: Int = 0,
+    val enabledLibraryCount: Int = 0,
+    val totalLibraryCount: Int = 0,
+    val uploadLibraryId: String = "",
+    val uploadLibraryName: String = "",
     val usedBytes: Long = 0L,
     val quotaMaxBytes: Long = 0L,
 )
@@ -128,10 +136,41 @@ data class InviteCodeInfo(
     val usedCount: Int,
 )
 
+data class LibraryShareInfo(
+    val userId: String,
+    val email: String,
+    val displayName: String,
+    val permission: String,
+)
+
+data class LibraryInfo(
+    val id: String,
+    val name: String,
+    val kind: String, // custom | legacy_sample | legacy_private
+    val ownerId: String,
+    val ownerEmail: String,
+    val isOwner: Boolean,
+    val permission: String, // owner | write | read
+    val enabled: Boolean,
+    val isUploadTarget: Boolean,
+    val itemCount: Int,
+    val usedBytes: Long,
+    val shareable: Boolean,
+    val deletable: Boolean,
+    val shares: List<LibraryShareInfo>,
+)
+
+data class HashCheckResult(
+    val libraryId: String,
+    val libraryName: String,
+    val existing: Set<String>,
+)
+
 data class UploadResult(
     val ok: Boolean,
     val deduplicated: Boolean,
     val assetId: String,
+    val libraryId: String = "",
     val error: String = "",
 )
 
@@ -156,20 +195,22 @@ object ApiClient {
         return conn
     }
 
-    private fun postJson(fullUrl: String, token: String, payload: JSONObject): Pair<Int, JSONObject> {
+    private fun jsonRequest(method: String, fullUrl: String, token: String, payload: JSONObject? = null): Pair<Int, JSONObject> {
         val conn = URL(fullUrl).openConnection() as HttpURLConnection
         conn.connectTimeout = 8000
         conn.readTimeout = 20000
-        conn.requestMethod = "POST"
-        conn.doOutput = true
-        conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+        conn.requestMethod = method
         conn.setRequestProperty("Accept", "application/json")
         if (token.isNotBlank()) {
             conn.setRequestProperty("X-API-Token", token)
         }
         try {
-            val bytes = payload.toString().toByteArray(Charsets.UTF_8)
-            conn.outputStream.use { it.write(bytes) }
+            if (payload != null) {
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                val bytes = payload.toString().toByteArray(Charsets.UTF_8)
+                conn.outputStream.use { it.write(bytes) }
+            }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
             val text = stream?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
@@ -184,6 +225,9 @@ object ApiClient {
         }
     }
 
+    private fun postJson(fullUrl: String, token: String, payload: JSONObject): Pair<Int, JSONObject> =
+        jsonRequest("POST", fullUrl, token, payload)
+
     private fun parseUserProfile(u: JSONObject): UserProfile {
         return UserProfile(
             userId = u.optString("user_id", "owner"),
@@ -195,11 +239,143 @@ object ApiClient {
             canAccessPrivate = u.optBoolean("can_access_private", true),
             totalItems = u.optInt("total_items", 0),
             quotaMaxItems = u.optInt("quota_max_items", 10000),
-            uploadedItems = u.optInt("uploaded_items", 0),
-            pendingTagCount = u.optInt("pending_tag_count", 0),
+            enabledLibraryCount = u.optInt("enabled_library_count", 0),
+            totalLibraryCount = u.optInt("total_library_count", 0),
+            uploadLibraryId = u.optString("upload_library_id", ""),
+            uploadLibraryName = u.optString("upload_library_name", ""),
             usedBytes = u.optLong("used_bytes", 0L),
             quotaMaxBytes = u.optLong("quota_max_bytes", 0L),
         )
+    }
+
+    private fun parseLibraryList(arr: JSONArray?): List<LibraryInfo> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<LibraryInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            val sArr = o.optJSONArray("shares")
+            val shares = mutableListOf<LibraryShareInfo>()
+            if (sArr != null) {
+                for (k in 0 until sArr.length()) {
+                    val s = sArr.getJSONObject(k)
+                    shares.add(
+                        LibraryShareInfo(
+                            userId = s.optString("user_id"),
+                            email = s.optString("email"),
+                            displayName = s.optString("display_name"),
+                            permission = s.optString("permission", "read"),
+                        )
+                    )
+                }
+            }
+            out.add(
+                LibraryInfo(
+                    id = o.optString("id"),
+                    name = o.optString("name"),
+                    kind = o.optString("kind", "custom"),
+                    ownerId = o.optString("owner_id"),
+                    ownerEmail = o.optString("owner_email"),
+                    isOwner = o.optBoolean("is_owner", false),
+                    permission = o.optString("permission", "read"),
+                    enabled = o.optBoolean("enabled", false),
+                    isUploadTarget = o.optBoolean("is_upload_target", false),
+                    itemCount = o.optInt("item_count", 0),
+                    usedBytes = o.optLong("used_bytes", 0L),
+                    shareable = o.optBoolean("shareable", false),
+                    deletable = o.optBoolean("deletable", false),
+                    shares = shares,
+                )
+            )
+        }
+        return out
+    }
+
+    fun fetchLibraries(serverUrl: String, token: String): List<LibraryInfo> {
+        val (code, j) = jsonRequest("GET", "$serverUrl/api/libraries", token)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "获取仓库列表失败（HTTP $code）" })
+        }
+        return parseLibraryList(j.optJSONArray("libraries"))
+    }
+
+    fun createLibrary(serverUrl: String, token: String, name: String, setUploadTarget: Boolean = false): List<LibraryInfo> {
+        val payload = JSONObject()
+            .put("name", name.trim())
+            .put("enabled", true)
+            .put("set_upload_target", setUploadTarget)
+        val (code, j) = postJson("$serverUrl/api/libraries", token, payload)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "新建仓库失败（HTTP $code）" })
+        }
+        return parseLibraryList(j.optJSONArray("libraries"))
+    }
+
+    fun updateLibrary(
+        serverUrl: String,
+        token: String,
+        libId: String,
+        name: String? = null,
+        enabled: Boolean? = null,
+        setUploadTarget: Boolean? = null,
+    ): List<LibraryInfo> {
+        val payload = JSONObject()
+        if (name != null) payload.put("name", name.trim())
+        if (enabled != null) payload.put("enabled", enabled)
+        if (setUploadTarget != null) payload.put("set_upload_target", setUploadTarget)
+        val (code, j) = jsonRequest("PATCH", "$serverUrl/api/libraries/$libId", token, payload)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "更新仓库失败（HTTP $code）" })
+        }
+        return parseLibraryList(j.optJSONArray("libraries"))
+    }
+
+    fun deleteOrLeaveLibrary(serverUrl: String, token: String, libId: String): List<LibraryInfo> {
+        val (code, j) = jsonRequest("DELETE", "$serverUrl/api/libraries/$libId", token)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "删除仓库失败（HTTP $code）" })
+        }
+        return parseLibraryList(j.optJSONArray("libraries"))
+    }
+
+    fun shareLibrary(serverUrl: String, token: String, libId: String, targetEmail: String, permission: String = "read"): List<LibraryInfo> {
+        val payload = JSONObject()
+            .put("email", targetEmail.trim())
+            .put("permission", permission)
+        val (code, j) = postJson("$serverUrl/api/libraries/$libId/shares", token, payload)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "分享失败（HTTP $code）" })
+        }
+        return parseLibraryList(j.optJSONArray("libraries"))
+    }
+
+    fun revokeLibraryShare(serverUrl: String, token: String, libId: String, targetUserId: String): List<LibraryInfo> {
+        val (code, j) = jsonRequest("DELETE", "$serverUrl/api/libraries/$libId/shares/$targetUserId", token)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "取消分享失败（HTTP $code）" })
+        }
+        return parseLibraryList(j.optJSONArray("libraries"))
+    }
+
+    fun deleteSingleItem(serverUrl: String, token: String, libId: String, itemId: String): Boolean {
+        val (code, j) = jsonRequest("DELETE", "$serverUrl/api/libraries/$libId/items/$itemId", token)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "删除失败（HTTP $code）" })
+        }
+        return true
+    }
+
+    fun deleteItemsBatch(serverUrl: String, token: String, targets: List<Pair<String, String>>): Pair<Int, String> {
+        val arr = JSONArray()
+        for ((libId, itemId) in targets) {
+            arr.put(JSONObject().put("library_id", libId).put("item_id", itemId))
+        }
+        val (code, j) = postJson("$serverUrl/api/items/delete", token, JSONObject().put("items", arr))
+        val deleted = j.optInt("deleted", 0)
+        val err = j.optString("error", "")
+        if (code !in 200..299 && deleted == 0) {
+            throw IllegalStateException(err.ifBlank { "批量删除失败（HTTP $code）" })
+        }
+        return Pair(deleted, err)
     }
 
     fun fetchStats(serverUrl: String, token: String): StatsResponse {
@@ -222,7 +398,10 @@ object ApiClient {
                 isOwner = j.optBoolean("is_owner", false),
                 usedBytes = j.optLong("used_bytes", 0L),
                 quotaMaxBytes = j.optLong("quota_max_bytes", 0L),
-                uploadedItems = j.optInt("uploaded_items", 0),
+                enabledLibraryCount = j.optInt("enabled_library_count", 0),
+                totalLibraryCount = j.optInt("total_library_count", 0),
+                uploadLibraryId = j.optString("upload_library_id", ""),
+                uploadLibraryName = j.optString("upload_library_name", ""),
             )
         } finally {
             conn.disconnect()
@@ -327,11 +506,12 @@ object ApiClient {
         )
     }
 
-    fun checkSyncHashes(serverUrl: String, token: String, hashes: List<String>): Set<String> {
-        if (hashes.isEmpty()) return emptySet()
+    fun checkSyncHashes(serverUrl: String, token: String, hashes: List<String>, libraryId: String = ""): HashCheckResult {
         val arr = JSONArray()
         for (h in hashes) arr.put(h)
-        val (code, j) = postJson("$serverUrl/api/sync/check-hashes", token, JSONObject().put("hashes", arr))
+        val body = JSONObject().put("hashes", arr)
+        if (libraryId.isNotBlank()) body.put("library_id", libraryId)
+        val (code, j) = postJson("$serverUrl/api/sync/check-hashes", token, body)
         if (code !in 200..299 || !j.optBoolean("ok", false)) {
             throw IllegalStateException(j.optString("error").ifBlank { "查重失败（HTTP $code）" })
         }
@@ -340,13 +520,13 @@ object ApiClient {
         if (ex != null) {
             for (i in 0 until ex.length()) out.add(ex.optString(i).lowercase())
         }
-        return out
+        return HashCheckResult(
+            libraryId = j.optString("library_id", libraryId),
+            libraryName = j.optString("library_name", ""),
+            existing = out,
+        )
     }
 
-    /**
-     * Streams a 100% lossless original file (image / GIF / video) directly from Android MediaStore
-     * ContentResolver to the server with fixed-length/chunked streaming (zero OOM even on 100MB videos).
-     */
     fun uploadOriginalStream(
         ctx: Context,
         serverUrl: String,
@@ -361,6 +541,7 @@ object ApiClient {
         durationMs: Long,
         takenAtMs: Long,
         sizeBytes: Long,
+        libraryId: String = "",
     ): UploadResult {
         val conn = URL("$serverUrl/api/sync/upload").openConnection() as HttpURLConnection
         conn.connectTimeout = 12000
@@ -368,6 +549,7 @@ object ApiClient {
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.setRequestProperty("X-API-Token", token)
+        if (libraryId.isNotBlank()) conn.setRequestProperty("X-Library-Id", libraryId)
         conn.setRequestProperty("Content-Type", mimeType.ifBlank { "application/octet-stream" })
         conn.setRequestProperty("X-Mime-Type", mimeType.ifBlank { "application/octet-stream" })
         conn.setRequestProperty("X-File-Sha256", sha256)
@@ -395,7 +577,7 @@ object ApiClient {
                     }
                     out.flush()
                 }
-            } ?: return UploadResult(false, false, "", "无法读取本地文件")
+            } ?: return UploadResult(false, false, "", "", "无法读取本地文件")
 
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
@@ -410,12 +592,14 @@ object ApiClient {
                     ok = true,
                     deduplicated = j.optBoolean("deduplicated", false),
                     assetId = j.optString("id"),
+                    libraryId = j.optString("library_id", libraryId),
                 )
             }
             return UploadResult(
                 ok = false,
                 deduplicated = false,
                 assetId = "",
+                libraryId = libraryId,
                 error = j.optString("error").ifBlank { "上传失败（HTTP $code）" },
             )
         } finally {
@@ -423,9 +607,10 @@ object ApiClient {
         }
     }
 
-    fun uploadThumbBytes(serverUrl: String, token: String, assetId: String, jpegBytes: ByteArray): Boolean {
+    fun uploadThumbBytes(serverUrl: String, token: String, assetId: String, jpegBytes: ByteArray, libraryId: String = ""): Boolean {
         if (assetId.isBlank() || jpegBytes.size < 64) return false
-        val conn = URL("$serverUrl/api/sync/thumb?id=$assetId").openConnection() as HttpURLConnection
+        val libQuery = if (libraryId.isNotBlank()) "&library_id=${URLEncoder.encode(libraryId, "UTF-8")}" else ""
+        val conn = URL("$serverUrl/api/sync/thumb?id=$assetId$libQuery").openConnection() as HttpURLConnection
         conn.connectTimeout = 8000
         conn.readTimeout = 20000
         conn.requestMethod = "POST"
@@ -547,6 +732,9 @@ object ApiClient {
                             durationMs = o.optLong("duration_ms", 0L),
                             origName = o.optString("orig_name", ""),
                             tagStatus = o.optString("tag_status", "done"),
+                            libraryId = o.optString("library_id", ""),
+                            libraryName = o.optString("library_name", ""),
+                            canDelete = o.optBoolean("can_delete", false),
                         )
                     )
                 }

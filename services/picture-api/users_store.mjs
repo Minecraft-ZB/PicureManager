@@ -13,9 +13,12 @@ const { buildItemSearchIndex } = fuzzyMod;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const SAFE_USER_ID_RE = /^(owner|u_[0-9a-f]{8,16})$/;
+const SAFE_LIB_ID_RE = /^(lib_legacy_samples|lib_legacy_private|lib_[0-9a-f]{8,16})$/;
 
-export const DEFAULT_OWNER_QUOTA_BYTES = 22 * 1024 * 1024 * 1024; // 22 GB on 30 GB SSD
-export const DEFAULT_USER_QUOTA_BYTES = 3 * 1024 * 1024 * 1024; // 3 GB per invited user
+export const LIB_LEGACY_SAMPLES = 'lib_legacy_samples';
+export const LIB_LEGACY_PRIVATE = 'lib_legacy_private';
+export const DEFAULT_OWNER_QUOTA_BYTES = 22 * 1024 * 1024 * 1024; // 22 GB
+export const DEFAULT_USER_QUOTA_BYTES = 3 * 1024 * 1024 * 1024; // 3 GB
 
 export const EXT_MIME_MAP = {
   jpg: 'image/jpeg',
@@ -72,7 +75,7 @@ export function resolveSafeMediaFormat(origFilename, mimeHeader) {
 
 function atomicWriteJson(filePath, obj) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(2).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 });
   fs.renameSync(tmp, filePath);
 }
@@ -126,7 +129,7 @@ function randomInviteCode() {
   return `QBB-${out.slice(0, 4)}-${out.slice(4, 8)}`;
 }
 
-export function indexCatalogRow(row, ownerId) {
+export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
   const mediaKind = row.media_kind || (row.ext === 'gif' ? 'gif' : VIDEO_EXTS.has(row.ext) ? 'video' : 'image');
   const origBase = row.orig_name ? path.basename(row.orig_name, path.extname(row.orig_name)) : '';
   const extraAliases = [];
@@ -156,6 +159,8 @@ export function indexCatalogRow(row, ownerId) {
   return {
     ...row,
     owner_id: ownerId,
+    library_id: libraryId,
+    library_name: libraryName || row.library_name || '',
     scope: row.scope || 'sample',
     folder: row.folder || '',
     ext: row.ext || 'jpg',
@@ -174,22 +179,29 @@ export function indexCatalogRow(row, ownerId) {
 export class UsersStore {
   constructor(usersRoot) {
     this.usersRoot = path.resolve(usersRoot);
+    this.libsDir = path.join(this.usersRoot, 'libs');
     this.usersFile = path.join(this.usersRoot, 'users.json');
     this.sessionsFile = path.join(this.usersRoot, 'sessions.json');
     this.invitesFile = path.join(this.usersRoot, 'invites.json');
+    this.librariesFile = path.join(this.usersRoot, 'libraries.json');
+    this.legacyDeletedFile = path.join(this.usersRoot, 'legacy_deleted_ids.json');
     this.taggingQueueFile = path.join(this.usersRoot, 'tagging_queue.jsonl');
 
     this.usersData = { users: {} };
     this.sessionsData = { sessions: {} };
     this.invitesData = { require_invite: true, invites: {} };
-    // Map<userId, { mtimeMs, items }>
-    this.userCatalogCache = new Map();
+    this.librariesData = { libraries: {} };
+    this.legacyDeletedSet = new Set();
+    // Map<libId, { mtimeMs, items }>
+    this.libCatalogCache = new Map();
 
     this.init();
   }
 
   init() {
     fs.mkdirSync(this.usersRoot, { recursive: true });
+    fs.mkdirSync(this.libsDir, { recursive: true });
+
     this.usersData = readJsonSafe(this.usersFile, { users: {} });
     if (!this.usersData.users || typeof this.usersData.users !== 'object') {
       this.usersData.users = {};
@@ -204,12 +216,23 @@ export class UsersStore {
         quota_max_items: 100000,
         quota_max_bytes: DEFAULT_OWNER_QUOTA_BYTES,
         used_bytes: 0,
+        enabled_libraries: {},
+        upload_library_id: '',
         created_at: new Date().toISOString(),
       };
       this.saveUsers();
-    } else if (!this.usersData.users.owner.quota_max_bytes) {
-      this.usersData.users.owner.quota_max_bytes = DEFAULT_OWNER_QUOTA_BYTES;
-      this.saveUsers();
+    } else {
+      let dirty = false;
+      const o = this.usersData.users.owner;
+      if (!o.quota_max_bytes) {
+        o.quota_max_bytes = DEFAULT_OWNER_QUOTA_BYTES;
+        dirty = true;
+      }
+      if (!o.enabled_libraries || typeof o.enabled_libraries !== 'object') {
+        o.enabled_libraries = {};
+        dirty = true;
+      }
+      if (dirty) this.saveUsers();
     }
 
     this.sessionsData = readJsonSafe(this.sessionsFile, { sessions: {} });
@@ -221,6 +244,138 @@ export class UsersStore {
     if (!this.invitesData.invites || typeof this.invitesData.invites !== 'object') {
       this.invitesData.invites = {};
     }
+
+    const delDoc = readJsonSafe(this.legacyDeletedFile, { deleted: [] });
+    this.legacyDeletedSet = new Set(Array.isArray(delDoc.deleted) ? delDoc.deleted : []);
+
+    this.librariesData = readJsonSafe(this.librariesFile, { libraries: {} });
+    if (!this.librariesData.libraries || typeof this.librariesData.libraries !== 'object') {
+      this.librariesData.libraries = {};
+    }
+    this.ensureDefaultLibraries();
+  }
+
+  ensureDefaultLibraries() {
+    let libDirty = false;
+    let userDirty = false;
+    const now = new Date().toISOString();
+
+    if (!this.librariesData.libraries[LIB_LEGACY_SAMPLES]) {
+      this.librariesData.libraries[LIB_LEGACY_SAMPLES] = {
+        id: LIB_LEGACY_SAMPLES,
+        name: '历史改装样品库',
+        kind: 'legacy_sample',
+        owner_id: 'owner',
+        shareable: true,
+        deletable: false,
+        shares: {},
+        created_at: now,
+      };
+      libDirty = true;
+    }
+    if (!this.librariesData.libraries[LIB_LEGACY_PRIVATE]) {
+      this.librariesData.libraries[LIB_LEGACY_PRIVATE] = {
+        id: LIB_LEGACY_PRIVATE,
+        name: '历史私密家庭库',
+        kind: 'legacy_private',
+        owner_id: 'owner',
+        shareable: false,
+        deletable: false,
+        shares: {},
+        created_at: now,
+      };
+      libDirty = true;
+    }
+
+    // Ensure every user has at least 1 clean custom personal library and explicit enabled_libraries map
+    for (const user of Object.values(this.usersData.users)) {
+      if (!user.enabled_libraries || typeof user.enabled_libraries !== 'object') {
+        user.enabled_libraries = {};
+        userDirty = true;
+      }
+      const ownedCustom = Object.values(this.librariesData.libraries).filter(
+        (l) => l.owner_id === user.id && l.kind === 'custom'
+      );
+      let defaultLib = ownedCustom[0] || null;
+      if (!defaultLib) {
+        const libId = this.generateLibId();
+        defaultLib = {
+          id: libId,
+          name: user.id === 'owner' ? '我的新图库' : '我的图库',
+          kind: 'custom',
+          owner_id: user.id,
+          shareable: true,
+          deletable: true,
+          shares: {},
+          created_at: now,
+        };
+        this.librariesData.libraries[libId] = defaultLib;
+        this.ensureCustomLibDirs(libId);
+        libDirty = true;
+
+        // Migrate any pre-v1.2 files under /data/users/<uid>/catalog.json into defaultLib
+        this.migrateLegacyUserFolderToLib(user.id, libId);
+      }
+
+      if (user.enabled_libraries[defaultLib.id] === undefined) {
+        user.enabled_libraries[defaultLib.id] = true;
+        userDirty = true;
+      }
+      if (!user.upload_library_id || !this.librariesData.libraries[user.upload_library_id]) {
+        user.upload_library_id = defaultLib.id;
+        userDirty = true;
+      }
+      // For owner: legacy catalogs start DISABLED by default on first v1.2 init unless explicitly toggled!
+      // Owner can enable/disable/share them in 1 tap from 「图片仓库管理」 at any time!
+      if (user.id === 'owner') {
+        if (user.enabled_libraries[LIB_LEGACY_SAMPLES] === undefined) {
+          user.enabled_libraries[LIB_LEGACY_SAMPLES] = false;
+          userDirty = true;
+        }
+        if (user.enabled_libraries[LIB_LEGACY_PRIVATE] === undefined) {
+          user.enabled_libraries[LIB_LEGACY_PRIVATE] = false;
+          userDirty = true;
+        }
+      }
+    }
+
+    if (libDirty) this.saveLibraries();
+    if (userDirty) this.saveUsers();
+  }
+
+  migrateLegacyUserFolderToLib(userId, targetLibId) {
+    const oldCatPath = path.join(this.usersRoot, userId, 'catalog.json');
+    if (!fs.existsSync(oldCatPath)) return;
+    try {
+      const oldDoc = readJsonSafe(oldCatPath, { items: [] });
+      if (!Array.isArray(oldDoc.items) || oldDoc.items.length === 0) return;
+      const libDir = this.ensureCustomLibDirs(targetLibId);
+      for (const sub of ['originals', 'thumbs']) {
+        const srcSub = path.join(this.usersRoot, userId, sub);
+        if (!fs.existsSync(srcSub)) continue;
+        for (const f of fs.readdirSync(srcSub)) {
+          const srcFile = path.join(srcSub, f);
+          const dstFile = path.join(libDir, sub, f);
+          if (fs.statSync(srcFile).isFile() && !fs.existsSync(dstFile)) {
+            fs.renameSync(srcFile, dstFile);
+          }
+        }
+      }
+      const dstCat = path.join(libDir, 'catalog.json');
+      atomicWriteJson(dstCat, { version: 3, library_id: targetLibId, items: oldDoc.items });
+      fs.renameSync(oldCatPath, `${oldCatPath}.migrated`);
+      this.invalidateLibraryCatalog(targetLibId);
+    } catch (err) {
+      console.warn('[users_store] migration warning:', err.message);
+    }
+  }
+
+  generateLibId() {
+    let libId = `lib_${crypto.randomBytes(6).toString('hex')}`;
+    while (this.librariesData.libraries[libId]) {
+      libId = `lib_${crypto.randomBytes(6).toString('hex')}`;
+    }
+    return libId;
   }
 
   saveUsers() {
@@ -233,6 +388,18 @@ export class UsersStore {
 
   saveInvites() {
     atomicWriteJson(this.invitesFile, this.invitesData);
+  }
+
+  saveLibraries() {
+    atomicWriteJson(this.librariesFile, this.librariesData);
+  }
+
+  saveLegacyDeleted() {
+    atomicWriteJson(this.legacyDeletedFile, { deleted: [...this.legacyDeletedSet] });
+  }
+
+  isLegacyItemDeleted(itemId) {
+    return this.legacyDeletedSet.has(String(itemId || ''));
   }
 
   getUser(userId) {
@@ -249,35 +416,423 @@ export class UsersStore {
     return null;
   }
 
-  ensureUserDirs(userId) {
-    if (!SAFE_USER_ID_RE.test(userId)) {
-      throw new Error('Invalid userId');
+  getLibrary(libId) {
+    if (!SAFE_LIB_ID_RE.test(String(libId || ''))) return null;
+    return this.librariesData.libraries[libId] || null;
+  }
+
+  ensureCustomLibDirs(libId) {
+    if (!SAFE_LIB_ID_RE.test(libId) || libId.startsWith('lib_legacy_')) {
+      throw new Error('Invalid custom library id');
     }
-    const base = path.join(this.usersRoot, userId);
+    const base = path.join(this.libsDir, libId);
     fs.mkdirSync(path.join(base, 'thumbs'), { recursive: true });
-    fs.mkdirSync(path.join(base, 'previews'), { recursive: true });
     fs.mkdirSync(path.join(base, 'originals'), { recursive: true });
     const catPath = path.join(base, 'catalog.json');
     if (!fs.existsSync(catPath)) {
-      atomicWriteJson(catPath, { version: 2, user_id: userId, items: [] });
+      atomicWriteJson(catPath, { version: 3, library_id: libId, items: [] });
     }
     return base;
   }
 
-  getUserMediaRoot(userId) {
-    if (!SAFE_USER_ID_RE.test(userId)) return null;
-    return path.join(this.usersRoot, userId);
+  getCustomLibMediaRoot(libId) {
+    if (!SAFE_LIB_ID_RE.test(String(libId || '')) || libId.startsWith('lib_legacy_')) return null;
+    return path.join(this.libsDir, libId);
   }
 
-  getUserCatalogPath(userId) {
-    if (!SAFE_USER_ID_RE.test(userId)) return null;
-    return path.join(this.usersRoot, userId, 'catalog.json');
+  getCustomLibCatalogPath(libId) {
+    const root = this.getCustomLibMediaRoot(libId);
+    return root ? path.join(root, 'catalog.json') : null;
+  }
+
+  getCustomLibItems(libId, forceReload = false) {
+    const lib = this.getLibrary(libId);
+    if (!lib || lib.kind !== 'custom') return [];
+    const catPath = this.getCustomLibCatalogPath(libId);
+    if (!catPath || !fs.existsSync(catPath)) {
+      this.libCatalogCache.set(libId, { mtimeMs: 0, items: [] });
+      return [];
+    }
+    const mtimeMs = fs.statSync(catPath).mtimeMs;
+    const cached = this.libCatalogCache.get(libId);
+    if (!forceReload && cached && cached.mtimeMs === mtimeMs) {
+      return cached.items;
+    }
+    const raw = readJsonSafe(catPath, { items: [] });
+    const items = (raw.items || []).map((row) =>
+      indexCatalogRow({ ...row, media_origin: 'lib' }, lib.owner_id, lib.id, lib.name)
+    );
+    this.libCatalogCache.set(libId, { mtimeMs, items });
+    return items;
+  }
+
+  invalidateLibraryCatalog(libId) {
+    this.libCatalogCache.delete(libId);
+  }
+
+  getUserLibraryPermission(auth, libId) {
+    const lib = this.getLibrary(libId);
+    if (!lib) return null;
+    if (auth.role === 'staff') {
+      return lib.id === LIB_LEGACY_SAMPLES ? 'read' : null;
+    }
+    if (lib.owner_id === auth.userId) return 'owner';
+    if (!lib.shareable) return null;
+    const share = lib.shares?.[auth.userId];
+    if (!share) return null;
+    return share.permission === 'write' ? 'write' : 'read';
+  }
+
+  canUserReadLibrary(auth, libId) {
+    return this.getUserLibraryPermission(auth, libId) !== null;
+  }
+
+  canUserWriteLibrary(auth, libId) {
+    const p = this.getUserLibraryPermission(auth, libId);
+    return p === 'owner' || p === 'write';
+  }
+
+  isLibraryEnabledForUser(auth, libId) {
+    if (auth.role === 'staff') return libId === LIB_LEGACY_SAMPLES;
+    const user = this.getUser(auth.userId);
+    if (!user) return false;
+    const map = user.enabled_libraries || {};
+    if (map[libId] !== undefined) return Boolean(map[libId]);
+    // Unconfigured legacy libraries default OFF; custom/shared libraries default ON
+    if (libId === LIB_LEGACY_SAMPLES || libId === LIB_LEGACY_PRIVATE) return false;
+    return true;
+  }
+
+  getUserUploadTargetLibId(auth) {
+    if (auth.role === 'staff') return '';
+    const user = this.getUser(auth.userId);
+    if (!user) return '';
+    const cur = user.upload_library_id;
+    if (cur && this.getLibrary(cur)?.kind === 'custom' && this.canUserWriteLibrary(auth, cur)) {
+      return cur;
+    }
+    const fallback = Object.values(this.librariesData.libraries).find(
+      (l) => l.kind === 'custom' && this.canUserWriteLibrary(auth, l.id)
+    );
+    if (fallback) {
+      user.upload_library_id = fallback.id;
+      this.saveUsers();
+      return fallback.id;
+    }
+    return '';
+  }
+
+  listAccessibleLibraries(auth, legacyCounts = { sample: 0, private: 0 }) {
+    const out = [];
+    const uploadTargetId = this.getUserUploadTargetLibId(auth);
+
+    for (const lib of Object.values(this.librariesData.libraries)) {
+      const perm = this.getUserLibraryPermission(auth, lib.id);
+      if (!perm) continue;
+      let itemCount = 0;
+      let usedBytes = 0;
+      if (lib.kind === 'legacy_sample') {
+        itemCount = legacyCounts.sample;
+      } else if (lib.kind === 'legacy_private') {
+        itemCount = legacyCounts.private;
+      } else {
+        const items = this.getCustomLibItems(lib.id);
+        itemCount = items.length;
+        for (const it of items) usedBytes += Number(it.size_bytes || 0);
+      }
+
+      const ownerUser = this.getUser(lib.owner_id);
+      const sharesList = perm === 'owner'
+        ? Object.values(lib.shares || {}).map((s) => ({
+            user_id: s.user_id,
+            email: this.getUser(s.user_id)?.email || s.email || '',
+            display_name: this.getUser(s.user_id)?.display_name || s.user_id,
+            permission: s.permission === 'write' ? 'write' : 'read',
+            shared_at: s.shared_at || '',
+          }))
+        : [];
+
+      out.push({
+        id: lib.id,
+        name: lib.name,
+        kind: lib.kind,
+        owner_id: lib.owner_id,
+        owner_email: ownerUser?.email || (lib.owner_id === 'owner' ? '主管理员' : lib.owner_id),
+        is_owner: perm === 'owner',
+        permission: perm,
+        enabled: this.isLibraryEnabledForUser(auth, lib.id),
+        is_upload_target: lib.kind === 'custom' && lib.id === uploadTargetId,
+        item_count: itemCount,
+        used_bytes: usedBytes,
+        shareable: Boolean(lib.shareable),
+        deletable: lib.kind === 'custom',
+        shares: sharesList,
+        created_at: lib.created_at || '',
+      });
+    }
+
+    // Sort: owned custom first (upload target at very top), then shared, then legacy
+    return out.sort((a, b) => {
+      if (a.is_upload_target !== b.is_upload_target) return a.is_upload_target ? -1 : 1;
+      const rank = (x) => (x.kind === 'custom' && x.is_owner ? 0 : x.kind === 'custom' ? 1 : x.kind === 'legacy_sample' ? 2 : 3);
+      return rank(a) - rank(b) || (b.created_at || '').localeCompare(a.created_at || '');
+    });
+  }
+
+  createLibrary(auth, { name, enabled = true, setUploadTarget = false }) {
+    if (auth.role === 'staff') {
+      return { ok: false, status: 403, error: '只读口令无法创建图片仓库' };
+    }
+    const cleanName = String(name || '').trim().slice(0, 40);
+    if (!cleanName) {
+      return { ok: false, status: 400, error: '请输入仓库名称' };
+    }
+    const ownedCount = Object.values(this.librariesData.libraries).filter(
+      (l) => l.owner_id === auth.userId && l.kind === 'custom'
+    ).length;
+    if (ownedCount >= 30) {
+      return { ok: false, status: 400, error: '单个账号最多创建 30 个图片仓库' };
+    }
+
+    const libId = this.generateLibId();
+    const lib = {
+      id: libId,
+      name: cleanName,
+      kind: 'custom',
+      owner_id: auth.userId,
+      shareable: true,
+      deletable: true,
+      shares: {},
+      created_at: new Date().toISOString(),
+    };
+    this.librariesData.libraries[libId] = lib;
+    this.ensureCustomLibDirs(libId);
+    this.saveLibraries();
+
+    const user = this.getUser(auth.userId);
+    if (user) {
+      if (!user.enabled_libraries) user.enabled_libraries = {};
+      user.enabled_libraries[libId] = Boolean(enabled);
+      if (setUploadTarget || !user.upload_library_id) {
+        user.upload_library_id = libId;
+      }
+      this.saveUsers();
+    }
+    return { ok: true, status: 201, library: lib };
+  }
+
+  updateLibrary(auth, libId, { name, enabled, setUploadTarget }) {
+    if (auth.role === 'staff') {
+      return { ok: false, status: 403, error: '只读口令无法修改仓库设置' };
+    }
+    const lib = this.getLibrary(libId);
+    if (!lib) return { ok: false, status: 404, error: '图片仓库不存在' };
+    const perm = this.getUserLibraryPermission(auth, libId);
+    if (!perm) return { ok: false, status: 403, error: '无权访问该图片仓库' };
+
+    let libDirty = false;
+    let userDirty = false;
+
+    if (name !== undefined) {
+      if (perm !== 'owner') {
+        return { ok: false, status: 403, error: '只有仓库所有者可以修改名称' };
+      }
+      const cleanName = String(name).trim().slice(0, 40);
+      if (!cleanName) return { ok: false, status: 400, error: '仓库名称不能为空' };
+      lib.name = cleanName;
+      libDirty = true;
+      this.invalidateLibraryCatalog(libId);
+    }
+
+    const user = this.getUser(auth.userId);
+    if (user) {
+      if (!user.enabled_libraries) user.enabled_libraries = {};
+      if (enabled !== undefined) {
+        user.enabled_libraries[libId] = Boolean(enabled);
+        userDirty = true;
+      }
+      if (setUploadTarget === true) {
+        if (lib.kind !== 'custom' || (perm !== 'owner' && perm !== 'write')) {
+          return { ok: false, status: 400, error: '该仓库不支持设为本地上传目标' };
+        }
+        user.upload_library_id = libId;
+        user.enabled_libraries[libId] = true;
+        userDirty = true;
+      }
+    }
+
+    if (libDirty) this.saveLibraries();
+    if (userDirty) this.saveUsers();
+    return { ok: true, status: 200, library: lib };
+  }
+
+  deleteOrLeaveLibrary(auth, libId) {
+    if (auth.role === 'staff') {
+      return { ok: false, status: 403, error: '只读口令无法删除仓库' };
+    }
+    const lib = this.getLibrary(libId);
+    if (!lib) return { ok: false, status: 404, error: '图片仓库不存在' };
+    const perm = this.getUserLibraryPermission(auth, libId);
+    if (!perm) return { ok: false, status: 403, error: '无权操作该图片仓库' };
+
+    // Shared recipient: cleanly leave the shared library without deleting owner's files
+    if (perm !== 'owner') {
+      delete lib.shares[auth.userId];
+      this.saveLibraries();
+      const user = this.getUser(auth.userId);
+      if (user) {
+        delete user.enabled_libraries?.[libId];
+        if (user.upload_library_id === libId) user.upload_library_id = '';
+        this.saveUsers();
+      }
+      return { ok: true, status: 200, action: 'left_shared' };
+    }
+
+    if (lib.kind !== 'custom') {
+      return { ok: false, status: 400, error: '系统历史只读库不支持物理删除，请直接点「停用」即可从搜索隐藏' };
+    }
+
+    // Owner deleting custom library: remove disk directory + catalog + shares
+    const root = this.getCustomLibMediaRoot(libId);
+    if (root && fs.existsSync(root)) {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+    this.invalidateLibraryCatalog(libId);
+    delete this.librariesData.libraries[libId];
+    this.saveLibraries();
+
+    for (const u of Object.values(this.usersData.users)) {
+      if (u.enabled_libraries) delete u.enabled_libraries[libId];
+      if (u.upload_library_id === libId) u.upload_library_id = '';
+    }
+    this.recomputeUserUsedBytes(auth.userId);
+    this.saveUsers();
+    return { ok: true, status: 200, action: 'deleted' };
+  }
+
+  shareLibrary(auth, libId, { email, permission = 'read' }) {
+    const lib = this.getLibrary(libId);
+    if (!lib) return { ok: false, status: 404, error: '图片仓库不存在' };
+    if (lib.owner_id !== auth.userId || auth.role === 'staff') {
+      return { ok: false, status: 403, error: '只有仓库所有者可以分享该仓库' };
+    }
+    if (!lib.shareable || lib.kind === 'legacy_private') {
+      return { ok: false, status: 403, error: '私密家庭库受隐私红线保护，禁止分享给其他账号' };
+    }
+    const targetUser = this.findUserByEmail(email);
+    if (!targetUser) {
+      return { ok: false, status: 404, error: '对方邮箱尚未注册账号，请先发邀请码让对方注册' };
+    }
+    if (targetUser.id === auth.userId) {
+      return { ok: false, status: 400, error: '不能把仓库分享给自己' };
+    }
+    const perm = lib.kind === 'custom' && permission === 'write' ? 'write' : 'read';
+    if (!lib.shares) lib.shares = {};
+    lib.shares[targetUser.id] = {
+      user_id: targetUser.id,
+      email: targetUser.email,
+      permission: perm,
+      shared_at: new Date().toISOString(),
+    };
+    this.saveLibraries();
+
+    // Auto-enable for recipient so they see it immediately (they can still toggle off anytime)
+    if (!targetUser.enabled_libraries) targetUser.enabled_libraries = {};
+    if (targetUser.enabled_libraries[libId] === undefined) {
+      targetUser.enabled_libraries[libId] = true;
+      this.saveUsers();
+    }
+    return { ok: true, status: 200, share: lib.shares[targetUser.id] };
+  }
+
+  revokeShare(auth, libId, targetUserId) {
+    const lib = this.getLibrary(libId);
+    if (!lib) return { ok: false, status: 404, error: '图片仓库不存在' };
+    if (lib.owner_id !== auth.userId || auth.role === 'staff') {
+      return { ok: false, status: 403, error: '只有仓库所有者可以取消分享' };
+    }
+    if (lib.shares && lib.shares[targetUserId]) {
+      delete lib.shares[targetUserId];
+      this.saveLibraries();
+      const targetUser = this.getUser(targetUserId);
+      if (targetUser) {
+        delete targetUser.enabled_libraries?.[libId];
+        if (targetUser.upload_library_id === libId) targetUser.upload_library_id = '';
+        this.saveUsers();
+      }
+      return { ok: true, status: 200 };
+    }
+    return { ok: false, status: 404, error: '未找到该分享记录' };
+  }
+
+  deleteItemFromLibrary(auth, libId, itemId) {
+    const cleanItemId = String(itemId || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{16,64}$/.test(cleanItemId)) {
+      return { ok: false, status: 400, error: '无效的文件 ID' };
+    }
+    const lib = this.getLibrary(libId);
+    if (!lib) return { ok: false, status: 404, error: '图片仓库不存在' };
+    const perm = this.getUserLibraryPermission(auth, libId);
+    if (perm !== 'owner' && perm !== 'write') {
+      return { ok: false, status: 403, error: '无权删除该仓库中的图片（仅所有者或可写协作者可删除）' };
+    }
+
+    if (lib.kind === 'legacy_sample' || lib.kind === 'legacy_private') {
+      if (perm !== 'owner') {
+        return { ok: false, status: 403, error: '仅主管理员可删除历史库条目' };
+      }
+      this.legacyDeletedSet.add(cleanItemId);
+      this.saveLegacyDeleted();
+      return { ok: true, status: 200, mode: 'legacy_hidden' };
+    }
+
+    const catPath = this.getCustomLibCatalogPath(libId);
+    const root = this.getCustomLibMediaRoot(libId);
+    if (!catPath || !root || !fs.existsSync(catPath)) {
+      return { ok: false, status: 404, error: '文件不存在' };
+    }
+    const doc = readJsonSafe(catPath, { version: 3, library_id: libId, items: [] });
+    const idx = (doc.items || []).findIndex((it) => String(it.id).toLowerCase() === cleanItemId);
+    if (idx < 0) {
+      return { ok: false, status: 404, error: '图片已不存在' };
+    }
+    const [removed] = doc.items.splice(idx, 1);
+    atomicWriteJson(catPath, doc);
+    this.invalidateLibraryCatalog(libId);
+
+    // Physically delete original file & thumbnail to reclaim SSD immediately!
+    const origPath = path.join(root, 'originals', `${removed.id}.${removed.ext || 'jpg'}`);
+    const thumbPath = path.join(root, 'thumbs', `${removed.id}.jpg`);
+    try { if (fs.existsSync(origPath)) fs.unlinkSync(origPath); } catch {}
+    try { if (fs.existsSync(thumbPath)) fs.unlinkSync(thumbPath); } catch {}
+
+    this.recomputeUserUsedBytes(lib.owner_id);
+    this.saveUsers();
+    return { ok: true, status: 200, mode: 'deleted_from_disk', freed_bytes: Number(removed.size_bytes || 0) };
+  }
+
+  recomputeUserUsedBytes(ownerId) {
+    const u = this.getUser(ownerId);
+    if (!u) return 0;
+    let total = 0;
+    for (const lib of Object.values(this.librariesData.libraries)) {
+      if (lib.owner_id === ownerId && lib.kind === 'custom') {
+        const items = this.getCustomLibItems(lib.id);
+        for (const it of items) total += Number(it.size_bytes || 0);
+      }
+    }
+    u.used_bytes = total;
+    return total;
   }
 
   getUserUsedBytes(userId) {
-    const items = this.getUserPersonalItems(userId);
     let total = 0;
-    for (const it of items) total += Number(it.size_bytes || 0);
+    for (const lib of Object.values(this.librariesData.libraries)) {
+      if (lib.owner_id === userId && lib.kind === 'custom') {
+        const items = this.getCustomLibItems(lib.id);
+        for (const it of items) total += Number(it.size_bytes || 0);
+      }
+    }
     return total;
   }
 
@@ -287,36 +842,25 @@ export class UsersStore {
     return Number(u.quota_max_bytes || (u.role === 'owner' ? DEFAULT_OWNER_QUOTA_BYTES : DEFAULT_USER_QUOTA_BYTES));
   }
 
-  getUserPersonalItems(userId, forceReload = false) {
-    if (!SAFE_USER_ID_RE.test(userId)) return [];
-    const catPath = path.join(this.usersRoot, userId, 'catalog.json');
-    if (!fs.existsSync(catPath)) {
-      this.userCatalogCache.set(userId, { mtimeMs: 0, items: [] });
-      return [];
+  resolveWritableTargetLib(auth, requestedLibId = '') {
+    if (requestedLibId) {
+      const lib = this.getLibrary(requestedLibId);
+      if (!lib || lib.kind !== 'custom' || !this.canUserWriteLibrary(auth, requestedLibId)) {
+        return null;
+      }
+      return lib;
     }
-    const mtimeMs = fs.statSync(catPath).mtimeMs;
-    const cached = this.userCatalogCache.get(userId);
-    if (!forceReload && cached && cached.mtimeMs === mtimeMs) {
-      return cached.items;
+    let targetId = this.getUserUploadTargetLibId(auth);
+    if (!targetId) {
+      const created = this.createLibrary(auth, { name: '我的图库', enabled: true, setUploadTarget: true });
+      if (!created.ok) return null;
+      targetId = created.library.id;
     }
-    const raw = readJsonSafe(catPath, { items: [] });
-    const items = (raw.items || []).map((row) =>
-      indexCatalogRow({ ...row, media_origin: 'user' }, userId)
-    );
-    this.userCatalogCache.set(userId, { mtimeMs, items });
-    return items;
+    return this.getLibrary(targetId);
   }
 
-  invalidateUserCatalog(userId) {
-    this.userCatalogCache.delete(userId);
-  }
-
-  /**
-   * Checks which SHA-256 hashes (or 16-char ID prefixes) already exist in the user's library.
-   * For 'owner', also optionally checks legacy catalog IDs so migrated items aren't duplicated.
-   */
-  checkExistingHashes(userId, hashes, legacyIdSet = null) {
-    const items = this.getUserPersonalItems(userId);
+  checkExistingHashes(libId, hashes) {
+    const items = this.getCustomLibItems(libId);
     const knownSha = new Set();
     const knownId = new Set();
     for (const it of items) {
@@ -327,31 +871,27 @@ export class UsersStore {
     for (const raw of hashes || []) {
       const h = String(raw || '').trim().toLowerCase();
       if (!/^[0-9a-f]{16,64}$/.test(h)) continue;
-      const prefix = h.slice(0, 16);
-      if (knownSha.has(h) || knownId.has(prefix) || (legacyIdSet && legacyIdSet.has(prefix))) {
+      if (knownSha.has(h) || knownId.has(h.slice(0, 16))) {
         existing.push(h);
       }
     }
     return existing;
   }
 
-  /**
-   * Atomically adds (or deduplicates) a newly uploaded lossless original asset into user's catalog.json
-   * and appends a job into tagging_queue.jsonl for Stage 3 async AI tagging.
-   */
-  upsertUploadedAsset(userId, assetMeta) {
-    this.ensureUserDirs(userId);
-    const catPath = this.getUserCatalogPath(userId);
-    const doc = readJsonSafe(catPath, { version: 2, user_id: userId, items: [] });
+  upsertUploadedAsset(lib, uploaderUserId, assetMeta) {
+    this.ensureCustomLibDirs(lib.id);
+    const catPath = this.getCustomLibCatalogPath(lib.id);
+    const doc = readJsonSafe(catPath, { version: 3, library_id: lib.id, items: [] });
     if (!Array.isArray(doc.items)) doc.items = [];
 
     const existing = doc.items.find(
-      (it) =>
-        (assetMeta.sha256 && it.sha256 === assetMeta.sha256) ||
-        it.id === assetMeta.id
+      (it) => (assetMeta.sha256 && it.sha256 === assetMeta.sha256) || it.id === assetMeta.id
     );
     if (existing) {
-      return { deduplicated: true, item: indexCatalogRow({ ...existing, media_origin: 'user' }, userId) };
+      return {
+        deduplicated: true,
+        item: indexCatalogRow({ ...existing, media_origin: 'lib' }, lib.owner_id, lib.id, lib.name),
+      };
     }
 
     const row = {
@@ -380,24 +920,21 @@ export class UsersStore {
       aliases: assetMeta.aliases || [],
       has_thumb: Boolean(assetMeta.has_thumb),
       tag_status: 'pending',
+      uploaded_by: uploaderUserId,
       uploaded_at: new Date().toISOString(),
     };
 
-    // Prepend newest uploads first
     doc.items.unshift(row);
     atomicWriteJson(catPath, doc);
-    this.invalidateUserCatalog(userId);
+    this.invalidateLibraryCatalog(lib.id);
+    this.recomputeUserUsedBytes(lib.owner_id);
+    this.saveUsers();
 
-    const u = this.getUser(userId);
-    if (u) {
-      u.used_bytes = doc.items.reduce((acc, it) => acc + Number(it.size_bytes || 0), 0);
-      this.saveUsers();
-    }
-
-    // Queue for Stage 3 async AI auto-tagging
     try {
       const queueEntry = JSON.stringify({
-        user_id: userId,
+        library_id: lib.id,
+        owner_id: lib.owner_id,
+        user_id: uploaderUserId,
         id: row.id,
         ext: row.ext,
         mime: row.mime,
@@ -411,18 +948,21 @@ export class UsersStore {
       console.warn('[users_store] failed to append tagging queue:', err.message);
     }
 
-    return { deduplicated: false, item: indexCatalogRow({ ...row, media_origin: 'user' }, userId) };
+    return {
+      deduplicated: false,
+      item: indexCatalogRow({ ...row, media_origin: 'lib' }, lib.owner_id, lib.id, lib.name),
+    };
   }
 
-  markAssetHasThumb(userId, assetId) {
-    const catPath = this.getUserCatalogPath(userId);
+  markAssetHasThumb(libId, assetId) {
+    const catPath = this.getCustomLibCatalogPath(libId);
     if (!catPath || !fs.existsSync(catPath)) return false;
-    const doc = readJsonSafe(catPath, { version: 2, user_id: userId, items: [] });
+    const doc = readJsonSafe(catPath, { version: 3, library_id: libId, items: [] });
     const row = (doc.items || []).find((it) => it.id === assetId);
     if (!row) return false;
     row.has_thumb = true;
     atomicWriteJson(catPath, doc);
-    this.invalidateUserCatalog(userId);
+    this.invalidateLibraryCatalog(libId);
     return true;
   }
 
@@ -520,6 +1060,8 @@ export class UsersStore {
       userId = `u_${crypto.randomBytes(6).toString('hex')}`;
     }
 
+    const libId = this.generateLibId();
+    const now = new Date().toISOString();
     const name = String(displayName || '').trim().slice(0, 32) || normEmail.split('@')[0];
     const user = {
       id: userId,
@@ -530,15 +1072,29 @@ export class UsersStore {
       quota_max_items: 10000,
       quota_max_bytes: DEFAULT_USER_QUOTA_BYTES,
       used_bytes: 0,
-      created_at: new Date().toISOString(),
+      enabled_libraries: { [libId]: true },
+      upload_library_id: libId,
+      created_at: now,
     };
     this.usersData.users[userId] = user;
-    this.ensureUserDirs(userId);
+
+    this.librariesData.libraries[libId] = {
+      id: libId,
+      name: '我的图库',
+      kind: 'custom',
+      owner_id: userId,
+      shareable: true,
+      deletable: true,
+      shares: {},
+      created_at: now,
+    };
+    this.ensureCustomLibDirs(libId);
+    this.saveLibraries();
     this.saveUsers();
 
     if (inviteRec) {
       inviteRec.used_count += 1;
-      inviteRec.used_by.push({ user_id: userId, email: normEmail, at: new Date().toISOString() });
+      inviteRec.used_by.push({ user_id: userId, email: normEmail, at: now });
       this.saveInvites();
     }
 
@@ -610,6 +1166,7 @@ export class UsersStore {
       quota_max_items: u.quota_max_items || 10000,
       quota_max_bytes: u.quota_max_bytes || (u.role === 'owner' ? DEFAULT_OWNER_QUOTA_BYTES : DEFAULT_USER_QUOTA_BYTES),
       used_bytes: u.used_bytes || 0,
+      upload_library_id: u.upload_library_id || '',
     };
   }
 }

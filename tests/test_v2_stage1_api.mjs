@@ -126,7 +126,17 @@ try {
   assert.equal(h.json.sample_active, 2);
   assert.equal(h.json.private_active, 1);
 
-  // 2. Legacy admin token folders + folder-scoped search
+  // 2. Enable legacy sample + private libraries for owner, then test folders + folder-scoped search
+  await reqJson('/api/libraries/lib_legacy_samples', {
+    method: 'PATCH',
+    token: 'test_admin_secret_1234',
+    body: { enabled: true },
+  });
+  await reqJson('/api/libraries/lib_legacy_private', {
+    method: 'PATCH',
+    token: 'test_admin_secret_1234',
+    body: { enabled: true },
+  });
   const f1 = await reqJson('/api/folders?scope=sample', { token: 'test_admin_secret_1234' });
   assert.equal(f1.status, 200);
   assert.equal(f1.json.total_items, 2);
@@ -222,15 +232,17 @@ try {
   assert.equal(aliceStealPriv.status, 403);
 
   // 9. Alice's own isolated catalog + folder filter + cross-account media block
+  const aliceLibs = await reqJson('/api/libraries', { token: aliceTok });
+  const aliceLibId = aliceLibs.json.libraries[0].id;
   const aliceImg1 = '1111111111111111';
   const aliceImg2 = '2222222222222222';
-  fs.writeFileSync(path.join(usersDir, aliceUid, 'thumbs', `${aliceImg1}.jpg`), Buffer.from('ALICE1'));
-  fs.writeFileSync(path.join(usersDir, aliceUid, 'thumbs', `${aliceImg2}.jpg`), Buffer.from('ALICE2'));
+  fs.writeFileSync(path.join(usersDir, 'libs', aliceLibId, 'thumbs', `${aliceImg1}.jpg`), Buffer.from('ALICE1'));
+  fs.writeFileSync(path.join(usersDir, 'libs', aliceLibId, 'thumbs', `${aliceImg2}.jpg`), Buffer.from('ALICE2'));
   fs.writeFileSync(
-    path.join(usersDir, aliceUid, 'catalog.json'),
+    path.join(usersDir, 'libs', aliceLibId, 'catalog.json'),
     JSON.stringify({
-      version: 2,
-      user_id: aliceUid,
+      version: 3,
+      library_id: aliceLibId,
       items: [
         { id: aliceImg1, scope: 'sample', folder: '客厅装修', summary: '白色沙发', w: 800, h: 600 },
         { id: aliceImg2, scope: 'sample', folder: '工作图', summary: '合同报价单', w: 800, h: 600 },
@@ -253,13 +265,13 @@ try {
   const ownerFolders = await reqJson('/api/folders?scope=all', { token: ownerSessTok });
   assert.equal(ownerFolders.json.folders.some((f) => f.name === '工作图'), false);
 
-  const aliceOwnMedia = await fetch(`${base}/media/u/${aliceUid}/thumbs/${aliceImg1}.jpg`, {
+  const aliceOwnMedia = await fetch(`${base}/media/lib/${aliceLibId}/thumbs/${aliceImg1}.jpg`, {
     headers: { 'X-API-Token': aliceTok },
   });
   assert.equal(aliceOwnMedia.status, 200);
   assert.equal(await aliceOwnMedia.text(), 'ALICE1');
 
-  const ownerStealAlice = await fetch(`${base}/media/u/${aliceUid}/thumbs/${aliceImg1}.jpg`, {
+  const ownerStealAlice = await fetch(`${base}/media/lib/${aliceLibId}/thumbs/${aliceImg1}.jpg`, {
     headers: { 'X-API-Token': ownerSessTok },
   });
   assert.equal(ownerStealAlice.status, 403);

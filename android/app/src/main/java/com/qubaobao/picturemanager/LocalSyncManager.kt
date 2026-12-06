@@ -355,18 +355,23 @@ object LocalSyncManager {
             try {
                 val url = Prefs.getServerUrl(appCtx)
                 val tok = Prefs.getApiToken(appCtx)
-                emit(SyncProgress(true, "正在扫描 ${whitelist.size} 个本地目录..."))
+                emit(SyncProgress(true, "正在连接目标图片仓库..."))
+                val targetCheck = ApiClient.checkSyncHashes(url, tok, emptyList())
+                val targetLibId = targetCheck.libraryId
+                val targetLibName = targetCheck.libraryName.ifBlank { "当前仓库" }
+                emit(SyncProgress(true, "正在扫描 ${whitelist.size} 个目录 →「$targetLibName」..."))
                 val entries = queryWhitelistedEntries(appCtx, whitelist)
                 val candidates = mutableListOf<LocalMediaEntry>()
                 for (e in entries) {
-                    if (Prefs.isLocalMediaSynced(appCtx, e.cacheKey())) {
+                    val scopedKey = "$targetLibId|${e.cacheKey()}"
+                    if (Prefs.isLocalMediaSynced(appCtx, scopedKey)) {
                         skipped++
                     } else {
                         candidates.add(e)
                     }
                 }
                 if (candidates.isEmpty()) {
-                    emit(SyncProgress(false, "✅ 已全部同步（共跳过 $skipped 项已传原文件）", 0, skipped, 0))
+                    emit(SyncProgress(false, "✅「$targetLibName」已全部同步（跳过 $skipped 项已传原文件）", 0, skipped, 0))
                     return@execute
                 }
 
@@ -387,19 +392,20 @@ object LocalSyncManager {
                     if (hashed.isEmpty()) continue
 
                     val serverExisting = try {
-                        ApiClient.checkSyncHashes(url, tok, hashed.map { it.second })
+                        ApiClient.checkSyncHashes(url, tok, hashed.map { it.second }, targetLibId).existing
                     } catch (_: Exception) {
                         emptySet()
                     }
 
                     for ((entry, sha) in hashed) {
                         processed++
+                        val scopedKey = "$targetLibId|${entry.cacheKey()}"
                         if (sha.lowercase() in serverExisting) {
-                            Prefs.markLocalMediaSynced(appCtx, entry.cacheKey(), sha)
+                            Prefs.markLocalMediaSynced(appCtx, scopedKey, sha)
                             skipped++
                             continue
                         }
-                        emit(SyncProgress(true, "无损上传中 ($processed/${candidates.size})：${entry.filename.take(18)}", uploaded, skipped, failed))
+                        emit(SyncProgress(true, "无损上传至「$targetLibName」($processed/${candidates.size})：${entry.filename.take(14)}", uploaded, skipped, failed))
                         val res = ApiClient.uploadOriginalStream(
                             ctx = appCtx,
                             serverUrl = url,
@@ -414,22 +420,22 @@ object LocalSyncManager {
                             durationMs = entry.durationMs,
                             takenAtMs = entry.dateTakenMs,
                             sizeBytes = entry.sizeBytes,
+                            libraryId = targetLibId,
                         )
                         if (res.ok) {
-                            Prefs.markLocalMediaSynced(appCtx, entry.cacheKey(), sha)
+                            Prefs.markLocalMediaSynced(appCtx, scopedKey, sha)
                             if (res.deduplicated) {
                                 skipped++
                             } else {
                                 uploaded++
-                                // Generate & upload lightweight ~25KB preview thumbnail right after lossless original
                                 val thumb = generateThumbnailJpeg(appCtx, entry)
                                 if (thumb != null && res.assetId.isNotBlank()) {
-                                    ApiClient.uploadThumbBytes(url, tok, res.assetId, thumb)
+                                    ApiClient.uploadThumbBytes(url, tok, res.assetId, thumb, res.libraryId.ifBlank { targetLibId })
                                 }
                             }
                         } else {
                             failed++
-                            if (res.error.contains("空间") || res.error.contains("401")) {
+                            if (res.error.contains("空间") || res.error.contains("401") || res.error.contains("无权")) {
                                 emit(SyncProgress(false, "⚠️ 同步中止：${res.error}", uploaded, skipped, failed))
                                 return@execute
                             }
@@ -438,9 +444,9 @@ object LocalSyncManager {
                 }
 
                 val summary = if (failed == 0) {
-                    "✅ 同步完成：新增原图/视频 $uploaded 项，跳过重复 $skipped 项"
+                    "✅「$targetLibName」同步完成：新增 $uploaded 项，跳过重复 $skipped 项"
                 } else {
-                    "同步完成：新增 $uploaded 项，跳过 $skipped 项，失败 $failed 项"
+                    "「$targetLibName」同步完成：新增 $uploaded 项，跳过 $skipped 项，失败 $failed 项"
                 }
                 emit(SyncProgress(false, summary, uploaded, skipped, failed))
             } catch (e: Exception) {

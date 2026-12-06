@@ -43,6 +43,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var accountSummaryText: TextView
     private lateinit var accountActionRow: LinearLayout
+    private lateinit var libraryMgrBtn: Button
     private lateinit var localSyncBtn: Button
     private lateinit var syncStatusText: TextView
     private lateinit var serverConfigBox: LinearLayout
@@ -214,16 +215,29 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
+        val repoSyncRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        libraryMgrBtn = Button(this).apply {
+            text = "🗂️ 图片仓库管理"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#4338CA"), Color.parseColor("#3730A3"), Color.parseColor("#818CF8"), 10)
+            setOnClickListener { openLibraryManagerDialog() }
+        }
         localSyncBtn = Button(this).apply {
-            textSize = 13f
+            textSize = 12.5f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             background = clickableBg(Color.parseColor("#0F766E"), Color.parseColor("#115E59"), Color.parseColor("#2DD4BF"), 10)
             setOnClickListener { openLocalSyncDialog() }
         }
-        cfgCard.addView(localSyncBtn, LinearLayout.LayoutParams(
+        repoSyncRow.addView(libraryMgrBtn, LinearLayout.LayoutParams(0, dp(42), 1.05f).apply { rightMargin = dp(6) })
+        repoSyncRow.addView(localSyncBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
+        cfgCard.addView(repoSyncRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(42)
+            LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(4) })
 
         syncStatusText = TextView(this).apply {
@@ -505,13 +519,15 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     currentProfile = prof
                     renderAccountCardUi()
+                    renderSyncButtonUi()
                     val privNote = if (stats.canAccessPrivate && stats.privateActive > 0) "，私密 ${stats.privateActive} 张" else ""
+                    val uploadNote = if (stats.uploadLibraryName.isNotBlank()) " · 上传→「${stats.uploadLibraryName}」" else ""
                     val usedNote = if (stats.usedBytes > 0L && stats.quotaMaxBytes > 0L) {
                         val usedMb = String.format(Locale.US, "%.1fMB", stats.usedBytes / 1048576.0)
                         val maxGb = String.format(Locale.US, "%.0fGB", stats.quotaMaxBytes / 1073741824.0)
-                        " · 原图已用 $usedMb/$maxGb"
+                        " · $usedMb/$maxGb"
                     } else ""
-                    statusText.text = "✅ 图库就绪：${stats.sampleActive} 张$privNote · ${stats.folderCount} 目录$usedNote"
+                    statusText.text = "✅ 已启 ${stats.enabledLibraryCount}/${stats.totalLibraryCount} 仓库 · ${stats.sampleActive} 张$privNote$uploadNote$usedNote"
                     statusText.setTextColor(Color.parseColor("#10B981"))
                 }
             } catch (e: Exception) {
@@ -794,18 +810,346 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderSyncButtonUi() {
+        val prof = currentProfile
+        libraryMgrBtn.text = if (prof != null && prof.totalLibraryCount > 0) {
+            "🗂️ 仓库管理 (${prof.enabledLibraryCount}/${prof.totalLibraryCount})"
+        } else {
+            "🗂️ 图片仓库管理"
+        }
         val wl = Prefs.getSyncFolders(this)
         val autoOn = Prefs.isAutoSyncEnabled(this)
         localSyncBtn.text = if (wl.isEmpty()) {
-            "📤 本地相册无损同步（图 / GIF / 视频）· 未选目录"
+            "📤 本地无损同步"
         } else {
-            val tag = if (autoOn) "自动监听开" else "手动同步"
-            "📤 本地相册无损同步（已选 ${wl.size} 目录 · $tag）"
+            val tag = if (autoOn) "自动" else "手动"
+            "📤 同步(${wl.size}目录·$tag)"
         }
         val lp = LocalSyncManager.lastProgress
         if (lp.running || lp.message != "未同步") {
             renderSyncProgress(lp)
         }
+    }
+
+    private fun openLibraryManagerDialog() {
+        if (!Prefs.isConfigured(this)) {
+            Toast.makeText(this, "请先登录邮箱账号", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        val loading = AlertDialog.Builder(this)
+            .setTitle("🗂️ 正在加载图片仓库...")
+            .setCancelable(false)
+            .show()
+        ioExecutor.execute {
+            try {
+                val libs = ApiClient.fetchLibraries(url, tok)
+                runOnUiThread {
+                    loading.dismiss()
+                    showLibraryListDialog(libs)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    loading.dismiss()
+                    Toast.makeText(this, "加载仓库失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun showLibraryListDialog(initialLibs: List<LibraryInfo>) {
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        val rootBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(8))
+        }
+        val listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        var renderLibsRef: ((List<LibraryInfo>) -> Unit)? = null
+
+        fun refreshDialogWith(newLibs: List<LibraryInfo>) {
+            Prefs.setSelectedFolders(this, emptySet())
+            refreshAccountProfileAsync()
+            renderLibsRef?.invoke(newLibs)
+        }
+
+        fun makeMiniBtn(label: String, bgHex: String, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                background = clickableBg(Color.parseColor(bgHex), Color.parseColor("#1E293B"), 0, 7)
+                setPadding(dp(9), dp(5), dp(9), dp(5))
+                setOnClickListener { onClick() }
+            }
+        }
+
+        fun showCreateLibPopup() {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(18), dp(10), dp(18), dp(4))
+            }
+            val nameEt = buildDialogInput("输入新仓库名称（如：2026新款样品）")
+            nameEt.inputType = InputType.TYPE_CLASS_TEXT
+            val setTargetCb = CheckBox(this).apply {
+                text = "同时设为本地相册默认上传目标"
+                isChecked = true
+            }
+            box.addView(nameEt)
+            box.addView(setTargetCb)
+            AlertDialog.Builder(this)
+                .setTitle("➕ 新建图片仓库")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setPositiveButton("创建") { _, _ ->
+                    val n = nameEt.text.toString().trim()
+                    if (n.isBlank()) {
+                        Toast.makeText(this, "请输入仓库名称", Toast.LENGTH_SHORT).show()
+                        return@setPositiveButton
+                    }
+                    ioExecutor.execute {
+                        try {
+                            val updated = ApiClient.createLibrary(url, tok, n, setTargetCb.isChecked)
+                            runOnUiThread {
+                                Toast.makeText(this, "✅ 已新建仓库「$n」", Toast.LENGTH_SHORT).show()
+                                refreshDialogWith(updated)
+                            }
+                        } catch (e: Exception) {
+                            runOnUiThread { Toast.makeText(this, "创建失败：${e.message}", Toast.LENGTH_LONG).show() }
+                        }
+                    }
+                }
+                .show()
+        }
+
+        fun showSharePopup(lib: LibraryInfo) {
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(18), dp(10), dp(18), dp(4))
+            }
+            val emEt = buildDialogInput("输入对方已注册的邮箱地址")
+            val writeCb = CheckBox(this).apply {
+                text = "允许对方上传 / 删除该仓库中的图片（不勾则为只读）"
+                isChecked = false
+                visibility = if (lib.kind == "custom") View.VISIBLE else View.GONE
+            }
+            box.addView(emEt)
+            box.addView(writeCb)
+
+            if (lib.shares.isNotEmpty()) {
+                box.addView(TextView(this).apply {
+                    text = "当前已分享给（点击可撤销）："
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#64748B"))
+                    setPadding(0, dp(10), 0, dp(4))
+                })
+                for (sh in lib.shares) {
+                    val permLabel = if (sh.permission == "write") "可上传删除" else "只读"
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(4), 0, dp(4))
+                    }
+                    row.addView(TextView(this).apply {
+                        text = "• ${sh.email} ($permLabel)"
+                        textSize = 12.5f
+                    }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    row.addView(makeMiniBtn("撤销", "#DC2626") {
+                        ioExecutor.execute {
+                            try {
+                                val updated = ApiClient.revokeLibraryShare(url, tok, lib.id, sh.userId)
+                                runOnUiThread {
+                                    Toast.makeText(this, "已取消对 ${sh.email} 的分享", Toast.LENGTH_SHORT).show()
+                                    refreshDialogWith(updated)
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread { Toast.makeText(this, "撤销失败：${e.message}", Toast.LENGTH_LONG).show() }
+                            }
+                        }
+                    })
+                    box.addView(row)
+                }
+            }
+
+            AlertDialog.Builder(this)
+                .setTitle("🔗 分享仓库「${lib.name}」")
+                .setView(box)
+                .setNegativeButton("关闭", null)
+                .setPositiveButton("确认分享") { _, _ ->
+                    val targetEmail = emEt.text.toString().trim()
+                    if (targetEmail.isBlank()) return@setPositiveButton
+                    val perm = if (writeCb.isChecked && lib.kind == "custom") "write" else "read"
+                    ioExecutor.execute {
+                        try {
+                            val updated = ApiClient.shareLibrary(url, tok, lib.id, targetEmail, perm)
+                            runOnUiThread {
+                                Toast.makeText(this, "✅ 已分享给 $targetEmail", Toast.LENGTH_LONG).show()
+                                refreshDialogWith(updated)
+                            }
+                        } catch (e: Exception) {
+                            runOnUiThread { Toast.makeText(this, "分享失败：${e.message}", Toast.LENGTH_LONG).show() }
+                        }
+                    }
+                }
+                .show()
+        }
+
+        fun renderLibs(libs: List<LibraryInfo>) {
+            listContainer.removeAllViews()
+            for (lib in libs) {
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundedBg(
+                        if (lib.enabled) Color.parseColor("#131D2E") else Color.parseColor("#111622"),
+                        if (lib.enabled) Color.parseColor("#38BDF8") else Color.parseColor("#334155"),
+                        10
+                    )
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                }
+                val dot = if (lib.enabled) "🟢" else "⚪"
+                val sizeStr = if (lib.usedBytes > 0L) String.format(Locale.US, " · %.1fMB", lib.usedBytes / 1048576.0) else ""
+                val titleTv = TextView(this).apply {
+                    text = "$dot ${lib.name}（${lib.itemCount}项$sizeStr）"
+                    textSize = 14f
+                    setTextColor(if (lib.enabled) Color.WHITE else Color.parseColor("#94A3B8"))
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                }
+                card.addView(titleTv)
+
+                val tags = mutableListOf<String>()
+                tags.add(if (lib.enabled) "已启用" else "已停用(不参与搜索)")
+                if (lib.isUploadTarget) tags.add("📤当前上传目标")
+                if (!lib.isOwner) tags.add("🤝共享自 ${lib.ownerEmail} (${if (lib.permission == "write") "可编辑" else "只读"})")
+                if (lib.isOwner && lib.shares.isNotEmpty()) tags.add("🔗已分享${lib.shares.size}人")
+                if (lib.kind == "legacy_private") tags.add("🔒私密禁止分享")
+                if (lib.kind == "legacy_sample") tags.add("历史只读库")
+                card.addView(TextView(this).apply {
+                    text = tags.joinToString(" · ")
+                    textSize = 11.5f
+                    setTextColor(Color.parseColor("#94A3B8"))
+                    setPadding(0, dp(3), 0, dp(8))
+                })
+
+                val actRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val lpAct = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) }
+
+                // Toggle enable / disable
+                actRow.addView(
+                    makeMiniBtn(
+                        if (lib.enabled) "停用" else "启用",
+                        if (lib.enabled) "#475569" else "#059669"
+                    ) {
+                        ioExecutor.execute {
+                            try {
+                                val updated = ApiClient.updateLibrary(url, tok, lib.id, enabled = !lib.enabled)
+                                runOnUiThread {
+                                    Toast.makeText(this, if (!lib.enabled) "✅ 已启用「${lib.name}」" else "已停用「${lib.name}」", Toast.LENGTH_SHORT).show()
+                                    refreshDialogWith(updated)
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread { Toast.makeText(this, "操作失败：${e.message}", Toast.LENGTH_LONG).show() }
+                            }
+                        }
+                    },
+                    lpAct
+                )
+
+                // Set as upload target
+                if (lib.kind == "custom" && (lib.isOwner || lib.permission == "write") && !lib.isUploadTarget) {
+                    actRow.addView(
+                        makeMiniBtn("设为上传库", "#0284C7") {
+                            ioExecutor.execute {
+                                try {
+                                    val updated = ApiClient.updateLibrary(url, tok, lib.id, setUploadTarget = true)
+                                    runOnUiThread {
+                                        Toast.makeText(this, "✅ 新同步图将上传到「${lib.name}」", Toast.LENGTH_SHORT).show()
+                                        refreshDialogWith(updated)
+                                    }
+                                } catch (e: Exception) {
+                                    runOnUiThread { Toast.makeText(this, "设置失败：${e.message}", Toast.LENGTH_LONG).show() }
+                                }
+                            }
+                        },
+                        lpAct
+                    )
+                }
+
+                // Share (owner + shareable)
+                if (lib.isOwner && lib.shareable) {
+                    actRow.addView(makeMiniBtn("🔗 分享", "#7C3AED") { showSharePopup(lib) }, lpAct)
+                }
+
+                // Delete (owned custom) or Leave (shared)
+                if (lib.kind == "custom" || !lib.isOwner) {
+                    val delLabel = if (lib.isOwner) "🗑 删除" else "退出共享"
+                    actRow.addView(makeMiniBtn(delLabel, "#DC2626") {
+                        val msg = if (lib.isOwner) {
+                            "确定永久删除仓库「${lib.name}」吗？\n其中 ${lib.itemCount} 个已上传的原文件将被彻底清除且不可恢复！"
+                        } else {
+                            "确定从列表中移除共享仓库「${lib.name}」吗？（不会删除对方的原图）"
+                        }
+                        AlertDialog.Builder(this)
+                            .setTitle(if (lib.isOwner) "⚠️ 确认删除图片仓库" else "退出共享仓库")
+                            .setMessage(msg)
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("确定") { _, _ ->
+                                ioExecutor.execute {
+                                    try {
+                                        val updated = ApiClient.deleteOrLeaveLibrary(url, tok, lib.id)
+                                        runOnUiThread {
+                                            Toast.makeText(this, if (lib.isOwner) "已删除仓库「${lib.name}」" else "已退出共享", Toast.LENGTH_SHORT).show()
+                                            refreshDialogWith(updated)
+                                        }
+                                    } catch (e: Exception) {
+                                        runOnUiThread { Toast.makeText(this, "操作失败：${e.message}", Toast.LENGTH_LONG).show() }
+                                    }
+                                }
+                            }
+                            .show()
+                    }, lpAct)
+                }
+
+                card.addView(actRow)
+                listContainer.addView(card, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) })
+            }
+        }
+
+        val addBtn = Button(this).apply {
+            text = "➕ 新建独立图片仓库"
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), Color.parseColor("#38BDF8"), 10)
+            setOnClickListener { showCreateLibPopup() }
+        }
+        rootBox.addView(addBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(42)
+        ).apply { bottomMargin = dp(10) })
+
+        val sv = ScrollView(this).apply { addView(listContainer) }
+        rootBox.addView(sv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(340)
+        ))
+
+        renderLibsRef = ::renderLibs
+        renderLibs(initialLibs)
+        AlertDialog.Builder(this)
+            .setTitle("🗂️ 图片仓库管理")
+            .setView(rootBox)
+            .setPositiveButton("完成", null)
+            .show()
     }
 
     private fun renderSyncProgress(prog: SyncProgress) {
@@ -863,8 +1207,9 @@ class MainActivity : AppCompatActivity() {
             isChecked = Prefs.isWifiOnlySync(this@MainActivity)
             textSize = 13f
         }
+        val uploadTargetName = currentProfile?.uploadLibraryName?.ifBlank { "我的图库" } ?: "当前默认仓库"
         val noteTv = TextView(this).apply {
-            text = "默认 100% 原文件无损上传（支持全格式图片、GIF 动图、视频，单文件 ≤ 100MB，已排除发图临时目录）。勾选要同步的本地文件夹："
+            text = "当前上传目标仓库：「$uploadTargetName」（可在「图片仓库管理」切换）。默认 100% 原文件无损上传（支持全格式图片、GIF 动图、视频，单文件 ≤ 100MB）。勾选要同步的本地文件夹："
             textSize = 12f
             setTextColor(Color.parseColor("#64748B"))
             setPadding(0, dp(6), 0, dp(8))

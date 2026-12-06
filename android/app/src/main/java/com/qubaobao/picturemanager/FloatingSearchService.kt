@@ -340,8 +340,10 @@ class FloatingSearchService : Service() {
     private var intentText: TextView? = null
     private var statusText: TextView? = null
     private var multiBar: LinearLayout? = null
+    private var multiDeleteBtn: Button? = null
     private var multiSaveBtn: Button? = null
     private var multiSendBtn: Button? = null
+    private var multiDeleteConfirmUntilMs: Long = 0L
     private var gridRv: RecyclerView? = null
     private var adapter: ThumbAdapter? = null
 
@@ -1687,6 +1689,38 @@ class FloatingSearchService : Service() {
                 adapter?.notifyDataSetChanged()
             }
         }
+        val delMultiBtn = Button(this).apply {
+            text = "🗑"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(9), 0, dp(9), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), Color.parseColor("#F87171"), 10)
+            setOnClickListener {
+                val deletable = selectedMap.values.filter { it.canDelete && it.libraryId.isNotBlank() }
+                if (deletable.isEmpty()) {
+                    Toast.makeText(this@FloatingSearchService, "所选项目均为只读共享，无法删除", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val now = System.currentTimeMillis()
+                if (now > multiDeleteConfirmUntilMs) {
+                    multiDeleteConfirmUntilMs = now + 3500L
+                    text = "确认删(${deletable.size})?"
+                    background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 10)
+                    Toast.makeText(this@FloatingSearchService, "再次点击「确认删」将永久删除已选 ${deletable.size} 项", Toast.LENGTH_SHORT).show()
+                    mainHandler.postDelayed({
+                        if (System.currentTimeMillis() >= multiDeleteConfirmUntilMs) {
+                            updateMultiBarUi()
+                        }
+                    }, 3600L)
+                } else {
+                    multiDeleteConfirmUntilMs = 0L
+                    deleteSelectedBatch(deletable)
+                }
+            }
+        }
         val saveMultiCurrent = Button(this).apply {
             textSize = 13f
             setTextColor(Color.WHITE)
@@ -1703,10 +1737,12 @@ class FloatingSearchService : Service() {
             background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), Color.parseColor("#7DD3FC"), 10)
             setOnClickListener { shareSelectedBatch() }
         }
+        multiDeleteBtn = delMultiBtn
         multiSaveBtn = saveMultiCurrent
         multiSendBtn = sendMulti
-        bottomBar.addView(clearSelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { rightMargin = dp(6) })
-        bottomBar.addView(saveMultiCurrent, LinearLayout.LayoutParams(0, dp(44), 1.08f).apply { rightMargin = dp(6) })
+        bottomBar.addView(clearSelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { rightMargin = dp(5) })
+        bottomBar.addView(delMultiBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)).apply { rightMargin = dp(5) })
+        bottomBar.addView(saveMultiCurrent, LinearLayout.LayoutParams(0, dp(44), 1.08f).apply { rightMargin = dp(5) })
         bottomBar.addView(sendMulti, LinearLayout.LayoutParams(0, dp(44), 1f))
         multiBar = bottomBar
         sheetCard.addView(bottomBar)
@@ -1805,6 +1841,7 @@ class FloatingSearchService : Service() {
                 intentText = null
                 statusText = null
                 multiBar = null
+                multiDeleteBtn = null
                 multiSaveBtn = null
                 multiSendBtn = null
                 gridRv = null
@@ -2202,9 +2239,47 @@ class FloatingSearchService : Service() {
     private fun updateMultiBarUi() {
         val n = selectedMap.size
         multiBar?.visibility = if (n > 0) View.VISIBLE else View.GONE
+        val hasDeletable = selectedMap.values.any { it.canDelete && it.libraryId.isNotBlank() }
+        multiDeleteBtn?.visibility = if (hasDeletable) View.VISIBLE else View.GONE
+        multiDeleteBtn?.text = "🗑"
+        multiDeleteBtn?.background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), Color.parseColor("#F87171"), 10)
+        multiDeleteConfirmUntilMs = 0L
         val chatTag = shortChatLabel(4)
         multiSaveBtn?.text = if (chatTag.isNotBlank()) "⚡ 发给「$chatTag」($n)" else "⚡ 存给当前聊天($n)"
         multiSendBtn?.text = if (chatTag.isNotBlank()) "📤 转发「$chatTag」($n)" else "📤 转发微信($n)"
+    }
+
+    private fun deleteSelectedBatch(targets: List<PictureItem>) {
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        if (url.isBlank() || tok.isBlank() || targets.isEmpty()) return
+        Toast.makeText(this, "正在删除 ${targets.size} 项...", Toast.LENGTH_SHORT).show()
+        netPool.execute {
+            try {
+                val pairs = targets.map { Pair(it.libraryId, it.id) }
+                val (deletedCount, errMsg) = ApiClient.deleteItemsBatch(url, tok, pairs)
+                mainHandler.post {
+                    val deletedIds = targets.mapTo(HashSet()) { it.id }
+                    if (deletedCount > 0) {
+                        for (id in deletedIds) selectedMap.remove(id)
+                        currentItems = currentItems.filterNot { it.id in deletedIds }
+                        currentTotalMatches = (currentTotalMatches - deletedCount).coerceAtLeast(currentItems.size)
+                        cachedFolders = emptyList()
+                        cachedFoldersScope = ""
+                        updateMultiBarUi()
+                        adapter?.notifyDataSetChanged()
+                        statusText?.text = "取宝宝找图 · ${currentTotalMatches}张"
+                        Toast.makeText(this, "✅ 已删除 $deletedCount 项", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, "删除失败：$errMsg", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    Toast.makeText(this, "删除失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
     }
 
     // ==================== 3. Live Voice Recognition (Auto-Clears Old Query!) ====================
@@ -2350,6 +2425,7 @@ class FloatingSearchService : Service() {
                         notes.isNotBlank() && folderNote.isNotBlank() -> "$folderNote  |  理解：$notes"
                         notes.isNotBlank() -> "理解：$notes"
                         folderNote.isNotBlank() -> "限定范围：$folderNote"
+                        res.total == 0 && query.isBlank() -> "当前已启用仓库暂无图片 · 请在主界面「仓库管理」启用或同步新图"
                         else -> ""
                     }
                 }
@@ -2443,8 +2519,9 @@ class FloatingSearchService : Service() {
     private fun openPreviewModal(startIdx: Int) {
         if (!isRunning || startIdx !in currentItems.indices) return
         closePreviewModal(immediate = true)
-        val previewItems = currentItems.toList()
+        val previewItems = currentItems.toMutableList()
         var idx = startIdx
+        var delConfirmUntilMs = 0L
 
         // Tighter edgeSlop (16dp) so horizontal photo swiping across the middle 92% NEVER triggers edge-back!
         val overlay = BackAwareFrameLayout(this, edgeSlopDp = 16) { closePreviewModal() }.apply {
@@ -2471,15 +2548,30 @@ class FloatingSearchService : Service() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        val deleteBtn = Button(this).apply {
+            text = "🗑 删除"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), Color.parseColor("#F87171"), 8)
+            visibility = View.GONE
+        }
         val closeBtn = Button(this).apply {
             text = "关闭 ✕"
             textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), 0, dp(10), 0)
+            minWidth = 0
+            minimumWidth = 0
             background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), Color.parseColor("#FB923C"), 8)
             setOnClickListener { closePreviewModal() }
         }
-        headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        headerRow.addView(deleteBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { rightMargin = dp(6) })
         headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
         card.addView(headerRow)
 
@@ -2591,6 +2683,10 @@ class FloatingSearchService : Service() {
         fun bindMeta() {
             if (idx !in previewItems.indices) return
             val item = previewItems[idx]
+            delConfirmUntilMs = 0L
+            deleteBtn.visibility = if (item.canDelete && item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
+            deleteBtn.text = "🗑 删除"
+            deleteBtn.background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), Color.parseColor("#F87171"), 8)
             val kindTag = when (item.mediaKind) {
                 "gif" -> "[GIF] "
                 "video" -> "[视频 ${item.formatDuration()}] ".trimEnd() + " "
@@ -2599,6 +2695,7 @@ class FloatingSearchService : Service() {
             titleTv.text = "(${idx + 1}/${previewItems.size}) $kindTag${item.displayTitle()}"
             warnTv.visibility = if (item.isPrivate) View.VISIBLE else View.GONE
             val fmtInfo = listOf(
+                if (item.libraryName.isNotBlank()) "仓库:${item.libraryName}" else "",
                 item.ext.uppercase(),
                 item.formatSize(),
                 if (item.width > 0 && item.height > 0) "${item.width}×${item.height}" else "",
@@ -2622,6 +2719,64 @@ class FloatingSearchService : Service() {
             prevBtn.alpha = if (idx > 0) 1f else 0.45f
             nextBtn.alpha = if (idx < previewItems.size - 1) 1f else 0.45f
             prefetchNeighbors(idx)
+        }
+
+        deleteBtn.setOnClickListener {
+            if (idx !in previewItems.indices) return@setOnClickListener
+            val item = previewItems[idx]
+            if (!item.canDelete || item.libraryId.isBlank()) return@setOnClickListener
+            val now = System.currentTimeMillis()
+            if (now > delConfirmUntilMs) {
+                delConfirmUntilMs = now + 3500L
+                deleteBtn.text = "确认删除?"
+                deleteBtn.background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 8)
+                Toast.makeText(this, "再点一次「确认删除?」立即删除该文件", Toast.LENGTH_SHORT).show()
+                mainHandler.postDelayed({
+                    if (previewContainer === overlay && System.currentTimeMillis() >= delConfirmUntilMs) {
+                        deleteBtn.text = "🗑 删除"
+                        deleteBtn.background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), Color.parseColor("#F87171"), 8)
+                    }
+                }, 3600L)
+            } else {
+                delConfirmUntilMs = 0L
+                deleteBtn.text = "删除中..."
+                val url = Prefs.getServerUrl(this)
+                val tok = Prefs.getApiToken(this)
+                netPool.execute {
+                    try {
+                        ApiClient.deleteSingleItem(url, tok, item.libraryId, item.id)
+                        mainHandler.post {
+                            selectedMap.remove(item.id)
+                            currentItems = currentItems.filterNot { it.id == item.id }
+                            currentTotalMatches = (currentTotalMatches - 1).coerceAtLeast(currentItems.size)
+                            cachedFolders = emptyList()
+                            cachedFoldersScope = ""
+                            updateMultiBarUi()
+                            adapter?.notifyDataSetChanged()
+                            statusText?.text = "取宝宝找图 · ${currentTotalMatches}张"
+                            Toast.makeText(this, "✅ 已删除", Toast.LENGTH_SHORT).show()
+
+                            val rmPos = previewItems.indexOfFirst { it.id == item.id }
+                            if (rmPos >= 0) {
+                                previewItems.removeAt(rmPos)
+                                pagerAdapter.notifyDataSetChanged()
+                            }
+                            if (previewItems.isEmpty()) {
+                                closePreviewModal()
+                            } else {
+                                idx = idx.coerceIn(0, previewItems.size - 1)
+                                pagerRv.scrollToPosition(idx)
+                                bindMeta()
+                            }
+                        }
+                    } catch (e: Exception) {
+                        mainHandler.post {
+                            deleteBtn.text = "🗑 删除"
+                            Toast.makeText(this, "删除失败：${e.message}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
         }
 
         pagerRv.addOnScrollListener(object : RecyclerView.OnScrollListener() {
@@ -2836,7 +2991,7 @@ class FloatingSearchService : Service() {
     // ==================== 6. Adapters (Lossless Image/GIF/Video Preview Pager + 3-Column Thumbnail Grid) ====================
 
     private inner class PreviewPagerAdapter(
-        private val items: List<PictureItem>,
+        private val items: MutableList<PictureItem>,
     ) : RecyclerView.Adapter<PreviewPagerAdapter.PVH>() {
 
         inner class PVH(
