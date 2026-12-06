@@ -361,6 +361,8 @@ class FloatingSearchService : Service() {
     private var canAccessPrivate: Boolean = true
     private var lastCollapseTimeMs: Long = 0L
     private var lastManualQuery: String = ""
+    private var lastQueryChatTitle: String = ""
+    private var currentQueryFromAuto: Boolean = false
     private var searchDebounce: Runnable? = null
     private var suppressWatcherOnce: Boolean = false
     private var isPanelAnimatingOut: Boolean = false
@@ -374,6 +376,7 @@ class FloatingSearchService : Service() {
     private var tempGalleryCleanupRunnable: Runnable? = null
     private var lastAutoQuery: String = ""
     private var lastAutoTimeMs: Long = 0L
+    private var lastAutoChatTitle: String = ""
     private var dismissedAutoQuery: String = ""
     private var dismissedAutoTimeMs: Long = 0L
 
@@ -619,7 +622,10 @@ class FloatingSearchService : Service() {
         }
         lastAutoQuery = ""
         lastAutoTimeMs = 0L
+        lastAutoChatTitle = ""
         lastManualQuery = ""
+        lastQueryChatTitle = ""
+        currentQueryFromAuto = false
         querySettledForVoiceReplace = false
         updateBubbleBadge(0)
         setQueryProgrammatically("", markSettled = false)
@@ -778,6 +784,7 @@ class FloatingSearchService : Service() {
                     }
                     lastAutoQuery = res.suggestedQuery
                     lastAutoTimeMs = now
+                    lastAutoChatTitle = WeChatInputWatcherService.getFreshChatTitle()
                     updateBubbleBadge(res.total)
 
                     if (panelContainer == null && previewContainer == null) {
@@ -1100,7 +1107,12 @@ class FloatingSearchService : Service() {
         }
         if (panelContainer != null) {
             if (!prefillQuery.isNullOrBlank()) {
-                lastManualQuery = prefillQuery
+                currentQueryFromAuto = true
+                if (Prefs.isAutoClearSearchEnabled(this)) {
+                    lastManualQuery = prefillQuery
+                }
+                val chatNow = WeChatInputWatcherService.getFreshChatTitle()
+                if (chatNow.isNotBlank()) lastQueryChatTitle = chatNow
                 setQueryProgrammatically(prefillQuery, markSettled = true)
                 triggerSearchNow()
             }
@@ -1125,19 +1137,69 @@ class FloatingSearchService : Service() {
         checkCapabilitiesAndUpdateAsync(forceUpdateCheck = false)
         netPool.execute { WeChatSender.cleanupExpiredTempGallery(this) }
 
-        if (lastCollapseTimeMs > 0 && System.currentTimeMillis() - lastCollapseTimeMs > PRIVATE_AUTO_RESET_MS) {
+        val now = System.currentTimeMillis()
+        if (lastCollapseTimeMs > 0 && now - lastCollapseTimeMs > PRIVATE_AUTO_RESET_MS) {
             scopeMode = "sample"
         }
 
+        val currentChatTitle = WeChatInputWatcherService.getFreshChatTitle()
+        val autoClearEnabled = Prefs.isAutoClearSearchEnabled(this)
+        val autoClearMs = Prefs.getAutoClearSearchSeconds(this) * 1000L
+
+        if (autoClearEnabled) {
+            val timedOut = lastCollapseTimeMs > 0L && (now - lastCollapseTimeMs) >= autoClearMs
+            val chatSwitched = currentChatTitle.isNotBlank() &&
+                lastQueryChatTitle.isNotBlank() &&
+                currentChatTitle != lastQueryChatTitle
+            if (timedOut || chatSwitched) {
+                lastManualQuery = ""
+                lastQueryChatTitle = ""
+                currentQueryFromAuto = false
+            }
+        } else if (currentQueryFromAuto) {
+            lastManualQuery = ""
+            currentQueryFromAuto = false
+        }
+
+        val autoTtlMs = if (autoClearEnabled) autoClearMs else AUTO_SUGGEST_TTL_MS
+        val autoChatSwitched = autoClearEnabled &&
+            currentChatTitle.isNotBlank() &&
+            lastAutoChatTitle.isNotBlank() &&
+            currentChatTitle != lastAutoChatTitle
+        if (autoChatSwitched || (lastAutoTimeMs > 0L && now - lastAutoTimeMs > autoTtlMs)) {
+            lastAutoQuery = ""
+            lastAutoTimeMs = 0L
+            lastAutoChatTitle = ""
+        }
+
         val initialQuery = when {
-            !prefillQuery.isNullOrBlank() -> prefillQuery
-            lastAutoQuery.isNotBlank() && System.currentTimeMillis() - lastAutoTimeMs <= AUTO_SUGGEST_TTL_MS -> {
+            !prefillQuery.isNullOrBlank() -> {
+                currentQueryFromAuto = true
+                if (autoClearEnabled) {
+                    lastManualQuery = prefillQuery
+                }
+                if (currentChatTitle.isNotBlank()) lastQueryChatTitle = currentChatTitle
+                prefillQuery
+            }
+            lastAutoQuery.isNotBlank() -> {
                 val q = lastAutoQuery
                 lastAutoQuery = ""
                 lastAutoTimeMs = 0L
+                lastAutoChatTitle = ""
+                currentQueryFromAuto = true
+                if (autoClearEnabled) {
+                    lastManualQuery = q
+                }
+                if (currentChatTitle.isNotBlank()) lastQueryChatTitle = currentChatTitle
                 q
             }
-            else -> lastManualQuery
+            else -> {
+                currentQueryFromAuto = false
+                if (lastManualQuery.isNotBlank() && currentChatTitle.isNotBlank()) {
+                    lastQueryChatTitle = currentChatTitle
+                }
+                lastManualQuery
+            }
         }
 
         val dm = resources.displayMetrics
@@ -1525,17 +1587,21 @@ class FloatingSearchService : Service() {
 
                     val cur = s?.toString().orEmpty()
                     clearBtn.visibility = if (cur.isEmpty()) View.GONE else View.VISIBLE
-                    if (cur.isEmpty() && !suppressWatcherOnce) {
-                        if (lastManualQuery.isNotBlank()) {
-                            dismissedAutoQuery = lastManualQuery
-                            dismissedAutoTimeMs = System.currentTimeMillis()
-                        }
-                        lastAutoQuery = ""
-                        lastAutoTimeMs = 0L
-                        querySettledForVoiceReplace = false
-                    }
-                    lastManualQuery = cur.trim()
                     if (!suppressWatcherOnce) {
+                        if (cur.isEmpty()) {
+                            if (lastManualQuery.isNotBlank()) {
+                                dismissedAutoQuery = lastManualQuery
+                                dismissedAutoTimeMs = System.currentTimeMillis()
+                            }
+                            lastAutoQuery = ""
+                            lastAutoTimeMs = 0L
+                            lastAutoChatTitle = ""
+                            querySettledForVoiceReplace = false
+                        }
+                        currentQueryFromAuto = false
+                        lastManualQuery = cur.trim()
+                        val chatNow = WeChatInputWatcherService.getFreshChatTitle()
+                        if (chatNow.isNotBlank()) lastQueryChatTitle = chatNow
                         scheduleSearch()
                     }
                 }
@@ -1596,7 +1662,10 @@ class FloatingSearchService : Service() {
                 background = clickableBg(Color.parseColor("#1E3A5F"), Color.parseColor("#0284C7"), Color.parseColor("#38BDF8"), 16)
                 setPadding(dp(12), dp(5), dp(12), dp(5))
                 setOnClickListener {
+                    currentQueryFromAuto = false
                     lastManualQuery = kw
+                    val chatNow = WeChatInputWatcherService.getFreshChatTitle()
+                    if (chatNow.isNotBlank()) lastQueryChatTitle = chatNow
                     setQueryProgrammatically(kw, markSettled = true)
                     triggerSearchNow()
                 }
@@ -1804,6 +1873,8 @@ class FloatingSearchService : Service() {
         closeFolderPicker()
         closePreviewModal(immediate = true)
         lastCollapseTimeMs = System.currentTimeMillis()
+        val chatAtClose = WeChatInputWatcherService.getFreshChatTitle()
+        if (chatAtClose.isNotBlank()) lastQueryChatTitle = chatAtClose
 
         val container = panelContainer
         val sheet = panelSheet
@@ -2346,7 +2417,10 @@ class FloatingSearchService : Service() {
                     searchInput?.hint = "说话或输入车型（如：库里南前杠、大鸡63）"
                     val spoken = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim().orEmpty()
                     if (spoken.isNotEmpty()) {
+                        currentQueryFromAuto = false
                         lastManualQuery = spoken
+                        val chatNow = WeChatInputWatcherService.getFreshChatTitle()
+                        if (chatNow.isNotBlank()) lastQueryChatTitle = chatNow
                         setQueryProgrammatically(spoken, markSettled = true)
                         triggerSearchNow()
                     }

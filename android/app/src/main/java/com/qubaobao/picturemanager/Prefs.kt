@@ -19,7 +19,13 @@ object Prefs {
     private const val KEY_SYNC_VIDEO = "sync_video_enabled"
     private const val KEY_SYNC_IMAGE_FORMATS = "sync_image_formats"
     private const val KEY_GALLERY_GRID_COLS = "gallery_grid_cols"
+    private const val KEY_AUTO_CLEAR_SEARCH_ENABLED = "auto_clear_search_enabled"
+    private const val KEY_AUTO_CLEAR_SEARCH_SECONDS = "auto_clear_search_seconds"
     private const val SYNC_CACHE_PREFS = "qubaobao_sync_cache"
+
+    const val DEFAULT_AUTO_CLEAR_SEARCH_SECONDS = 10
+    const val MIN_AUTO_CLEAR_SEARCH_SECONDS = 1
+    const val MAX_AUTO_CLEAR_SEARCH_SECONDS = 3600
 
     val ALL_IMAGE_FORMATS: List<String> = listOf("jpg", "png", "webp", "heic", "bmp", "avif")
 
@@ -191,6 +197,34 @@ object Prefs {
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_GALLERY_GRID_COLS, cols.coerceIn(2, 5))
+            .apply()
+    }
+
+    fun isAutoClearSearchEnabled(ctx: Context): Boolean {
+        return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_CLEAR_SEARCH_ENABLED, true)
+    }
+
+    fun setAutoClearSearchEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_CLEAR_SEARCH_ENABLED, enabled)
+            .apply()
+    }
+
+    fun getAutoClearSearchSeconds(ctx: Context): Int {
+        return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_AUTO_CLEAR_SEARCH_SECONDS, DEFAULT_AUTO_CLEAR_SEARCH_SECONDS)
+            .coerceIn(MIN_AUTO_CLEAR_SEARCH_SECONDS, MAX_AUTO_CLEAR_SEARCH_SECONDS)
+    }
+
+    fun setAutoClearSearchSeconds(ctx: Context, seconds: Int) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(
+                KEY_AUTO_CLEAR_SEARCH_SECONDS,
+                seconds.coerceIn(MIN_AUTO_CLEAR_SEARCH_SECONDS, MAX_AUTO_CLEAR_SEARCH_SECONDS)
+            )
             .apply()
     }
 

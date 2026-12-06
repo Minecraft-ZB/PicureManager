@@ -22,6 +22,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -485,6 +486,236 @@ class MainActivity : AppCompatActivity() {
         }
         cfgCard.addView(statusText)
         settingsRoot.addView(cfgCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) })
+
+        // Floating Search Auto-Clear Settings Card
+        val autoClearCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        autoClearCard.addView(TextView(this).apply {
+            text = "悬浮搜图与自动清空"
+            textSize = 15f
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(4))
+        })
+
+        val autoClearTimeoutBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = if (Prefs.isAutoClearSearchEnabled(this@MainActivity)) View.VISIBLE else View.GONE
+        }
+        val autoClearValueBadge = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val presetChipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        fun formatAutoClearSec(sec: Int): String {
+            return if (sec >= 60 && sec % 60 == 0) "${sec / 60} 分钟（${sec} 秒）" else "$sec 秒"
+        }
+
+        val presets = listOf(
+            Pair(5, "5秒"),
+            Pair(10, "10秒"),
+            Pair(30, "30秒"),
+            Pair(60, "60秒"),
+            Pair(180, "3分钟"),
+        )
+        val presetValues = presets.map { it.first }.toSet()
+
+        var renderAutoClearUi: () -> Unit = {}
+
+        fun openCustomAutoClearDialog() {
+            val curSec = Prefs.getAutoClearSearchSeconds(this@MainActivity)
+            val card = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = UiKit.roundedBg(this@MainActivity, Color.parseColor("#131926"), Color.parseColor("#38BDF8"), 16)
+                setPadding(dp(18), dp(18), dp(18), dp(16))
+            }
+            card.addView(TextView(this@MainActivity).apply {
+                text = "⏱️ 自定义自动清空时长"
+                textSize = 16.5f
+                setTextColor(Color.parseColor("#F8FAFC"))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            card.addView(TextView(this@MainActivity).apply {
+                text = "收起悬浮搜图面板（含发图后）超过该时长，再次点开时自动清空搜索框（支持 ${Prefs.MIN_AUTO_CLEAR_SEARCH_SECONDS}~${Prefs.MAX_AUTO_CLEAR_SEARCH_SECONDS} 秒）"
+                textSize = 12.5f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setLineSpacing(dp(3).toFloat(), 1.0f)
+                setPadding(0, dp(6), 0, dp(12))
+            })
+            val inputRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val secInput = UiKit.createDarkInput(this@MainActivity, "输入秒数，如 10", curSec.toString()).apply {
+                inputType = InputType.TYPE_CLASS_NUMBER
+                setSelection(text?.length ?: 0)
+            }
+            inputRow.addView(secInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(8)
+            })
+            inputRow.addView(TextView(this@MainActivity).apply {
+                text = "秒"
+                textSize = 14.5f
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            card.addView(inputRow, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(16) })
+
+            val btnRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
+            var dlgRef: AlertDialog? = null
+            val cancelBtn = UiKit.createButton(
+                this@MainActivity, "取消", "#1E293B", "#334155", "#475569", "#E2E8F0", 10
+            ) {
+                dlgRef?.dismiss()
+            }
+            val saveBtn = UiKit.createButton(
+                this@MainActivity, "✅ 保存", "#0284C7", "#0369A1", "#7DD3FC", "#FFFFFF", 10
+            ) {
+                val parsed = secInput.text?.toString()?.trim()?.toIntOrNull()
+                if (parsed == null || parsed < Prefs.MIN_AUTO_CLEAR_SEARCH_SECONDS || parsed > Prefs.MAX_AUTO_CLEAR_SEARCH_SECONDS) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "请输入 ${Prefs.MIN_AUTO_CLEAR_SEARCH_SECONDS} 到 ${Prefs.MAX_AUTO_CLEAR_SEARCH_SECONDS} 之间的整数秒数",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@createButton
+                }
+                Prefs.setAutoClearSearchSeconds(this@MainActivity, parsed)
+                renderAutoClearUi()
+                Toast.makeText(this@MainActivity, "已设置收起 ${formatAutoClearSec(parsed)} 后自动清空", Toast.LENGTH_SHORT).show()
+                dlgRef?.dismiss()
+            }
+            btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(8) })
+            btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(42), 1.2f))
+            card.addView(btnRow)
+            dlgRef = UiKit.showDarkCardDialog(this@MainActivity, card)
+            secInput.post {
+                secInput.requestFocus()
+                try {
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                    imm.showSoftInput(secInput, InputMethodManager.SHOW_IMPLICIT)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        renderAutoClearUi = {
+            val enabled = Prefs.isAutoClearSearchEnabled(this@MainActivity)
+            val curSec = Prefs.getAutoClearSearchSeconds(this@MainActivity)
+            autoClearTimeoutBox.visibility = if (enabled) View.VISIBLE else View.GONE
+            autoClearValueBadge.text = "当前：${formatAutoClearSec(curSec)}"
+            presetChipRow.removeAllViews()
+
+            for ((sec, label) in presets) {
+                val active = curSec == sec
+                val chip = TextView(this@MainActivity).apply {
+                    text = label
+                    textSize = 12.5f
+                    setTextColor(if (active) Color.WHITE else Color.parseColor("#CBD5E1"))
+                    setTypeface(typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                    setPadding(dp(12), dp(7), dp(12), dp(7))
+                    background = clickableBg(
+                        if (active) Color.parseColor("#0284C7") else Color.parseColor("#1E293B"),
+                        Color.parseColor("#0369A1"),
+                        if (active) Color.parseColor("#7DD3FC") else Color.parseColor("#334155"),
+                        16
+                    )
+                    setOnClickListener {
+                        Prefs.setAutoClearSearchSeconds(this@MainActivity, sec)
+                        renderAutoClearUi()
+                        Toast.makeText(this@MainActivity, "已设置收起 $label 后自动清空", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                presetChipRow.addView(chip, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(7) })
+            }
+
+            val isCustomActive = curSec !in presetValues
+            val customChip = TextView(this@MainActivity).apply {
+                text = if (isCustomActive) "自定义(${curSec}秒)" else "自定义…"
+                textSize = 12.5f
+                setTextColor(if (isCustomActive) Color.WHITE else Color.parseColor("#7DD3FC"))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(12), dp(7), dp(12), dp(7))
+                background = clickableBg(
+                    if (isCustomActive) Color.parseColor("#0F766E") else Color.parseColor("#172554"),
+                    Color.parseColor("#1D4ED8"),
+                    if (isCustomActive) Color.parseColor("#5EEAD4") else Color.parseColor("#38BDF8"),
+                    16
+                )
+                setOnClickListener { openCustomAutoClearDialog() }
+            }
+            presetChipRow.addView(customChip, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+        }
+
+        val (autoClearSwitchRow, _) = UiKit.createSwitchRow(
+            ctx = this,
+            title = "自动清空悬浮搜索框",
+            subtitle = "收起面板（含发图后）超时，或切换微信聊天对象时自动清空",
+            checked = Prefs.isAutoClearSearchEnabled(this),
+            accentColor = Color.parseColor("#0EA5E9"),
+        ) { enabled ->
+            Prefs.setAutoClearSearchEnabled(this@MainActivity, enabled)
+            renderAutoClearUi()
+            val sec = Prefs.getAutoClearSearchSeconds(this@MainActivity)
+            Toast.makeText(
+                this@MainActivity,
+                if (enabled) "已开启：收起 ${formatAutoClearSec(sec)} 后或换聊天对象自动清空" else "已关闭自动清空：搜索词将保持直到手动清空",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        autoClearCard.addView(autoClearSwitchRow)
+
+        autoClearTimeoutBox.addView(UiKit.createHairlineDivider(this), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
+        ).apply { topMargin = dp(2); bottomMargin = dp(10) })
+        val durHdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), dp(8))
+        }
+        durHdr.addView(TextView(this).apply {
+            text = "收起后保留时长"
+            textSize = 13f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        durHdr.addView(autoClearValueBadge)
+        autoClearTimeoutBox.addView(durHdr)
+
+        val presetScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(presetChipRow)
+        }
+        autoClearTimeoutBox.addView(presetScroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        autoClearTimeoutBox.addView(TextView(this).apply {
+            text = "提示：微信边打字带进的联想词不会永久粘住；超设定时长或切聊天对象自动变空框。"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#64748B"))
+            setPadding(dp(2), dp(8), dp(2), 0)
+        })
+        autoClearCard.addView(autoClearTimeoutBox)
+        renderAutoClearUi()
+
+        settingsRoot.addView(autoClearCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(14) })
 
