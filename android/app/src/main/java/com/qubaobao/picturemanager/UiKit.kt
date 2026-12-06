@@ -204,7 +204,9 @@ object UiKit {
                 setPadding(0, dp(ctx, 2), 0, 0)
             })
         }
-        val sw = AppleSwitchView(ctx, initialChecked = checked, onColor = accentColor)
+        val sw = AppleSwitchView(ctx, initialChecked = checked, onColor = accentColor).apply {
+            contentDescription = title
+        }
         sw.onCheckedChanged = { onToggle(it) }
         row.setOnClickListener { sw.toggle(notifyListener = true) }
         row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {

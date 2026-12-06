@@ -778,7 +778,10 @@ class MainActivity : AppCompatActivity() {
 
         localSyncBtn = UiKit.createButton(
             this, "📤 本地相册无损同步", "#0D7A5F", "#0A614B", "#30D158", "#FFFFFF", 13
-        ) { openLocalSyncDialog() }
+        ) { openLocalSyncDialog() }.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
         toolsCard.addView(localSyncBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
         ).apply { bottomMargin = dp(10) })
@@ -790,15 +793,21 @@ class MainActivity : AppCompatActivity() {
 
         trashBtn = UiKit.createButton(
             this, "🗑️ 回收站（保留 30 天）", "#222531", "#2D3140", "#35394A", "#F2F2F7", 13
-        ) { openTrashDialog() }
+        ) { openTrashDialog() }.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
         toolsCard.addView(trashBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
         ).apply { bottomMargin = dp(10) })
 
         val curVerName = AppUpdater.getCurrentVersionName(this)
         checkUpdateBtn = UiKit.createButton(
-            this, "🔄 检查应用内更新（v$curVerName）", "#222531", "#2D3140", "#35394A", "#D1D1D6", 13
-        ) { checkForUpdates(silent = false) }
+            this, "🔄 检查更新（v$curVerName）", "#222531", "#2D3140", "#35394A", "#D1D1D6", 13
+        ) { checkForUpdates(silent = false) }.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
         toolsCard.addView(checkUpdateBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(45)))
         settingsRoot.addView(toolsCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -1523,7 +1532,7 @@ class MainActivity : AppCompatActivity() {
             if (data.items.isEmpty()) {
                 topActions.visibility = View.GONE
                 listBox.addView(TextView(this).apply {
-                    text = "✨ 回收站是空的\n\n删除的图片、GIF 或视频会先保留 ${data.retentionDays} 天，随时可原样恢复。"
+                    text = "✨ 回收站是空的\n\n删除的图片、GIF 或视频会先保留 ${data.retentionDays} 天，\n期间随时可一键原样恢复"
                     textSize = 13.5f
                     setTextColor(UiKit.Colors.TEXT_SECONDARY)
                     setLineSpacing(dp(4).toFloat(), 1.0f)
@@ -2001,7 +2010,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     } else {
                         updateBannerBtn.visibility = android.view.View.GONE
-                        checkUpdateBtn.text = "✅ 已是最新版本（v$curName）· 点此重新检查"
+                        checkUpdateBtn.text = "✅ 已是最新（v$curName）· 重新检查"
                         if (!silent) {
                             Toast.makeText(this, "当前 v$curName 已经是最新版本", Toast.LENGTH_SHORT).show()
                         }
@@ -2009,7 +2018,7 @@ class MainActivity : AppCompatActivity() {
                 }
             } catch (e: Exception) {
                 runOnUiThread {
-                    checkUpdateBtn.text = "🔄 检查应用内自动更新（当前 v$curName）"
+                    checkUpdateBtn.text = "🔄 检查更新（v$curName）"
                     if (!silent) {
                         Toast.makeText(this, "检查更新失败：${e.message}", Toast.LENGTH_SHORT).show()
                     }

@@ -1464,10 +1464,14 @@ class GalleryTabController(
         val closeBtn = TextView(activity).apply {
             text = "‹ 返回"
             textSize = 15f
-            setTextColor(Color.WHITE)
+            setTextColor(UiKit.Colors.BLUE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(dp(10), dp(8), dp(12), dp(8))
-            setOnClickListener { closeViewer() }
+            UiKit.attachSpringPress(this, 0.92f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                closeViewer()
+            }
         }
         viewerTitleTv = TextView(activity).apply {
             textSize = 14f

@@ -284,7 +284,7 @@ object SyncCenterDialog {
         val (masterRow, masterSw) = UiKit.createSwitchRow(
             ctx = ctx,
             title = "启用媒体类型筛选",
-            subtitle = "关闭即暂停同步；开启后可在下方按图片 / GIF / 视频独立控制",
+            subtitle = "关闭将暂停同步；开启后按图片、GIF 与视频独立控制",
             checked = anyTypeInitially,
             accentColor = UiKit.Colors.BLUE,
         ) { checked ->
@@ -413,7 +413,7 @@ object SyncCenterDialog {
         val (vidSwitchRow, vidSw) = UiKit.createSwitchRow(
             ctx = ctx,
             title = "🎬 视频文件",
-            subtitle = "原画无损同步（单文件 ≤ 100MB），可细选格式",
+            subtitle = "原画无损同步（≤ 100MB），可按格式细选",
             checked = allowVideo,
             accentColor = UiKit.Colors.ORANGE,
             isChild = true,
