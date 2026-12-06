@@ -515,7 +515,10 @@ class GeminiWebCdpSession:
             f"""(() => {{
                 const wanted = {json.dumps(wanted)};
                 const sels = '[data-test-id^="bard-mode-option-"], gem-menu-item, [role="menuitemradio"], [role="menuitem"]';
-                const items = Array.from(document.querySelectorAll(sels)).filter(el => el.offsetParent !== null);
+                const items = Array.from(document.querySelectorAll(sels)).filter(el => {{
+                    const r = el.getBoundingClientRect();
+                    return r.width > 10 && r.height > 10;
+                }});
                 for (const w of wanted) {{
                     const hit = items.find(el => (el.innerText || '').toLowerCase().includes(w));
                     if (hit) {{
