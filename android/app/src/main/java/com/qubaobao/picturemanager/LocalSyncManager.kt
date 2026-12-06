@@ -107,6 +107,10 @@ object LocalSyncManager {
         private set
 
     @Volatile
+    var cachedFolders: List<LocalFolderSummary>? = null
+        private set
+
+    @Volatile
     var progressListener: ((SyncProgress) -> Unit)? = null
 
     fun formatBytes(bytes: Long): String {
@@ -150,16 +154,34 @@ object LocalSyncManager {
         }
     }
 
+    private fun resolveNormalizedVideoExt(filename: String, mimeType: String): String {
+        val lowerName = filename.lowercase(Locale.US)
+        val rawExt = lowerName.substringAfterLast('.', "")
+        val mime = mimeType.lowercase(Locale.US).substringBefore(';').trim()
+        return when {
+            rawExt == "mp4" || rawExt == "m4v" || rawExt == "3gp" || mime == "video/mp4" || mime == "video/x-m4v" || mime == "video/3gpp" -> "mp4"
+            rawExt == "mov" || mime == "video/quicktime" -> "mov"
+            rawExt == "mkv" || mime == "video/x-matroska" -> "mkv"
+            rawExt == "webm" || mime == "video/webm" -> "webm"
+            else -> rawExt
+        }
+    }
+
     private fun matchesUserFormatFilter(
         allowImages: Boolean,
         allowGif: Boolean,
         allowVideo: Boolean,
         allowedImgExts: Set<String>,
+        allowedVideoExts: Set<String>,
         filename: String,
         mimeType: String,
         isVideo: Boolean,
     ): Boolean {
-        if (isVideo) return allowVideo
+        if (isVideo) {
+            if (!allowVideo || allowedVideoExts.isEmpty()) return false
+            val vExt = resolveNormalizedVideoExt(filename, mimeType)
+            return vExt in allowedVideoExts
+        }
         val ext = resolveNormalizedImageExt(filename, mimeType)
         if (ext == "gif") return allowGif
         if (!allowImages) return false
@@ -256,7 +278,7 @@ object LocalSyncManager {
         scanCollection(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, isVideo = false)
         scanCollection(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, isVideo = true)
 
-        return acc.entries.map { (name, counts) ->
+        val result = acc.entries.map { (name, counts) ->
             LocalFolderSummary(
                 name = name,
                 imageCount = counts[0],
@@ -265,6 +287,8 @@ object LocalSyncManager {
                 totalBytes = bytesMap[name] ?: 0L,
             )
         }.sortedByDescending { it.totalCount }
+        cachedFolders = result
+        return result
     }
 
     private fun queryWhitelistedEntries(ctx: Context, whitelist: Set<String>): List<LocalMediaEntry> {
@@ -273,10 +297,11 @@ object LocalSyncManager {
         val allowGif = Prefs.isSyncGifEnabled(ctx)
         val allowVideo = Prefs.isSyncVideoEnabled(ctx)
         val allowedImgExts = Prefs.getSyncImageFormats(ctx)
+        val allowedVideoExts = Prefs.getSyncVideoFormats(ctx)
         val out = mutableListOf<LocalMediaEntry>()
 
         fun queryOne(collection: Uri, isVideo: Boolean) {
-            if (isVideo && !allowVideo) return
+            if (isVideo && (!allowVideo || allowedVideoExts.isEmpty())) return
             if (!isVideo && !allowImages && !allowGif) return
             val proj = mutableListOf(
                 MediaStore.MediaColumns._ID,
@@ -323,7 +348,7 @@ object LocalSyncManager {
                         val uri = ContentUris.withAppendedId(collection, rowId)
                         val name = if (nCol >= 0) c.getString(nCol).orEmpty().ifBlank { "media_$rowId" } else "media_$rowId"
                         val mime = if (mCol >= 0) c.getString(mCol).orEmpty() else ""
-                        if (!matchesUserFormatFilter(allowImages, allowGif, allowVideo, allowedImgExts, name, mime, isVideo)) {
+                        if (!matchesUserFormatFilter(allowImages, allowGif, allowVideo, allowedImgExts, allowedVideoExts, name, mime, isVideo)) {
                             continue
                         }
                         val dmSec = if (dmCol >= 0) c.getLong(dmCol) else 0L

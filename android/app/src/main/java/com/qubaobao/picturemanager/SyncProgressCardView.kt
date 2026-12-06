@@ -34,7 +34,7 @@ class SyncProgressCardView(
 
     init {
         orientation = LinearLayout.VERTICAL
-        background = UiKit.roundedBg(ctx, Color.parseColor("#0F172A"), Color.parseColor("#1E3A5F"), 14)
+        background = UiKit.roundedBg(ctx, UiKit.Colors.SURFACE_CARD, UiKit.Colors.STROKE_SUBTLE, 16)
         setPadding(UiKit.dp(ctx, 14), UiKit.dp(ctx, 12), UiKit.dp(ctx, 14), UiKit.dp(ctx, 12))
         visibility = View.GONE
 
@@ -45,32 +45,36 @@ class SyncProgressCardView(
         }
         titleTv = TextView(ctx).apply {
             textSize = 13.5f
-            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         percentTv = TextView(ctx).apply {
             textSize = 14f
-            setTextColor(Color.parseColor("#38BDF8"))
+            setTextColor(UiKit.Colors.BLUE)
             setTypeface(typeface, Typeface.BOLD)
             setPadding(UiKit.dp(ctx, 8), 0, UiKit.dp(ctx, 6), 0)
         }
         stopBtn = TextView(ctx).apply {
-            text = "⏹ 停止"
+            text = "停止"
             textSize = 11.5f
-            setTextColor(Color.parseColor("#FCA5A5"))
+            setTextColor(Color.WHITE)
             setTypeface(typeface, Typeface.BOLD)
             setPadding(UiKit.dp(ctx, 10), UiKit.dp(ctx, 4), UiKit.dp(ctx, 10), UiKit.dp(ctx, 4))
             background = UiKit.clickableBg(
                 ctx,
-                Color.parseColor("#7F1D1D"),
-                Color.parseColor("#991B1B"),
-                Color.parseColor("#EF4444"),
+                UiKit.Colors.RED,
+                UiKit.Colors.RED_PRESSED,
+                0,
                 12
             )
             visibility = View.GONE
-            setOnClickListener { onCancelClick() }
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                onCancelClick()
+            }
         }
         topRow.addView(titleTv, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         topRow.addView(percentTv)
@@ -81,10 +85,10 @@ class SyncProgressCardView(
         progressBar = ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 0
-            progressTintList = ColorStateList.valueOf(Color.parseColor("#38BDF8"))
-            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#1E293B"))
+            progressTintList = ColorStateList.valueOf(UiKit.Colors.BLUE)
+            progressBackgroundTintList = ColorStateList.valueOf(UiKit.Colors.SEPARATOR)
         }
-        addView(progressBar, LayoutParams(LayoutParams.MATCH_PARENT, UiKit.dp(ctx, 8)).apply {
+        addView(progressBar, LayoutParams(LayoutParams.MATCH_PARENT, UiKit.dp(ctx, 7)).apply {
             topMargin = UiKit.dp(ctx, 8)
             bottomMargin = UiKit.dp(ctx, 10)
         })
@@ -98,13 +102,13 @@ class SyncProgressCardView(
             val box = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                background = UiKit.roundedBg(ctx, Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 10)
+                background = UiKit.roundedBg(ctx, UiKit.Colors.SURFACE_INSET, UiKit.Colors.SEPARATOR, 11)
                 setPadding(UiKit.dp(ctx, 6), UiKit.dp(ctx, 7), UiKit.dp(ctx, 6), UiKit.dp(ctx, 7))
             }
             val valTv = TextView(ctx).apply {
                 text = "-"
                 textSize = 12.5f
-                setTextColor(Color.parseColor("#F1F5F9"))
+                setTextColor(UiKit.Colors.TEXT_PRIMARY)
                 setTypeface(typeface, Typeface.BOLD)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -113,7 +117,7 @@ class SyncProgressCardView(
             val lblTv = TextView(ctx).apply {
                 text = label
                 textSize = 10.5f
-                setTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(UiKit.Colors.TEXT_SECONDARY)
                 setPadding(0, UiKit.dp(ctx, 2), 0, 0)
                 maxLines = 1
                 gravity = Gravity.CENTER
@@ -162,14 +166,13 @@ class SyncProgressCardView(
         }
         visibility = View.VISIBLE
 
-        val accentHex = when {
-            prog.running -> "#38BDF8"
-            prog.phase == "done" -> "#10B981"
-            prog.phase == "error" || prog.phase == "cancelled" -> "#F59E0B"
-            else -> "#38BDF8"
+        val accentColor = when {
+            prog.running -> UiKit.Colors.BLUE
+            prog.phase == "done" -> UiKit.Colors.GREEN
+            prog.phase == "error" || prog.phase == "cancelled" -> UiKit.Colors.ORANGE
+            else -> UiKit.Colors.BLUE
         }
-        val accentColor = Color.parseColor(accentHex)
-        background = UiKit.roundedBg(context, Color.parseColor("#0F172A"), accentColor, 14)
+        background = UiKit.roundedBg(context, UiKit.Colors.SURFACE_CARD, accentColor, 16)
 
         val libLabel = if (prog.targetLibName.isNotBlank()) "「${prog.targetLibName}」" else "云端图库"
         titleTv.text = when {

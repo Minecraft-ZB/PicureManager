@@ -5,6 +5,7 @@ import android.app.AppOpsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
@@ -15,6 +16,7 @@ import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import android.text.InputType
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -24,6 +26,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -50,21 +53,29 @@ class MainActivity : AppCompatActivity() {
     private lateinit var homeGalleryCardSub: TextView
     private lateinit var accountSummaryText: TextView
     private lateinit var accountActionRow: LinearLayout
-    private lateinit var localSyncBtn: Button
-    private lateinit var trashBtn: Button
+    private lateinit var localSyncBtn: TextView
+    private lateinit var trashBtn: TextView
     private lateinit var settingsSyncProgressCard: SyncProgressCardView
     private lateinit var homeSyncProgressCard: SyncProgressCardView
+    private data class PermRowHolder(
+        val row: LinearLayout,
+        val badge: TextView,
+        val title: TextView,
+        val sub: TextView,
+        val divider: View? = null,
+    )
+
     private lateinit var rootShell: LinearLayout
     private lateinit var serverConfigBox: LinearLayout
     private lateinit var toggleServerCfgBtn: TextView
-    private lateinit var overlayBtn: Button
-    private lateinit var micBtn: Button
-    private lateinit var watcherBtn: Button
-    private lateinit var bgPopupBtn: Button
-    private lateinit var keepAliveBtn: Button
-    private lateinit var toggleServiceBtn: Button
-    private lateinit var updateBannerBtn: Button
-    private lateinit var checkUpdateBtn: Button
+    private lateinit var overlayRow: PermRowHolder
+    private lateinit var micRow: PermRowHolder
+    private lateinit var watcherRow: PermRowHolder
+    private lateinit var bgPopupRow: PermRowHolder
+    private lateinit var keepAliveRow: PermRowHolder
+    private lateinit var toggleServiceBtn: TextView
+    private lateinit var updateBannerBtn: TextView
+    private lateinit var checkUpdateBtn: TextView
     private lateinit var homeTabView: ScrollView
     private lateinit var galleryController: GalleryTabController
     private lateinit var settingsTabView: ScrollView
@@ -78,8 +89,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.statusBarColor = Color.parseColor("#0A0E14")
-        window.navigationBarColor = Color.parseColor("#0F1623")
+        window.statusBarColor = UiKit.Colors.BG_CANVAS
+        window.navigationBarColor = Color.parseColor("#14161D")
         buildUi()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -190,10 +201,74 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun createPermRow(onClick: () -> Unit): PermRowHolder {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(11), dp(2), dp(11))
+            UiKit.attachSpringPress(this, 0.985f, 0.92f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                onClick()
+            }
+        }
+        val badge = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        val textCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val titleTv = TextView(this).apply {
+            textSize = 14.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val subTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(0, dp(2), 0, 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        textCol.addView(titleTv)
+        textCol.addView(subTv)
+        val chevron = TextView(this).apply {
+            text = "›"
+            textSize = 20f
+            setTextColor(UiKit.Colors.TEXT_TERTIARY)
+            setPadding(dp(8), 0, dp(2), 0)
+        }
+        row.addView(badge, LinearLayout.LayoutParams(dp(28), dp(28)).apply { rightMargin = dp(12) })
+        row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(chevron)
+        return PermRowHolder(row, badge, titleTv, subTv)
+    }
+
+    private fun bindPermRow(
+        holder: PermRowHolder,
+        status: Int, // 1 = ok (green), 0 = warn (orange), -1 = optional/info (blue)
+        title: String,
+        subtitle: String,
+    ) {
+        holder.title.text = title
+        holder.sub.text = subtitle
+        val (symbol, bgColor, subColor) = when (status) {
+            1 -> Triple("✓", UiKit.Colors.GREEN, UiKit.Colors.TEXT_SECONDARY)
+            0 -> Triple("!", UiKit.Colors.ORANGE, UiKit.Colors.ORANGE)
+            else -> Triple("•", UiKit.Colors.BLUE, UiKit.Colors.TEAL)
+        }
+        holder.badge.text = symbol
+        holder.badge.background = UiKit.roundedBg(this, bgColor, 0, 14)
+        holder.sub.setTextColor(subColor)
+    }
+
     private fun buildUi() {
         val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0A0E14"))
+            setBackgroundColor(UiKit.Colors.BG_CANVAS)
             isFocusable = true
             isFocusableInTouchMode = true
             descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
@@ -202,37 +277,42 @@ class MainActivity : AppCompatActivity() {
 
         val tabContainer = FrameLayout(this)
 
-        // ==================== TAB 0: 🏠 首页（悬浮球 + 权限状态 + 图库速览） ====================
+        // ==================== TAB 0: 🏠 首页（Apple Cupertino 极简风） ====================
         homeTabView = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0A0E14"))
+            setBackgroundColor(UiKit.Colors.BG_CANVAS)
+            isVerticalScrollBarEnabled = false
         }
         val homeRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(22), dp(18), dp(24))
+            setPadding(dp(18), dp(22), dp(18), dp(26))
         }
 
         homeRoot.addView(TextView(this).apply {
-            text = "取宝宝找图助手"
-            textSize = 23f
-            setTextColor(Color.parseColor("#F8FAFC"))
+            text = "取宝宝找图"
+            textSize = 28f
+            letterSpacing = -0.02f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
         homeRoot.addView(TextView(this).apply {
-            text = "微信贴边悬浮搜图 · 手机相册式图库 · 原图无损同步"
+            text = "微信贴边悬浮搜图 · 手机相册图库 · 原图无损同步"
             textSize = 13f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(4), 0, dp(16))
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(0, dp(4), 0, dp(18))
         })
 
         // Auto-Update Banner (hidden unless server has newer APK)
-        updateBannerBtn = Button(this).apply {
+        updateBannerBtn = TextView(this).apply {
             visibility = View.GONE
             textSize = 13.5f
-            setTextColor(Color.parseColor("#052E16"))
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = clickableBg(Color.parseColor("#10B981"), Color.parseColor("#059669"), Color.parseColor("#6EE7B7"), 12)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = UiKit.clickableBg(this@MainActivity, UiKit.Colors.GREEN, UiKit.Colors.GREEN_PRESSED, 0, 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            UiKit.attachSpringPress(this, 0.97f)
             setOnClickListener {
+                UiKit.hapticTick(this)
                 val info = pendingUpdateInfo
                 if (info != null) startDownloadAndInstall(info)
                 else checkForUpdates(silent = false)
@@ -242,40 +322,50 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(12) })
 
-        // Quick Gallery Summary Card (1-tap jump to 🖼️ 图库 tab)
+        // Quick Gallery Summary Card (1-tap jump to 🖼️ 图库)
         val homeGalleryCard = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = clickableBg(Color.parseColor("#141B26"), Color.parseColor("#1E293B"), Color.parseColor("#263348"), 14)
-            setPadding(dp(16), dp(14), dp(14), dp(14))
-            setOnClickListener { selectTab(1) }
+            background = UiKit.clickableBg(
+                this@MainActivity,
+                UiKit.Colors.SURFACE_CARD,
+                UiKit.Colors.SURFACE_CARD_PRESSED,
+                UiKit.Colors.STROKE_SUBTLE,
+                16
+            )
+            setPadding(dp(16), dp(15), dp(14), dp(15))
+            UiKit.attachSpringPress(this, 0.98f, 0.93f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                selectTab(1)
+            }
         }
         val hgCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         homeGalleryCardTitle = TextView(this).apply {
             text = "🖼️ 我的云端图库"
             textSize = 15.5f
-            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }
         homeGalleryCardSub = TextView(this).apply {
-            text = if (Prefs.isConfigured(this@MainActivity)) "正在同步图库与上传配置..." else "请先在底部「我的」登录邮箱账号"
+            text = if (Prefs.isConfigured(this@MainActivity)) "正在同步图库与上传配置..." else "请先在底部「设置」登录邮箱账号"
             textSize = 12.5f
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
             setPadding(0, dp(3), 0, 0)
         }
         hgCol.addView(homeGalleryCardTitle)
         hgCol.addView(homeGalleryCardSub)
         homeGalleryCard.addView(hgCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         homeGalleryCard.addView(TextView(this).apply {
-            text = "进入图库 ›"
-            textSize = 13f
-            setTextColor(Color.parseColor("#38BDF8"))
+            text = "进入 ›"
+            textSize = 13.5f
+            setTextColor(UiKit.Colors.BLUE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(dp(8), dp(4), dp(2), dp(4))
         })
         homeRoot.addView(homeGalleryCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(12) })
+        ).apply { bottomMargin = dp(14) })
 
         // Live Sync Progress Dashboard (auto-appears on Home when syncing!)
         homeSyncProgressCard = SyncProgressCardView(this)
@@ -283,81 +373,53 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(12) })
 
-        // Floating Ball & Permissions Card
-        val permCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-        }
-        permCard.addView(TextView(this).apply {
-            text = "微信贴边悬浮搜图与权限状态"
-            textSize = 15f
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(0, 0, 0, dp(12))
-        })
+        // Cupertino Inset Grouped Permissions Card
+        homeRoot.addView(UiKit.createSectionHeader(this, "微信悬浮搜图与权限状态"))
+        val permCard = UiKit.createGroupedCard(this, padH = 14, padV = 4)
 
-        overlayBtn = Button(this).apply {
-            textSize = 13.5f
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
-            }
+        overlayRow = createPermRow {
+            startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
         }
-        micBtn = Button(this).apply {
-            textSize = 13.5f
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            setOnClickListener { requestRuntimePermissions() }
+        micRow = createPermRow { requestRuntimePermissions() }
+        watcherRow = createPermRow {
+            Toast.makeText(
+                this@MainActivity,
+                "请在列表找到「取宝宝找图 · 微信输入框只读感应」并开启；若开关变灰，请到应用详情右上角点“允许受限设置”",
+                Toast.LENGTH_LONG
+            ).show()
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
         }
-        watcherBtn = Button(this).apply {
-            textSize = 13.5f
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            setOnClickListener {
-                Toast.makeText(
-                    this@MainActivity,
-                    "请在列表找到「取宝宝找图 · 微信输入框只读感应」并开启；若开关变灰，请到应用详情右上角点“允许受限设置”",
-                    Toast.LENGTH_LONG
-                ).show()
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-        }
-        bgPopupBtn = Button(this).apply {
-            textSize = 13.5f
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            visibility = View.GONE
-            setOnClickListener { openMiuiPermissionSettings() }
-        }
-        keepAliveBtn = Button(this).apply {
-            textSize = 13.5f
-            setTextColor(Color.WHITE)
-            isAllCaps = false
-            setOnClickListener { openKeepAliveSettings() }
-        }
-        toggleServiceBtn = Button(this).apply {
+        val bgDiv = UiKit.createHairlineDivider(this, insetStartDp = 42)
+        bgPopupRow = createPermRow { openMiuiPermissionSettings() }.copy(divider = bgDiv)
+        keepAliveRow = createPermRow { openKeepAliveSettings() }
+
+        permCard.addView(overlayRow.row)
+        permCard.addView(UiKit.createHairlineDivider(this, insetStartDp = 42))
+        permCard.addView(micRow.row)
+        permCard.addView(UiKit.createHairlineDivider(this, insetStartDp = 42))
+        permCard.addView(watcherRow.row)
+        permCard.addView(bgDiv)
+        permCard.addView(bgPopupRow.row)
+        permCard.addView(UiKit.createHairlineDivider(this, insetStartDp = 42))
+        permCard.addView(keepAliveRow.row)
+        homeRoot.addView(permCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(16) })
+
+        toggleServiceBtn = TextView(this).apply {
             textSize = 15.5f
-            isAllCaps = false
+            gravity = Gravity.CENTER
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setOnClickListener { toggleFloatingService() }
+            UiKit.attachSpringPress(this, 0.97f, 0.90f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                toggleFloatingService()
+            }
         }
-
-        val lpBtn = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
-        ).apply { bottomMargin = dp(9) }
-
-        permCard.addView(overlayBtn, lpBtn)
-        permCard.addView(micBtn, lpBtn)
-        permCard.addView(watcherBtn, lpBtn)
-        permCard.addView(bgPopupBtn, lpBtn)
-        permCard.addView(keepAliveBtn, lpBtn)
-        permCard.addView(toggleServiceBtn, LinearLayout.LayoutParams(
+        homeRoot.addView(toggleServiceBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
-        ).apply { topMargin = dp(6) })
+        ))
 
-        homeRoot.addView(permCard)
         homeTabView.addView(homeRoot)
 
         // ==================== TAB 1: 🖼️ 图库（独立手机相册式图库页面） ====================
@@ -371,9 +433,10 @@ class MainActivity : AppCompatActivity() {
         )
         galleryController.rootView.visibility = View.GONE
 
-        // ==================== TAB 2: ⚙️ 我的（邮箱账号、无损同步、30天回收站、服务器与更新） ====================
+        // ==================== TAB 2: ⚙️ 设置（Cupertino Inset Grouped Settings） ====================
         settingsTabView = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0A0E14"))
+            setBackgroundColor(UiKit.Colors.BG_CANVAS)
+            isVerticalScrollBarEnabled = false
             visibility = View.GONE
         }
         val settingsRoot = LinearLayout(this).apply {
@@ -381,41 +444,42 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(18), dp(22), dp(18), dp(28))
         }
         settingsRoot.addView(TextView(this).apply {
-            text = "我的与设置"
-            textSize = 22f
-            setTextColor(Color.parseColor("#F8FAFC"))
+            text = "设置"
+            textSize = 28f
+            letterSpacing = -0.02f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(0, 0, 0, dp(14))
         })
 
-        // Account & Server Card
-        val cfgCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-        }
+        // Section 1: Account & Cloud Connection
+        settingsRoot.addView(UiKit.createSectionHeader(this, "账号与云端连接"))
+        val cfgCard = UiKit.createGroupedCard(this, padH = 16, padV = 14)
         val cfgHdr = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(8))
         }
         cfgHdr.addView(TextView(this).apply {
-            text = "邮箱账号与云端连接"
+            text = "独立图库账号"
             textSize = 15f
-            setTextColor(Color.parseColor("#F1F5F9"))
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
         toggleServerCfgBtn = TextView(this).apply {
-            text = if (Prefs.isConfigured(this@MainActivity)) "⚙ 服务器/口令 ▾" else "⚙ 收起配置 ▴"
+            text = if (Prefs.isConfigured(this@MainActivity)) "服务器/口令 ▾" else "收起配置 ▴"
             textSize = 12f
-            setTextColor(Color.parseColor("#7DD3FC"))
+            setTextColor(UiKit.Colors.BLUE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(dp(10), dp(5), dp(10), dp(5))
-            background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#334155"), 8)
+            background = UiKit.clickableBg(this@MainActivity, UiKit.Colors.SURFACE_INSET, UiKit.Colors.SURFACE_CARD_PRESSED, UiKit.Colors.SEPARATOR, 10)
+            UiKit.attachSpringPress(this, 0.95f)
             setOnClickListener {
+                UiKit.hapticTick(this)
                 val show = serverConfigBox.visibility != View.VISIBLE
-                serverConfigBox.visibility = if (show) View.VISIBLE else View.GONE
-                text = if (show) "⚙ 收起配置 ▴" else "⚙ 服务器/口令 ▾"
+                UiKit.setSectionExpanded(serverConfigBox, show, animate = true)
+                text = if (show) "收起配置 ▴" else "服务器/口令 ▾"
             }
         }
         cfgHdr.addView(toggleServerCfgBtn)
@@ -423,7 +487,7 @@ class MainActivity : AppCompatActivity() {
 
         accountSummaryText = TextView(this).apply {
             textSize = 13.5f
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
             setPadding(0, 0, 0, dp(10))
         }
         cfgCard.addView(accountSummaryText)
@@ -438,77 +502,50 @@ class MainActivity : AppCompatActivity() {
             visibility = if (Prefs.isConfigured(this@MainActivity)) View.GONE else View.VISIBLE
             setPadding(0, dp(6), 0, 0)
         }
-        urlInput = EditText(this).apply {
-            hint = "服务地址，例如 http://你的服务器IP"
-            setText(Prefs.getServerUrl(this@MainActivity))
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            background = roundedBg(Color.parseColor("#0A0E14"), Color.parseColor("#334155"), 10)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            textSize = 14f
-            isSingleLine = true
-        }
-        tokenInput = EditText(this).apply {
-            hint = "（可选）旧版访问口令，或直接点上方邮箱登录"
-            setText(Prefs.getApiToken(this@MainActivity))
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            background = roundedBg(Color.parseColor("#0A0E14"), Color.parseColor("#334155"), 10)
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            textSize = 14f
-            isSingleLine = true
-        }
+        urlInput = UiKit.createDarkInput(this, "服务地址，例如 http://你的服务器IP", Prefs.getServerUrl(this))
+        tokenInput = UiKit.createDarkInput(
+            this,
+            "（可选）旧版访问口令，或直接点上方邮箱登录",
+            Prefs.getApiToken(this),
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        )
         val lpField = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) }
         serverConfigBox.addView(urlInput, lpField)
         serverConfigBox.addView(tokenInput, lpField)
 
-        val testBtn = Button(this).apply {
-            text = "保存服务地址 / 口令并测试"
-            textSize = 13.5f
-            isAllCaps = false
-            setTextColor(Color.parseColor("#082F49"))
-            background = clickableBg(Color.parseColor("#38BDF8"), Color.parseColor("#0284C7"), 0, 10)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setOnClickListener { saveAndTest() }
+        val testBtn = UiKit.createButton(this, "保存服务地址并连接测试", "#0A84FF", "#0070E0", null, "#FFFFFF", 12) {
+            saveAndTest()
         }
         serverConfigBox.addView(testBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
         cfgCard.addView(serverConfigBox)
 
         statusText = TextView(this).apply {
             text = if (Prefs.isConfigured(this@MainActivity)) "正在同步图库账号状态..." else "先填写服务器地址，再用邮箱登录或输入邀请码注册"
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
             setPadding(0, dp(8), 0, 0)
         }
         cfgCard.addView(statusText)
         settingsRoot.addView(cfgCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(14) })
+        ).apply { bottomMargin = dp(16) })
 
-        // Floating Search Auto-Clear Settings Card
-        val autoClearCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-        }
-        autoClearCard.addView(TextView(this).apply {
-            text = "悬浮搜图与自动清空"
-            textSize = 15f
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(0, 0, 0, dp(4))
-        })
+        // Section 2: Floating Search Auto-Clear (Master Switch + 2 Independent Child Switches + 3x2 Timeout Grid)
+        settingsRoot.addView(UiKit.createSectionHeader(this, "悬浮搜图与自动清空"))
+        val autoClearCard = UiKit.createGroupedCard(this, padH = 14, padV = 6)
 
-        val autoClearTimeoutBox = LinearLayout(this).apply {
+        val autoClearSubGroup = UiKit.createNestedSubGroup(this, UiKit.Colors.BLUE)
+        val autoClearSubCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        val timeoutGridContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = if (Prefs.isAutoClearSearchEnabled(this@MainActivity)) View.VISIBLE else View.GONE
+            setPadding(dp(2), dp(2), dp(2), dp(6))
         }
         val autoClearValueBadge = TextView(this).apply {
             textSize = 12f
-            setTextColor(Color.parseColor("#7DD3FC"))
+            setTextColor(UiKit.Colors.BLUE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }
         val presetGridBox = LinearLayout(this).apply {
@@ -528,91 +565,52 @@ class MainActivity : AppCompatActivity() {
         )
         val presetValues = presets.map { it.first }.toSet()
 
-        var renderAutoClearUi: () -> Unit = {}
+        var masterClearSwitch: AppleSwitchView? = null
+        var chatChildSwitch: AppleSwitchView? = null
+        var timeoutChildSwitch: AppleSwitchView? = null
+        var renderAutoClearUi: (Boolean) -> Unit = {}
 
         fun openCustomAutoClearDialog() {
             val curSec = Prefs.getAutoClearSearchSeconds(this@MainActivity)
-            val card = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                background = UiKit.roundedBg(this@MainActivity, Color.parseColor("#131926"), Color.parseColor("#38BDF8"), 16)
-                setPadding(dp(18), dp(18), dp(18), dp(16))
-            }
-            card.addView(TextView(this@MainActivity).apply {
-                text = "⏱️ 自定义自动清空时长"
-                textSize = 16.5f
-                setTextColor(Color.parseColor("#F8FAFC"))
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-            })
-            card.addView(TextView(this@MainActivity).apply {
-                text = "收起悬浮搜图面板（含发图后）超过该时长，再次点开时自动清空搜索框（支持 ${Prefs.MIN_AUTO_CLEAR_SEARCH_SECONDS}~${Prefs.MAX_AUTO_CLEAR_SEARCH_SECONDS} 秒）"
-                textSize = 12.5f
-                setTextColor(Color.parseColor("#94A3B8"))
-                setLineSpacing(dp(3).toFloat(), 1.0f)
-                setPadding(0, dp(6), 0, dp(12))
-            })
-            val inputRow = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val secInput = UiKit.createDarkInput(this@MainActivity, "输入秒数，如 10", curSec.toString()).apply {
-                inputType = InputType.TYPE_CLASS_NUMBER
-                setSelection(text?.length ?: 0)
-            }
-            inputRow.addView(secInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(8)
-            })
-            inputRow.addView(TextView(this@MainActivity).apply {
-                text = "秒"
-                textSize = 14.5f
-                setTextColor(Color.parseColor("#CBD5E1"))
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-            })
-            card.addView(inputRow, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(16) })
-
-            val btnRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            var dlgRef: AlertDialog? = null
-            val cancelBtn = UiKit.createButton(
-                this@MainActivity, "取消", "#1E293B", "#334155", "#475569", "#E2E8F0", 10
-            ) {
-                dlgRef?.dismiss()
-            }
-            val saveBtn = UiKit.createButton(
-                this@MainActivity, "✅ 保存", "#0284C7", "#0369A1", "#7DD3FC", "#FFFFFF", 10
-            ) {
-                val parsed = secInput.text?.toString()?.trim()?.toIntOrNull()
+            UiKit.showInputDialog(
+                ctx = this@MainActivity,
+                title = "自定义自动清空时长",
+                subtitle = "收起悬浮搜图面板（含发图后）超过该时长，再次点开时自动清空搜索框（支持 ${Prefs.MIN_AUTO_CLEAR_SEARCH_SECONDS}~${Prefs.MAX_AUTO_CLEAR_SEARCH_SECONDS} 秒）",
+                hint = "输入秒数，如 10",
+                preset = curSec.toString(),
+                inputType = InputType.TYPE_CLASS_NUMBER,
+                unitSuffix = "秒",
+                confirmLabel = "保存",
+            ) { raw, dlg ->
+                val parsed = raw.toIntOrNull()
                 if (parsed == null || parsed < Prefs.MIN_AUTO_CLEAR_SEARCH_SECONDS || parsed > Prefs.MAX_AUTO_CLEAR_SEARCH_SECONDS) {
                     Toast.makeText(
                         this@MainActivity,
                         "请输入 ${Prefs.MIN_AUTO_CLEAR_SEARCH_SECONDS} 到 ${Prefs.MAX_AUTO_CLEAR_SEARCH_SECONDS} 之间的整数秒数",
                         Toast.LENGTH_SHORT
                     ).show()
-                    return@createButton
+                    return@showInputDialog
                 }
                 Prefs.setAutoClearSearchSeconds(this@MainActivity, parsed)
-                renderAutoClearUi()
+                renderAutoClearUi(true)
                 Toast.makeText(this@MainActivity, "已设置收起 ${formatAutoClearSec(parsed)} 后自动清空", Toast.LENGTH_SHORT).show()
-                dlgRef?.dismiss()
-            }
-            btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(8) })
-            btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(42), 1.2f))
-            card.addView(btnRow)
-            dlgRef = UiKit.showDarkCardDialog(this@MainActivity, card)
-            secInput.post {
-                secInput.requestFocus()
-                try {
-                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                    imm.showSoftInput(secInput, InputMethodManager.SHOW_IMPLICIT)
-                } catch (_: Exception) {
-                }
+                dlg.dismiss()
             }
         }
 
-        renderAutoClearUi = {
-            val enabled = Prefs.isAutoClearSearchEnabled(this@MainActivity)
+        renderAutoClearUi = { animate ->
+            val masterOn = Prefs.isAutoClearSearchEnabled(this@MainActivity)
+            val chatOn = Prefs.isAutoClearOnChatSwitchEnabled(this@MainActivity)
+            val timeoutOn = Prefs.isAutoClearOnTimeoutEnabled(this@MainActivity)
             val curSec = Prefs.getAutoClearSearchSeconds(this@MainActivity)
-            autoClearTimeoutBox.visibility = if (enabled) View.VISIBLE else View.GONE
+
+            masterClearSwitch?.let { if (it.isChecked != masterOn) it.setChecked(masterOn, animate = animate, notifyListener = false) }
+            chatChildSwitch?.let { if (it.isChecked != chatOn) it.setChecked(chatOn, animate = animate, notifyListener = false) }
+            timeoutChildSwitch?.let { if (it.isChecked != timeoutOn) it.setChecked(timeoutOn, animate = animate, notifyListener = false) }
+
+            UiKit.setSectionExpanded(autoClearSubGroup, masterOn, animate = animate)
+            UiKit.setSectionExpanded(timeoutGridContainer, masterOn && timeoutOn, animate = animate)
+
             autoClearValueBadge.text = "当前：${formatAutoClearSec(curSec)}"
             presetGridBox.removeAllViews()
 
@@ -624,18 +622,21 @@ class MainActivity : AppCompatActivity() {
                     textSize = 12.5f
                     gravity = Gravity.CENTER
                     maxLines = 1
-                    setTextColor(if (active) Color.WHITE else Color.parseColor("#CBD5E1"))
+                    setTextColor(if (active) Color.WHITE else Color.parseColor("#D1D1D6"))
                     setTypeface(typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
                     setPadding(dp(8), dp(8), dp(8), dp(8))
-                    background = clickableBg(
-                        if (active) Color.parseColor("#0284C7") else Color.parseColor("#1E293B"),
-                        Color.parseColor("#0369A1"),
-                        if (active) Color.parseColor("#7DD3FC") else Color.parseColor("#334155"),
-                        14
+                    background = UiKit.clickableBg(
+                        this@MainActivity,
+                        if (active) UiKit.Colors.BLUE else Color.parseColor("#1B1E28"),
+                        UiKit.Colors.BLUE_PRESSED,
+                        if (active) Color.parseColor("#5AC8FA") else UiKit.Colors.SEPARATOR,
+                        12
                     )
+                    UiKit.attachSpringPress(this, 0.94f)
                     setOnClickListener {
+                        UiKit.hapticTick(this)
                         Prefs.setAutoClearSearchSeconds(this@MainActivity, sec)
-                        renderAutoClearUi()
+                        renderAutoClearUi(false)
                         Toast.makeText(this@MainActivity, "已设置收起 $label 后自动清空", Toast.LENGTH_SHORT).show()
                     }
                 })
@@ -647,27 +648,30 @@ class MainActivity : AppCompatActivity() {
                 textSize = 12.5f
                 gravity = Gravity.CENTER
                 maxLines = 1
-                setTextColor(if (isCustomActive) Color.WHITE else Color.parseColor("#7DD3FC"))
+                setTextColor(if (isCustomActive) Color.WHITE else UiKit.Colors.BLUE)
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setPadding(dp(8), dp(8), dp(8), dp(8))
-                background = clickableBg(
-                    if (isCustomActive) Color.parseColor("#0F766E") else Color.parseColor("#172554"),
-                    Color.parseColor("#1D4ED8"),
-                    if (isCustomActive) Color.parseColor("#5EEAD4") else Color.parseColor("#38BDF8"),
-                    14
+                background = UiKit.clickableBg(
+                    this@MainActivity,
+                    if (isCustomActive) Color.parseColor("#1D8F4E") else Color.parseColor("#142238"),
+                    UiKit.Colors.BLUE_PRESSED,
+                    if (isCustomActive) UiKit.Colors.GREEN else UiKit.Colors.BLUE,
+                    12
                 )
-                setOnClickListener { openCustomAutoClearDialog() }
+                UiKit.attachSpringPress(this, 0.94f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    openCustomAutoClearDialog()
+                }
             })
 
-            // Clean 3x2 equal-width grid so every chip (including custom seconds) fits 100% with zero edge clipping
             for (rowIdx in 0 until 2) {
                 val row = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 for (colIdx in 0 until 3) {
-                    val idx = rowIdx * 3 + colIdx
-                    val v = chipViews[idx]
+                    val v = chipViews[rowIdx * 3 + colIdx]
                     row.addView(v, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                         if (colIdx < 2) rightMargin = dp(8)
                     })
@@ -680,127 +684,138 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val (autoClearSwitchRow, _) = UiKit.createSwitchRow(
+        // Master Switch: 自动清空悬浮搜索框
+        val (masterClearRow, masterSw) = UiKit.createSwitchRow(
             ctx = this,
             title = "自动清空悬浮搜索框",
-            subtitle = "收起面板（含发图后）超时，或切换微信聊天对象时自动清空",
+            subtitle = "开启后可在下方按「切换聊天」与「收起超时」独立控制",
             checked = Prefs.isAutoClearSearchEnabled(this),
-            accentColor = Color.parseColor("#0EA5E9"),
+            accentColor = UiKit.Colors.GREEN,
         ) { enabled ->
             Prefs.setAutoClearSearchEnabled(this@MainActivity, enabled)
-            renderAutoClearUi()
-            val sec = Prefs.getAutoClearSearchSeconds(this@MainActivity)
-            Toast.makeText(
-                this@MainActivity,
-                if (enabled) "已开启：收起 ${formatAutoClearSec(sec)} 后或换聊天对象自动清空" else "已关闭自动清空：搜索词将保持直到手动清空",
-                Toast.LENGTH_SHORT
-            ).show()
+            if (enabled && !Prefs.isAutoClearOnChatSwitchEnabled(this@MainActivity) && !Prefs.isAutoClearOnTimeoutEnabled(this@MainActivity)) {
+                Prefs.setAutoClearOnChatSwitchEnabled(this@MainActivity, true)
+                Prefs.setAutoClearOnTimeoutEnabled(this@MainActivity, true)
+            }
+            renderAutoClearUi(true)
         }
-        autoClearCard.addView(autoClearSwitchRow)
+        masterClearSwitch = masterSw
+        autoClearCard.addView(masterClearRow)
 
-        autoClearTimeoutBox.addView(UiKit.createHairlineDivider(this), LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(1)
-        ).apply { topMargin = dp(2); bottomMargin = dp(10) })
+        // Child Switch 1: 切换微信聊天时清空
+        val (chatChildRow, chatSw) = UiKit.createSwitchRow(
+            ctx = this,
+            title = "切换微信聊天时清空",
+            subtitle = "检测到切换为其他微信好友或群聊时自动清框",
+            checked = Prefs.isAutoClearOnChatSwitchEnabled(this),
+            accentColor = UiKit.Colors.BLUE,
+            isChild = true,
+        ) { enabled ->
+            Prefs.setAutoClearOnChatSwitchEnabled(this@MainActivity, enabled)
+            if (!enabled && !Prefs.isAutoClearOnTimeoutEnabled(this@MainActivity)) {
+                Prefs.setAutoClearSearchEnabled(this@MainActivity, false)
+            }
+            renderAutoClearUi(true)
+        }
+        chatChildSwitch = chatSw
+        autoClearSubCol.addView(chatChildRow)
+        autoClearSubCol.addView(UiKit.createHairlineDivider(this))
+
+        // Child Switch 2: 收起超时自动清空
+        val (timeoutChildRow, timeoutSw) = UiKit.createSwitchRow(
+            ctx = this,
+            title = "收起超时自动清空",
+            subtitle = "收起面板（含发完图后）超过保留时长后自动清框",
+            checked = Prefs.isAutoClearOnTimeoutEnabled(this),
+            accentColor = UiKit.Colors.BLUE,
+            isChild = true,
+        ) { enabled ->
+            Prefs.setAutoClearOnTimeoutEnabled(this@MainActivity, enabled)
+            if (!enabled && !Prefs.isAutoClearOnChatSwitchEnabled(this@MainActivity)) {
+                Prefs.setAutoClearSearchEnabled(this@MainActivity, false)
+            }
+            renderAutoClearUi(true)
+        }
+        timeoutChildSwitch = timeoutSw
+        autoClearSubCol.addView(timeoutChildRow)
+
         val durHdr = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), 0, dp(2), dp(8))
+            setPadding(dp(2), dp(2), dp(2), dp(8))
         }
         durHdr.addView(TextView(this).apply {
             text = "收起后保留时长"
-            textSize = 13f
-            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         durHdr.addView(autoClearValueBadge)
-        autoClearTimeoutBox.addView(durHdr)
+        timeoutGridContainer.addView(durHdr)
+        timeoutGridContainer.addView(presetGridBox)
+        autoClearSubCol.addView(timeoutGridContainer)
 
-        autoClearTimeoutBox.addView(presetGridBox, LinearLayout.LayoutParams(
+        autoClearSubGroup.addView(autoClearSubCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        autoClearCard.addView(autoClearSubGroup, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ))
-        autoClearTimeoutBox.addView(TextView(this).apply {
-            text = "提示：微信边打字带进的联想词不会永久粘住；超设定时长或切聊天对象自动变空框。"
+        ).apply { topMargin = dp(2); bottomMargin = dp(6) })
+
+        autoClearCard.addView(TextView(this).apply {
+            text = "提示：微信边打字带进的联想词不会永久粘住；不会因微信发消息或清输入框而误清搜索框。"
             textSize = 11.5f
-            setTextColor(Color.parseColor("#64748B"))
-            setPadding(dp(2), dp(8), dp(2), 0)
+            setTextColor(UiKit.Colors.TEXT_TERTIARY)
+            setPadding(dp(2), dp(4), dp(2), dp(6))
         })
-        autoClearCard.addView(autoClearTimeoutBox)
-        renderAutoClearUi()
+        renderAutoClearUi(false)
 
         settingsRoot.addView(autoClearCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(14) })
+        ).apply { bottomMargin = dp(16) })
 
-        // Local Lossless Sync & 30-Day Trash Card
-        val toolsCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-        }
-        toolsCard.addView(TextView(this).apply {
-            text = "同步与数据安全"
-            textSize = 15f
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(0, 0, 0, dp(10))
-        })
+        // Section 3: Local Lossless Sync & 30-Day Trash & OTA
+        settingsRoot.addView(UiKit.createSectionHeader(this, "本地同步与数据安全"))
+        val toolsCard = UiKit.createGroupedCard(this, padH = 14, padV = 14)
 
-        localSyncBtn = Button(this).apply {
-            textSize = 13.5f
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = clickableBg(Color.parseColor("#0F766E"), Color.parseColor("#115E59"), Color.parseColor("#2DD4BF"), 10)
-            setOnClickListener { openLocalSyncDialog() }
-        }
+        localSyncBtn = UiKit.createButton(
+            this, "📤 本地相册无损同步", "#0D7A5F", "#0A614B", "#30D158", "#FFFFFF", 13
+        ) { openLocalSyncDialog() }
         toolsCard.addView(localSyncBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
-        ).apply { bottomMargin = dp(8) })
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(48)
+        ).apply { bottomMargin = dp(10) })
 
         settingsSyncProgressCard = SyncProgressCardView(this)
         toolsCard.addView(settingsSyncProgressCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
 
-        trashBtn = Button(this).apply {
-            text = "🗑️ 回收站（保留 30 天）"
-            textSize = 13.5f
-            isAllCaps = false
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 10)
-            setOnClickListener { openTrashDialog() }
-        }
+        trashBtn = UiKit.createButton(
+            this, "🗑️ 回收站（保留 30 天）", "#222531", "#2D3140", "#35394A", "#F2F2F7", 13
+        ) { openTrashDialog() }
         toolsCard.addView(trashBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
         ).apply { bottomMargin = dp(10) })
 
         val curVerName = AppUpdater.getCurrentVersionName(this)
-        checkUpdateBtn = Button(this).apply {
-            text = "🔄 检查应用内自动更新（当前 v$curVerName）"
-            textSize = 13f
-            isAllCaps = false
-            setTextColor(Color.parseColor("#E2E8F0"))
-            background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 10)
-            setOnClickListener { checkForUpdates(silent = false) }
-        }
-        toolsCard.addView(checkUpdateBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
+        checkUpdateBtn = UiKit.createButton(
+            this, "🔄 检查应用内更新（v$curVerName）", "#222531", "#2D3140", "#35394A", "#D1D1D6", 13
+        ) { checkForUpdates(silent = false) }
+        toolsCard.addView(checkUpdateBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(45)))
         settingsRoot.addView(toolsCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(14) })
+        ).apply { bottomMargin = dp(16) })
 
-        // Usage Tips Card
+        // Section 4: Usage Tips Card
+        settingsRoot.addView(UiKit.createSectionHeader(this, "使用贴士"))
         val tipCard = TextView(this).apply {
-            background = roundedBg(Color.parseColor("#111827"), Color.parseColor("#1F2937"), 12)
-            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_CARD, UiKit.Colors.STROKE_SUBTLE, 16)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
             textSize = 12.5f
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
             setLineSpacing(dp(4).toFloat(), 1.0f)
             text = """
-使用小贴士：
-1. 仿手机相册体验：点击底部「图库」可按相册封面查看所有图库，点进图库后支持双指捏合缩放预览尺寸（2~5 列）、长按多选、跨图库无损复制/移动与 30 天回收站恢复。
-2. 所有图库平权管理：历史样品库、历史家庭库与新建图库功能一致，点封面右上角 ⚙ 均可自由勾选为「搜图」或「上传目标」、开关 AI 分类或分享给其他账号。
-3. 微信零封号发图：在首页开启贴边悬浮搜图球，切到微信边打字/说话边出图，单图或多选存给当前聊天，90 秒自动零残留清理。
+1. 手机相册体验：底部「图库」支持封面预览、双指缩放列数（2~5 列）、长按多选、跨图库无损复制/移动与 30 天回收站。
+2. 全图库平权管理：历史库与新建图库功能一致，点封面 ⚙ 可独立开关搜图、上传目标、AI 分类与账号分享。
+3. 微信极速找图：开启悬浮搜图球，边打字/说话边出图，单图或多选发给当前聊天，90 秒自动零残留清理。
             """.trimIndent()
         }
         settingsRoot.addView(tipCard)
@@ -817,44 +832,50 @@ class MainActivity : AppCompatActivity() {
         ))
         shell.addView(tabContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // ==================== Bottom Navigation Bar (固定底边栏) ====================
+        // ==================== Cupertino Translucent Bottom Dock ====================
+        val dividerLine = View(this).apply { setBackgroundColor(UiKit.Colors.SEPARATOR) }
+        shell.addView(dividerLine, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
+
         bottomNavBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(Color.parseColor("#0F1623"))
-            elevation = dp(8).toFloat()
+            setBackgroundColor(Color.parseColor("#F214161D"))
+            elevation = dp(10).toFloat()
         }
-        val dividerLine = View(this).apply { setBackgroundColor(Color.parseColor("#1F2A3C")) }
-        shell.addView(dividerLine, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
 
         val tabSpecs = listOf(
             Pair("🏠", "首页"),
             Pair("🖼️", "图库"),
-            Pair("⚙️", "我的"),
+            Pair("⚙️", "设置"),
         )
         navTabViews.clear()
         tabSpecs.forEachIndexed { idx, (icon, label) ->
             val item = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(0, 0, 0, dp(6))
-                setOnClickListener { selectTab(idx) }
+                setPadding(0, dp(2), 0, dp(6))
+                setOnClickListener {
+                    if (currentTabIndex != idx) {
+                        UiKit.hapticTick(this)
+                    }
+                    selectTab(idx, animate = true)
+                }
             }
             val indicator = View(this).apply {
-                background = roundedBg(Color.parseColor("#38BDF8"), 0, 2)
+                background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.BLUE, 0, 2)
                 visibility = if (idx == 0) View.VISIBLE else View.INVISIBLE
             }
-            item.addView(indicator, LinearLayout.LayoutParams(dp(28), dp(3)).apply { bottomMargin = dp(5) })
+            item.addView(indicator, LinearLayout.LayoutParams(dp(24), dp(3)).apply { bottomMargin = dp(4) })
 
             val iconTv = TextView(this).apply {
                 text = icon
-                textSize = 18f
+                textSize = 18.5f
                 gravity = Gravity.CENTER
             }
             val labelTv = TextView(this).apply {
                 text = label
-                textSize = 11.5f
+                textSize = 11f
                 gravity = Gravity.CENTER
-                setPadding(0, dp(1), 0, 0)
+                setPadding(0, dp(2), 0, 0)
             }
             item.addView(iconTv)
             item.addView(labelTv)
@@ -864,22 +885,53 @@ class MainActivity : AppCompatActivity() {
         shell.addView(bottomNavBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60)))
 
         renderSyncButtonUi()
-        selectTab(0)
+        selectTab(0, animate = false)
         setContentView(shell)
     }
 
-    private fun selectTab(idx: Int) {
+    private fun selectTab(idx: Int, animate: Boolean = true) {
+        val changed = currentTabIndex != idx
         currentTabIndex = idx
+        val targetView: View = when (idx) {
+            0 -> homeTabView
+            1 -> galleryController.rootView
+            else -> settingsTabView
+        }
         homeTabView.visibility = if (idx == 0) View.VISIBLE else View.GONE
         galleryController.rootView.visibility = if (idx == 1) View.VISIBLE else View.GONE
         settingsTabView.visibility = if (idx == 2) View.VISIBLE else View.GONE
 
+        if (animate && changed) {
+            targetView.animate().cancel()
+            targetView.alpha = 0.72f
+            targetView.translationY = dp(6).toFloat()
+            targetView.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(180L)
+                .setInterpolator(UiKit.APPLE_EASE_OUT)
+                .start()
+        } else {
+            targetView.alpha = 1f
+            targetView.translationY = 0f
+        }
+
         navTabViews.forEachIndexed { i, (_, indicator, texts) ->
             val active = i == idx
             indicator.visibility = if (active) View.VISIBLE else View.INVISIBLE
-            texts.second.setTextColor(Color.parseColor(if (active) "#38BDF8" else "#64748B"))
+            texts.second.setTextColor(if (active) UiKit.Colors.BLUE else UiKit.Colors.TEXT_SECONDARY)
             texts.second.setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-            texts.first.alpha = if (active) 1f else 0.65f
+            texts.first.alpha = if (active) 1f else 0.58f
+            if (active && animate && changed) {
+                texts.first.scaleX = 0.84f
+                texts.first.scaleY = 0.84f
+                texts.first.animate()
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(240L)
+                    .setInterpolator(UiKit.APPLE_SPRING)
+                    .start()
+            }
         }
         if (idx == 1 && Prefs.isConfigured(this)) {
             galleryController.refreshLibraries(silent = true)
@@ -911,15 +963,8 @@ class MainActivity : AppCompatActivity() {
         val email = prof?.email?.ifBlank { Prefs.getUserEmail(this) } ?: Prefs.getUserEmail(this)
         val isOwner = prof?.isOwner ?: Prefs.isOwner(this)
 
-        fun makeActionBtn(label: String, bg: String, pressed: String, stroke: String, onClick: () -> Unit): Button {
-            return Button(this).apply {
-                text = label
-                textSize = 13f
-                setTextColor(Color.WHITE)
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                background = clickableBg(Color.parseColor(bg), Color.parseColor(pressed), Color.parseColor(stroke), 10)
-                setOnClickListener { onClick() }
-            }
+        fun makeActionBtn(label: String, bg: String, pressed: String, stroke: String, onClick: () -> Unit): TextView {
+            return UiKit.createButton(this, label, bg, pressed, stroke, "#FFFFFF", 12, onClick)
         }
 
         if (!configured) {
@@ -1014,113 +1059,129 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildDialogInput(hintText: String, isPassword: Boolean = false, preset: String = ""): EditText {
-        return EditText(this).apply {
-            hint = hintText
-            setText(preset)
-            isSingleLine = true
-            textSize = 14f
-            inputType = if (isPassword) {
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            } else {
-                InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
-            }
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+        val flags = if (isPassword) {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        } else {
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS
         }
+        return UiKit.createDarkInput(this, hintText, preset, flags)
     }
 
     private fun showEmailLoginDialog() {
         val url = ensureServerUrlReady() ?: return
-        val box = LinearLayout(this).apply {
+        val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
+            background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(20), dp(20), dp(20), dp(18))
         }
+        card.addView(TextView(this).apply {
+            text = "邮箱账号登录"
+            textSize = 17.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(14))
+        })
         val emailEt = buildDialogInput("输入已绑定的邮箱", preset = Prefs.getUserEmail(this))
         val pwdEt = buildDialogInput("输入登录密码", isPassword = true)
-        box.addView(emailEt)
-        box.addView(pwdEt)
+        card.addView(emailEt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        card.addView(pwdEt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(16) })
 
-        AlertDialog.Builder(this)
-            .setTitle("📧 邮箱账号登录")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("登录") { _, _ ->
-                val em = emailEt.text.toString().trim()
-                val pw = pwdEt.text.toString()
-                statusText.text = "正在登录 $em ..."
-                statusText.setTextColor(Color.parseColor("#38BDF8"))
-                ioExecutor.execute {
-                    try {
-                        val res = ApiClient.loginWithEmail(url, em, pw)
-                        Prefs.saveAccountSession(this, res.token, res.user.email, res.user.displayName, res.user.isOwner)
-                        ApiClient.clearMemoryCache()
-                        runOnUiThread {
-                            currentProfile = res.user
-                            tokenInput.setText(res.token)
-                            serverConfigBox.visibility = View.GONE
-                            toggleServerCfgBtn.text = "⚙ 服务器/口令 ▾"
-                            renderAccountCardUi()
-                            refreshAccountProfileAsync()
-                            Toast.makeText(this, "✅ 欢迎回来：${res.user.email}", Toast.LENGTH_SHORT).show()
-                        }
-                    } catch (e: Exception) {
-                        runOnUiThread {
-                            statusText.text = "❌ 登录失败：${e.message}"
-                            statusText.setTextColor(Color.parseColor("#F87171"))
-                            Toast.makeText(this, "登录失败：${e.message}", Toast.LENGTH_LONG).show()
-                        }
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(this, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) { dlgRef?.dismiss() }
+        val okBtn = UiKit.createButton(this, "登录", "#0A84FF", "#0070E0", null, "#FFFFFF", 12) {
+            val em = emailEt.text.toString().trim()
+            val pw = pwdEt.text.toString()
+            dlgRef?.dismiss()
+            statusText.text = "正在登录 $em ..."
+            statusText.setTextColor(UiKit.Colors.BLUE)
+            ioExecutor.execute {
+                try {
+                    val res = ApiClient.loginWithEmail(url, em, pw)
+                    Prefs.saveAccountSession(this, res.token, res.user.email, res.user.displayName, res.user.isOwner)
+                    ApiClient.clearMemoryCache()
+                    runOnUiThread {
+                        currentProfile = res.user
+                        tokenInput.setText(res.token)
+                        serverConfigBox.visibility = View.GONE
+                        toggleServerCfgBtn.text = "服务器/口令 ▾"
+                        renderAccountCardUi()
+                        refreshAccountProfileAsync()
+                        Toast.makeText(this, "✅ 欢迎回来：${res.user.email}", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        statusText.text = "❌ 登录失败：${e.message}"
+                        statusText.setTextColor(UiKit.Colors.RED)
+                        Toast.makeText(this, "登录失败：${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
             }
-            .show()
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(10) })
+        btnRow.addView(okBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+        card.addView(btnRow)
+        dlgRef = UiKit.showDarkCardDialog(this, card, widthRatio = 0.90f)
     }
 
     private fun showEmailRegisterDialog() {
         val url = ensureServerUrlReady() ?: return
-        val box = LinearLayout(this).apply {
+        val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
+            background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(20), dp(20), dp(20), dp(18))
         }
+        card.addView(TextView(this).apply {
+            text = "邀请码注册独立图库"
+            textSize = 17.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(14))
+        })
         val emailEt = buildDialogInput("输入你的邮箱（每个邮箱独立图库）")
         val pwdEt = buildDialogInput("设置登录密码（至少 6 位）", isPassword = true)
         val invEt = buildDialogInput("输入管理员邀请码（如 QBB-XXXX-YYYY）")
-        box.addView(emailEt)
-        box.addView(pwdEt)
-        box.addView(invEt)
+        card.addView(emailEt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        card.addView(pwdEt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        card.addView(invEt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(16) })
 
-        AlertDialog.Builder(this)
-            .setTitle("✨ 邀请码注册独立图库")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("注册并登录") { _, _ ->
-                val em = emailEt.text.toString().trim()
-                val pw = pwdEt.text.toString()
-                val code = invEt.text.toString().trim()
-                statusText.text = "正在注册独立图库..."
-                statusText.setTextColor(Color.parseColor("#38BDF8"))
-                ioExecutor.execute {
-                    try {
-                        val res = ApiClient.registerWithEmail(url, em, pw, code)
-                        Prefs.saveAccountSession(this, res.token, res.user.email, res.user.displayName, res.user.isOwner)
-                        ApiClient.clearMemoryCache()
-                        runOnUiThread {
-                            currentProfile = res.user
-                            tokenInput.setText(res.token)
-                            serverConfigBox.visibility = View.GONE
-                            toggleServerCfgBtn.text = "⚙ 服务器/口令 ▾"
-                            renderAccountCardUi()
-                            refreshAccountProfileAsync()
-                            Toast.makeText(this, "✅ 注册成功！已进入你的独立图库", Toast.LENGTH_LONG).show()
-                        }
-                    } catch (e: Exception) {
-                        runOnUiThread {
-                            statusText.text = "❌ 注册失败：${e.message}"
-                            statusText.setTextColor(Color.parseColor("#F87171"))
-                            Toast.makeText(this, "注册失败：${e.message}", Toast.LENGTH_LONG).show()
-                        }
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(this, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) { dlgRef?.dismiss() }
+        val okBtn = UiKit.createButton(this, "注册并登录", "#30D158", "#24B44B", null, "#FFFFFF", 12) {
+            val em = emailEt.text.toString().trim()
+            val pw = pwdEt.text.toString()
+            val code = invEt.text.toString().trim()
+            dlgRef?.dismiss()
+            statusText.text = "正在注册独立图库..."
+            statusText.setTextColor(UiKit.Colors.BLUE)
+            ioExecutor.execute {
+                try {
+                    val res = ApiClient.registerWithEmail(url, em, pw, code)
+                    Prefs.saveAccountSession(this, res.token, res.user.email, res.user.displayName, res.user.isOwner)
+                    ApiClient.clearMemoryCache()
+                    runOnUiThread {
+                        currentProfile = res.user
+                        tokenInput.setText(res.token)
+                        serverConfigBox.visibility = View.GONE
+                        toggleServerCfgBtn.text = "服务器/口令 ▾"
+                        renderAccountCardUi()
+                        refreshAccountProfileAsync()
+                        Toast.makeText(this, "✅ 注册成功！已进入你的独立图库", Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        statusText.text = "❌ 注册失败：${e.message}"
+                        statusText.setTextColor(UiKit.Colors.RED)
+                        Toast.makeText(this, "注册失败：${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
             }
-            .show()
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(10) })
+        btnRow.addView(okBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+        card.addView(btnRow)
+        dlgRef = UiKit.showDarkCardDialog(this, card, widthRatio = 0.90f)
     }
 
     private fun showBindEmailDialog() {
@@ -1128,84 +1189,100 @@ class MainActivity : AppCompatActivity() {
         val tok = Prefs.getApiToken(this)
         if (tok.isBlank()) return
         val alreadyBound = currentProfile?.emailBound == true
-        val box = LinearLayout(this).apply {
+        val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
+            background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(20), dp(20), dp(20), dp(18))
         }
+        card.addView(TextView(this).apply {
+            text = if (alreadyBound) "修改绑定邮箱" else "绑定主管理员邮箱"
+            textSize = 17.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        card.addView(TextView(this).apply {
+            text = "绑定后可在任意设备直接用「邮箱 + 密码」登录你的完整图库，无需再记长口令。"
+            textSize = 12.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setLineSpacing(dp(3).toFloat(), 1.0f)
+            setPadding(0, dp(6), 0, dp(14))
+        })
         val emailEt = buildDialogInput("输入要绑定的邮箱", preset = Prefs.getUserEmail(this))
         val curPwdEt = if (alreadyBound) buildDialogInput("输入当前密码", isPassword = true) else null
         val newPwdEt = buildDialogInput(if (alreadyBound) "新密码（不改可留空）" else "设置至少 6 位登录密码", isPassword = true)
-        box.addView(emailEt)
-        if (curPwdEt != null) box.addView(curPwdEt)
-        box.addView(newPwdEt)
+        card.addView(emailEt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        if (curPwdEt != null) {
+            card.addView(curPwdEt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10) })
+        }
+        card.addView(newPwdEt, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(16) })
 
-        AlertDialog.Builder(this)
-            .setTitle(if (alreadyBound) "📧 修改绑定邮箱" else "📧 绑定主管理员邮箱")
-            .setMessage("绑定后可在任意设备直接用「邮箱 + 密码」登录你的完整图库，无需再记长口令。")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("确定绑定") { _, _ ->
-                val em = emailEt.text.toString().trim()
-                val curPw = curPwdEt?.text?.toString().orEmpty()
-                val newPw = newPwdEt.text.toString()
-                ioExecutor.execute {
-                    try {
-                        val res = ApiClient.bindEmail(url, tok, em, newPw, curPw)
-                        Prefs.saveAccountSession(this, res.token, res.user.email, res.user.displayName, res.user.isOwner)
-                        runOnUiThread {
-                            currentProfile = res.user
-                            tokenInput.setText(res.token)
-                            renderAccountCardUi()
-                            refreshAccountProfileAsync()
-                            Toast.makeText(this, "✅ 邮箱绑定成功：${res.user.email}", Toast.LENGTH_LONG).show()
-                        }
-                    } catch (e: Exception) {
-                        runOnUiThread {
-                            Toast.makeText(this, "绑定失败：${e.message}", Toast.LENGTH_LONG).show()
-                        }
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(this, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) { dlgRef?.dismiss() }
+        val okBtn = UiKit.createButton(this, "确定绑定", "#0A84FF", "#0070E0", null, "#FFFFFF", 12) {
+            val em = emailEt.text.toString().trim()
+            val curPw = curPwdEt?.text?.toString().orEmpty()
+            val newPw = newPwdEt.text.toString()
+            dlgRef?.dismiss()
+            ioExecutor.execute {
+                try {
+                    val res = ApiClient.bindEmail(url, tok, em, newPw, curPw)
+                    Prefs.saveAccountSession(this, res.token, res.user.email, res.user.displayName, res.user.isOwner)
+                    runOnUiThread {
+                        currentProfile = res.user
+                        tokenInput.setText(res.token)
+                        renderAccountCardUi()
+                        refreshAccountProfileAsync()
+                        Toast.makeText(this, "✅ 邮箱绑定成功：${res.user.email}", Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this, "绑定失败：${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
             }
-            .show()
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(10) })
+        btnRow.addView(okBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+        card.addView(btnRow)
+        dlgRef = UiKit.showDarkCardDialog(this, card, widthRatio = 0.90f)
     }
 
     private fun showCreateInviteDialog() {
         val url = ensureServerUrlReady() ?: return
         val tok = Prefs.getApiToken(this)
         if (tok.isBlank()) return
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
-        val noteEt = buildDialogInput("备注（例如：同事老张，可留空）")
-        box.addView(noteEt)
-
-        AlertDialog.Builder(this)
-            .setTitle("🎟️ 生成独立图库邀请码")
-            .setMessage("对方注册后会拥有完全独立的私人图库，无法看到你的照片。")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("生成并复制") { _, _ ->
-                val note = noteEt.text.toString().trim()
-                ioExecutor.execute {
-                    try {
-                        val inv = ApiClient.createInviteCode(url, tok, note = note, maxUses = 1)
-                        runOnUiThread {
-                            WeChatSender.copyTextToClipboard(this, "InviteCode", inv.code)
-                            AlertDialog.Builder(this)
-                                .setTitle("✅ 邀请码已复制到剪贴板")
-                                .setMessage("邀请码：${inv.code}\n可用次数：${inv.maxUses} 次\n\n直接发给朋友，让对方点「邀请码注册」绑定自己邮箱即可拥有独立图库。")
-                                .setPositiveButton("知道了", null)
-                                .show()
-                        }
-                    } catch (e: Exception) {
-                        runOnUiThread {
-                            Toast.makeText(this, "生成失败：${e.message}", Toast.LENGTH_LONG).show()
-                        }
+        UiKit.showInputDialog(
+            ctx = this,
+            title = "生成独立图库邀请码",
+            subtitle = "对方注册后会拥有完全独立的私人图库，无法看到你的照片。",
+            hint = "备注（例如：同事老张，可留空）",
+            confirmLabel = "生成并复制",
+        ) { note, dlg ->
+            dlg.dismiss()
+            ioExecutor.execute {
+                try {
+                    val inv = ApiClient.createInviteCode(url, tok, note = note, maxUses = 1)
+                    runOnUiThread {
+                        WeChatSender.copyTextToClipboard(this, "InviteCode", inv.code)
+                        UiKit.showInfoDialog(
+                            ctx = this,
+                            title = "✅ 邀请码已复制到剪贴板",
+                            rows = listOf(
+                                "邀请码" to inv.code,
+                                "可用次数" to "${inv.maxUses} 次",
+                                "使用方法" to "发给朋友，让对方点「邀请码注册」绑定邮箱即可拥有独立图库。",
+                            ),
+                            buttonLabel = "知道了",
+                        )
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this, "生成失败：${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
             }
-            .show()
+        }
     }
 
     private fun performLogout() {
@@ -1290,7 +1367,7 @@ class MainActivity : AppCompatActivity() {
         val types = mutableListOf<String>()
         if (Prefs.isSyncImagesEnabled(this) && Prefs.getSyncImageFormats(this).isNotEmpty()) types.add("图")
         if (Prefs.isSyncGifEnabled(this)) types.add("GIF")
-        if (Prefs.isSyncVideoEnabled(this)) types.add("视频")
+        if (Prefs.isSyncVideoEnabled(this) && Prefs.getSyncVideoFormats(this).isNotEmpty()) types.add("视频")
         val typeTag = if (types.isEmpty()) "未选格式" else types.joinToString("/")
         localSyncBtn.text = if (wl.isEmpty()) {
             "📤 本地相册无损同步（$typeTag）"
@@ -1301,9 +1378,9 @@ class MainActivity : AppCompatActivity() {
         val tc = prof?.trashCount ?: 0
         trashBtn.text = if (tc > 0) "🗑️ 回收站（$tc 项 · 保留 30 天）" else "🗑️ 回收站（保留 30 天）"
         trashBtn.background = if (tc > 0) {
-            clickableBg(Color.parseColor("#9A3412"), Color.parseColor("#7C2D12"), Color.parseColor("#FB923C"), 10)
+            UiKit.clickableBg(this, Color.parseColor("#8A3412"), Color.parseColor("#6E280E"), UiKit.Colors.ORANGE, 13)
         } else {
-            clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 10)
+            UiKit.clickableBg(this, Color.parseColor("#222531"), Color.parseColor("#2D3140"), Color.parseColor("#35394A"), 13)
         }
         if (::galleryController.isInitialized) {
             galleryController.updateTrashBadge(tc)
@@ -1321,51 +1398,74 @@ class MainActivity : AppCompatActivity() {
         }
         val url = Prefs.getServerUrl(this)
         val tok = Prefs.getApiToken(this)
-        val loading = AlertDialog.Builder(this)
-            .setTitle("🗑️ 正在加载回收站...")
-            .setCancelable(false)
-            .show()
-        ioExecutor.execute {
-            try {
-                val res = ApiClient.fetchTrash(url, tok)
-                runOnUiThread {
-                    loading.dismiss()
-                    showTrashListDialog(url, tok, res)
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    loading.dismiss()
-                    Toast.makeText(this, "加载回收站失败：${e.message}", Toast.LENGTH_LONG).show()
-                }
-            }
-        }
+        // Zero-flash Cupertino Dark Recycle Bin Modal: opens IMMEDIATELY with inline dark spinner!
+        showTrashListDialog(url, tok)
     }
 
-    private fun showTrashListDialog(url: String, tok: String, initialData: TrashListResponse) {
-        val rootBox = LinearLayout(this).apply {
+    private fun showTrashListDialog(url: String, tok: String) {
+        val modalRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(14), dp(10), dp(14), dp(6))
+            background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 22)
         }
 
+        val hdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(16), dp(14), dp(12))
+        }
+        val hdrCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        hdrCol.addView(TextView(this).apply {
+            text = "回收站（保留 30 天）"
+            textSize = 18f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
         val infoTv = TextView(this).apply {
+            text = "正在加载回收站..."
             textSize = 12f
-            setTextColor(Color.parseColor("#64748B"))
-            setPadding(0, 0, 0, dp(8))
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(0, dp(3), 0, 0)
         }
-        rootBox.addView(infoTv)
+        hdrCol.addView(infoTv)
+        val closeX = TextView(this).apply {
+            text = "✕"
+            textSize = 14f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            gravity = Gravity.CENTER
+            background = UiKit.clickableBg(this@MainActivity, Color.parseColor("#252834"), Color.parseColor("#35394A"), 0, 16)
+            UiKit.attachSpringPress(this, 0.90f)
+        }
+        hdr.addView(hdrCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        hdr.addView(closeX, LinearLayout.LayoutParams(dp(30), dp(30)))
+        modalRoot.addView(hdr)
+        modalRoot.addView(UiKit.createHairlineDivider(this))
 
+        val bodyBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
         val topActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(8))
         }
-        rootBox.addView(topActions)
+        bodyBox.addView(topActions)
 
         val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this).apply { addView(listBox) }
-        rootBox.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(360)
-        ))
+        val scroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = false
+            addView(listBox)
+        }
+        bodyBox.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(370)))
+        modalRoot.addView(bodyBox)
+
+        modalRoot.addView(UiKit.createHairlineDivider(this))
+        var dlgRef: AlertDialog? = null
+        val doneBtn = UiKit.createButton(this, "完成", "#232632", "#2F3342", "#35394A", "#F2F2F7", 12) {
+            dlgRef?.dismiss()
+        }
+        modalRoot.addView(doneBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(44)
+        ).apply { setMargins(dp(14), dp(10), dp(14), dp(14)) })
 
         var renderTrashRef: ((TrashListResponse) -> Unit)? = null
 
@@ -1374,12 +1474,17 @@ class MainActivity : AppCompatActivity() {
                 try {
                     val fresh = ApiClient.fetchTrash(url, tok)
                     runOnUiThread {
-                        renderTrashRef?.invoke(fresh)
+                        if (dlgRef?.isShowing == true) {
+                            renderTrashRef?.invoke(fresh)
+                        }
                         refreshAccountProfileAsync()
                         galleryController.refreshLibraries(silent = true)
                     }
                 } catch (e: Exception) {
-                    runOnUiThread { Toast.makeText(this, "刷新失败：${e.message}", Toast.LENGTH_SHORT).show() }
+                    runOnUiThread {
+                        infoTv.text = "加载失败：${e.message}"
+                        Toast.makeText(this, "刷新回收站失败：${e.message}", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         }
@@ -1391,8 +1496,12 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(Color.WHITE)
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
                 setPadding(dp(10), dp(6), dp(10), dp(6))
-                background = clickableBg(Color.parseColor(bgHex), Color.parseColor("#1E293B"), 0, 7)
-                setOnClickListener { onClick() }
+                background = UiKit.clickableBg(this@MainActivity, Color.parseColor(bgHex), Color.parseColor("#2D3140"), 0, 9)
+                UiKit.attachSpringPress(this, 0.94f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    onClick()
+                }
             }
         }
 
@@ -1407,22 +1516,25 @@ class MainActivity : AppCompatActivity() {
 
         fun renderTrash(data: TrashListResponse) {
             val totalSizeStr = if (data.totalBytes > 0L) " · 占 ${formatTrashSize(data.totalBytes)}" else ""
-            infoTv.text = "已删除的图片/动图/视频保留 ${data.retentionDays} 天，到期自动清理释放空间（当前 ${data.total} 项$totalSizeStr）。"
+            infoTv.text = "保留 ${data.retentionDays} 天自动清理（当前 ${data.total} 项$totalSizeStr）"
             topActions.removeAllViews()
             listBox.removeAllViews()
 
             if (data.items.isEmpty()) {
+                topActions.visibility = View.GONE
                 listBox.addView(TextView(this).apply {
-                    text = "✨ 回收站是空的\n\n在悬浮球大图预览或多选底部栏点击「🗑 删除」，文件会先进入这里保留 ${data.retentionDays} 天，随时可恢复。"
-                    textSize = 13f
-                    setTextColor(Color.parseColor("#64748B"))
-                    setPadding(dp(8), dp(24), dp(8), dp(24))
+                    text = "✨ 回收站是空的\n\n删除的图片、GIF 或视频会先保留 ${data.retentionDays} 天，随时可原样恢复。"
+                    textSize = 13.5f
+                    setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                    setLineSpacing(dp(4).toFloat(), 1.0f)
+                    setPadding(dp(12), dp(52), dp(12), dp(24))
                     gravity = Gravity.CENTER
                 })
                 return
             }
 
-            val restoreAllBtn = makeTrashMiniBtn("↩️ 全部恢复 (${data.items.size})", "#059669") {
+            topActions.visibility = View.VISIBLE
+            val restoreAllBtn = makeTrashMiniBtn("↩️ 全部恢复 (${data.items.size})", "#30D158") {
                 ioExecutor.execute {
                     try {
                         val n = ApiClient.restoreAllTrash(url, tok)
@@ -1436,29 +1548,29 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
-            val emptyBtn = makeTrashMiniBtn("🧹 清空回收站", "#B91C1C") {
-                AlertDialog.Builder(this)
-                    .setTitle("⚠️ 确认清空回收站")
-                    .setMessage("将立即彻底清理回收站内全部 ${data.items.size} 项文件并释放空间，彻底清理后无法再恢复。")
-                    .setNegativeButton("取消", null)
-                    .setPositiveButton("确认清空") { _, _ ->
-                        ioExecutor.execute {
-                            try {
-                                val n = ApiClient.emptyTrash(url, tok)
-                                runOnUiThread {
-                                    Toast.makeText(this, "✅ 已彻底清理 $n 项", Toast.LENGTH_SHORT).show()
-                                    reloadTrashFromServer()
-                                }
-                            } catch (e: Exception) {
-                                runOnUiThread { Toast.makeText(this, "清空失败：${e.message}", Toast.LENGTH_LONG).show() }
+            val emptyBtn = makeTrashMiniBtn("🧹 清空回收站", "#FF453A") {
+                UiKit.showConfirmDialog(
+                    ctx = this,
+                    title = "确认清空回收站",
+                    message = "将立即彻底清理回收站内全部 ${data.items.size} 项文件并释放空间，彻底清理后无法再恢复。",
+                    confirmLabel = "确认清空",
+                    destructive = true,
+                ) {
+                    ioExecutor.execute {
+                        try {
+                            val n = ApiClient.emptyTrash(url, tok)
+                            runOnUiThread {
+                                Toast.makeText(this, "✅ 已彻底清理 $n 项", Toast.LENGTH_SHORT).show()
+                                reloadTrashFromServer()
                             }
+                        } catch (e: Exception) {
+                            runOnUiThread { Toast.makeText(this, "清空失败：${e.message}", Toast.LENGTH_LONG).show() }
                         }
                     }
-                    .show()
+                }
             }
             topActions.addView(restoreAllBtn, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { rightMargin = dp(8) })
             topActions.addView(emptyBtn)
 
@@ -1466,13 +1578,14 @@ class MainActivity : AppCompatActivity() {
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    background = roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 10)
-                    setPadding(dp(8), dp(8), dp(10), dp(8))
+                    background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_CARD, UiKit.Colors.STROKE_SUBTLE, 14)
+                    setPadding(dp(10), dp(10), dp(10), dp(10))
                 }
 
                 val thumbView = ImageView(this).apply {
                     scaleType = ImageView.ScaleType.CENTER_CROP
-                    background = roundedBg(Color.parseColor("#0F172A"), Color.parseColor("#334155"), 8)
+                    background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_INSET, UiKit.Colors.SEPARATOR, 10)
+                    clipToOutline = true
                 }
                 card.addView(thumbView, LinearLayout.LayoutParams(dp(58), dp(58)).apply { rightMargin = dp(10) })
                 if (item.thumbUrl.isNotBlank()) {
@@ -1499,22 +1612,23 @@ class MainActivity : AppCompatActivity() {
                 }
                 rightCol.addView(TextView(this).apply {
                     text = "$kindTag$titleLabel"
-                    textSize = 12.5f
-                    setTextColor(Color.WHITE)
+                    textSize = 13f
+                    setTextColor(UiKit.Colors.TEXT_PRIMARY)
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
                     maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
                 })
                 val szStr = formatTrashSize(item.sizeBytes).let { if (it.isNotBlank()) " · $it" else "" }
                 rightCol.addView(TextView(this).apply {
-                    text = "原库：${item.libraryName}$szStr · ⏳ 剩余 ${item.daysLeft} 天"
-                    textSize = 11f
-                    setTextColor(Color.parseColor("#FCD34D"))
-                    setPadding(0, dp(2), 0, dp(6))
+                    text = "原库：${item.libraryName}$szStr · 剩余 ${item.daysLeft} 天"
+                    textSize = 11.5f
+                    setTextColor(UiKit.Colors.ORANGE)
+                    setPadding(0, dp(2), 0, dp(7))
                 })
 
                 val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
                 btnRow.addView(
-                    makeTrashMiniBtn("↩️ 恢复", "#059669") {
+                    makeTrashMiniBtn("↩️ 恢复", "#30D158") {
                         ioExecutor.execute {
                             try {
                                 val targetName = ApiClient.restoreTrashItem(url, tok, item.trashId)
@@ -1528,51 +1642,68 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     },
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { rightMargin = dp(8) }
+                    LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                        rightMargin = dp(8)
+                    }
                 )
                 btnRow.addView(
-                    makeTrashMiniBtn("✖ 彻底删除", "#991B1B") {
-                        AlertDialog.Builder(this)
-                            .setTitle("⚠️ 确认彻底删除")
-                            .setMessage("立即彻底清理「$titleLabel」？清理后无法再恢复。")
-                            .setNegativeButton("取消", null)
-                            .setPositiveButton("彻底删除") { _, _ ->
-                                ioExecutor.execute {
-                                    try {
-                                        ApiClient.permanentlyDeleteTrashItem(url, tok, item.trashId)
-                                        runOnUiThread {
-                                            Toast.makeText(this, "✅ 已彻底删除", Toast.LENGTH_SHORT).show()
-                                            reloadTrashFromServer()
-                                        }
-                                    } catch (e: Exception) {
-                                        runOnUiThread { Toast.makeText(this, "删除失败：${e.message}", Toast.LENGTH_LONG).show() }
+                    makeTrashMiniBtn("彻底删除", "#FF453A") {
+                        UiKit.showConfirmDialog(
+                            ctx = this,
+                            title = "确认彻底删除",
+                            message = "立即彻底清理「$titleLabel」？清理后无法再恢复。",
+                            confirmLabel = "彻底删除",
+                            destructive = true,
+                        ) {
+                            ioExecutor.execute {
+                                try {
+                                    ApiClient.permanentlyDeleteTrashItem(url, tok, item.trashId)
+                                    runOnUiThread {
+                                        Toast.makeText(this, "✅ 已彻底删除", Toast.LENGTH_SHORT).show()
+                                        reloadTrashFromServer()
                                     }
+                                } catch (e: Exception) {
+                                    runOnUiThread { Toast.makeText(this, "删除失败：${e.message}", Toast.LENGTH_LONG).show() }
                                 }
                             }
-                            .show()
+                        }
                     }
                 )
                 rightCol.addView(btnRow)
 
                 card.addView(rightCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 listBox.addView(card, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(8) })
             }
         }
 
-        renderTrashRef = ::renderTrash
-        renderTrash(initialData)
+        // Inline dark loading state while fetching (zero gray system popup!)
+        topActions.visibility = View.GONE
+        val loadRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(64), dp(8), dp(24))
+        }
+        loadRow.addView(ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(UiKit.Colors.BLUE)
+        }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(10) })
+        loadRow.addView(TextView(this).apply {
+            text = "正在加载回收站..."
+            textSize = 13.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+        })
+        listBox.addView(loadRow)
 
-        AlertDialog.Builder(this)
-            .setTitle("🗑️ 回收站（保留 30 天）")
-            .setView(rootBox)
-            .setPositiveButton("关闭", null)
-            .show()
+        renderTrashRef = ::renderTrash
+        val dlg = UiKit.showDarkCardDialog(this, modalRoot, widthRatio = 0.94f)
+        dlgRef = dlg
+        closeX.setOnClickListener {
+            UiKit.hapticTick(it)
+            dlg.dismiss()
+        }
+        reloadTrashFromServer()
     }
 
     private fun renderSyncProgress(prog: SyncProgress) {
@@ -1599,30 +1730,26 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val loadingDlg = AlertDialog.Builder(this)
-            .setTitle("📤 正在扫描手机相册目录...")
-            .setMessage("仅列出本地文件夹与文件类型统计，不会上传任何未勾选目录。")
-            .setCancelable(false)
-            .show()
+        // Open Sync Center IMMEDIATELY (zero flashing gray AlertDialog!), using cached albums if available and refreshing live in background!
+        val uploadTargetName = currentProfile?.uploadLibraryName?.ifBlank { "未勾选（请在图库页勾选）" } ?: ""
+        val handle = SyncCenterDialog.show(
+            ctx = this,
+            initialFolders = LocalSyncManager.cachedFolders,
+            uploadTargetName = uploadTargetName,
+        ) { startSyncNow ->
+            renderSyncButtonUi()
+            if (startSyncNow) {
+                LocalSyncManager.triggerSyncNow(this, ignoreWifiGuard = true)
+                Toast.makeText(this, "🚀 已开始 100% 原文件无损同步...", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "✅ 已保存同步设置（已选 ${Prefs.getSyncFolders(this).size} 个相册）", Toast.LENGTH_SHORT).show()
+            }
+        }
 
         ioExecutor.execute {
             val folders = LocalSyncManager.scanLocalFolders(this)
             runOnUiThread {
-                loadingDlg.dismiss()
-                val uploadTargetName = currentProfile?.uploadLibraryName?.ifBlank { "未勾选（请在图库页勾选）" } ?: ""
-                SyncCenterDialog.show(
-                    ctx = this,
-                    folders = folders,
-                    uploadTargetName = uploadTargetName,
-                ) { startSyncNow ->
-                    renderSyncButtonUi()
-                    if (startSyncNow) {
-                        LocalSyncManager.triggerSyncNow(this, ignoreWifiGuard = true)
-                        Toast.makeText(this, "🚀 已开始 100% 原文件无损同步...", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this, "✅ 已保存同步设置（已选 ${Prefs.getSyncFolders(this).size} 个相册）", Toast.LENGTH_SHORT).show()
-                    }
-                }
+                handle.updateFolders(folders)
             }
         }
     }
@@ -1739,91 +1866,81 @@ class MainActivity : AppCompatActivity() {
         val hasOverlay = Settings.canDrawOverlays(this)
         val hasMic = hasMicPermission()
 
-        overlayBtn.text = if (hasOverlay) "✅ 1. 悬浮窗权限已开启" else "⚠️ 1. 点此开启「悬浮窗」权限（必需）"
-        overlayBtn.background = clickableBg(
-            if (hasOverlay) Color.parseColor("#064E3B") else Color.parseColor("#92400E"),
-            if (hasOverlay) Color.parseColor("#047857") else Color.parseColor("#B45309"),
-            if (hasOverlay) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"),
-            10
+        bindPermRow(
+            overlayRow,
+            status = if (hasOverlay) 1 else 0,
+            title = "悬浮窗权限",
+            subtitle = if (hasOverlay) "已开启 · 支持贴边悬浮搜图" else "必需权限 · 点此前往开启",
         )
 
-        micBtn.text = if (hasMic) "✅ 2. 语音麦克风与通知权限已开启" else "🎤 2. 点此开启「语音说话」权限（推荐）"
-        micBtn.background = clickableBg(
-            if (hasMic) Color.parseColor("#064E3B") else Color.parseColor("#1E293B"),
-            if (hasMic) Color.parseColor("#047857") else Color.parseColor("#334155"),
-            if (hasMic) Color.parseColor("#10B981") else Color.parseColor("#64748B"),
-            10
+        bindPermRow(
+            micRow,
+            status = if (hasMic) 1 else -1,
+            title = "语音麦克风与通知",
+            subtitle = if (hasMic) "已开启 · 支持按住语音找图" else "推荐开启 · 用于语音找图与后台保活",
         )
 
         val watcherConnected = WeChatInputWatcherService.isConnected
         val watcherEnabled = WeChatInputWatcherService.isEnabledInSettings(this)
-        watcherBtn.text = when {
+        val watcherSub = when {
             watcherConnected -> {
-                val recentNote = if (WeChatInputWatcherService.lastInputTimeMs > 0L) {
+                if (WeChatInputWatcherService.lastInputTimeMs > 0L) {
                     val sec = ((System.currentTimeMillis() - WeChatInputWatcherService.lastInputTimeMs) / 1000L).coerceAtLeast(0L)
-                    "（已连通 · ${sec}秒前感应）"
-                } else "（已连通运行中）"
-                "✅ 3. 微信边打字边出图$recentNote"
+                    "已连通运行中 · ${sec}秒前感应"
+                } else "已连通运行中 · 边打字边出图"
             }
-            watcherEnabled -> "⚠️ 3. 微信感应已断开 · 点此重开即恢复"
-            else -> "✨ 3. 点此开启「微信边打字边出图」（推荐）"
+            watcherEnabled -> "感应已断开 · 点此重开即恢复"
+            else -> "推荐开启 · 微信边打字自动联想出图"
         }
-        watcherBtn.background = clickableBg(
-            when {
-                watcherConnected -> Color.parseColor("#064E3B")
-                watcherEnabled -> Color.parseColor("#92400E")
-                else -> Color.parseColor("#1E3A5F")
+        bindPermRow(
+            watcherRow,
+            status = when {
+                watcherConnected -> 1
+                watcherEnabled -> 0
+                else -> -1
             },
-            when {
-                watcherConnected -> Color.parseColor("#047857")
-                watcherEnabled -> Color.parseColor("#B45309")
-                else -> Color.parseColor("#1D4ED8")
-            },
-            when {
-                watcherConnected -> Color.parseColor("#10B981")
-                watcherEnabled -> Color.parseColor("#F59E0B")
-                else -> Color.parseColor("#38BDF8")
-            },
-            10
+            title = "微信边打字边出图",
+            subtitle = watcherSub,
         )
 
         if (isXiaomiDevice()) {
-            bgPopupBtn.visibility = android.view.View.VISIBLE
+            bgPopupRow.row.visibility = View.VISIBLE
+            bgPopupRow.divider?.visibility = View.VISIBLE
             val hasBgPopup = isMiuiBgStartAllowed()
-            bgPopupBtn.text = if (hasBgPopup) "✅ 4. 小米「后台弹出界面」已开启（转发直达）" else "⚠️ 4. 开启小米「后台弹出界面」（转发微信必需）"
-            bgPopupBtn.background = clickableBg(
-                if (hasBgPopup) Color.parseColor("#064E3B") else Color.parseColor("#92400E"),
-                if (hasBgPopup) Color.parseColor("#047857") else Color.parseColor("#B45309"),
-                if (hasBgPopup) Color.parseColor("#10B981") else Color.parseColor("#F59E0B"),
-                10
+            bindPermRow(
+                bgPopupRow,
+                status = if (hasBgPopup) 1 else 0,
+                title = "小米「后台弹出界面」",
+                subtitle = if (hasBgPopup) "已开启 · 转发微信一键直达" else "转发微信必需 · 点此设为始终允许",
             )
         } else {
-            bgPopupBtn.visibility = android.view.View.GONE
+            bgPopupRow.row.visibility = View.GONE
+            bgPopupRow.divider?.visibility = View.GONE
         }
 
         val batteryOk = isIgnoringBatteryOptimizations()
         val autostartOk = isMiuiAutostartAllowed()
         val keepAliveOk = batteryOk && autostartOk
-        keepAliveBtn.text = when {
-            keepAliveOk -> "✅ 5. 防杀无障碍保活已开启（省电无限制）"
-            !batteryOk -> "🛡️ 5. 开启「省电无限制」（防无障碍掉线 · 推荐）"
-            else -> "🛡️ 5. 开启小米「允许自启动」（防无障碍掉线 · 推荐）"
-        }
-        keepAliveBtn.background = clickableBg(
-            if (keepAliveOk) Color.parseColor("#064E3B") else Color.parseColor("#1E3A5F"),
-            if (keepAliveOk) Color.parseColor("#047857") else Color.parseColor("#1D4ED8"),
-            if (keepAliveOk) Color.parseColor("#10B981") else Color.parseColor("#38BDF8"),
-            10
+        bindPermRow(
+            keepAliveRow,
+            status = if (keepAliveOk) 1 else -1,
+            title = "防杀无障碍保活",
+            subtitle = when {
+                keepAliveOk -> "已开启 · 省电无限制"
+                !batteryOk -> "建议开启「省电无限制」防息屏掉线"
+                else -> "建议开启小米「允许自启动」防后台被杀"
+            },
         )
 
         val running = FloatingSearchService.isRunning
-        toggleServiceBtn.text = if (running) "🛑 关闭微信贴边悬浮搜图球" else "🚀 开启微信贴边悬浮搜图球"
-        toggleServiceBtn.setTextColor(if (running) Color.WHITE else Color.parseColor("#052E16"))
-        toggleServiceBtn.background = clickableBg(
-            if (running) Color.parseColor("#DC2626") else Color.parseColor("#10B981"),
-            if (running) Color.parseColor("#B91C1C") else Color.parseColor("#059669"),
+        toggleServiceBtn.text = if (running) "停止微信悬浮搜图球" else "开启微信悬浮搜图球"
+        toggleServiceBtn.setTextColor(Color.WHITE)
+        toggleServiceBtn.background = UiKit.clickableBg(
+            this,
+            if (running) UiKit.Colors.RED else UiKit.Colors.BLUE,
+            if (running) UiKit.Colors.RED_PRESSED else UiKit.Colors.BLUE_PRESSED,
             0,
-            12
+            14
         )
     }
 

@@ -1,5 +1,6 @@
 package com.qubaobao.picturemanager
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Matrix
 import android.view.GestureDetector
@@ -11,11 +12,11 @@ import android.widget.ImageView
 import kotlin.math.abs
 
 /**
- * Flagship interactive photo view shared by BOTH WeChat Floating Preview and In-App Gallery Viewer:
- * - Smooth two-finger pinch-to-zoom (1.0x .. 4.5x) centered at pinch focal point
- * - Double-tap 1.0x <-> 2.4x zoom centered at tap point
- * - Smooth panning when zoomed, cleanly yielding horizontal swipes to parent pager at 1.0x
- * - Silky downward pull-to-dismiss gesture with real-time scale & backdrop fade feedback
+ * Apple Photos-grade interactive photo view shared by WeChat Floating Preview and In-App Gallery Viewer:
+ * - Animated double-tap zoom (1.0x <-> 2.4x) smoothly centered on tap focal point
+ * - Smooth pinch-to-zoom (1.0x .. 4.5x) with subtle rubber-band elasticity (0.86x .. 5.1x) & spring settle
+ * - Bounded pan when zoomed; cleanly yields horizontal swipes to parent pager at 1.0x
+ * - Silky pull-down-to-dismiss with Taptic threshold tick, progressive scale & backdrop fade
  */
 class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
 
@@ -33,11 +34,13 @@ class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
     private var downY = 0f
     private var isPanning = false
     private var isDismissDragging = false
+    private var crossedDismissThreshold = false
     private var dismissing = false
     private var velocityTracker: VelocityTracker? = null
+    private var zoomAnimator: ValueAnimator? = null
 
     private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
-    private val dismissThresholdPx = 135f * ctx.resources.displayMetrics.density
+    private val dismissThresholdPx = 130f * ctx.resources.displayMetrics.density
     private val scaleDetector: ScaleGestureDetector
     private val gestureDetector: GestureDetector
 
@@ -45,37 +48,46 @@ class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
         scaleType = ScaleType.FIT_CENTER
         scaleDetector = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                zoomAnimator?.cancel()
                 if (isDismissDragging) cancelDismissDrag()
+                if (scaleType != ScaleType.MATRIX) initBaseMatrix()
                 return true
             }
 
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 val prev = curScale
-                curScale = (curScale * d.scaleFactor).coerceIn(1f, 4.5f)
-                if (curScale <= 1.02f) {
-                    resetZoom()
-                } else {
-                    if (scaleType != ScaleType.MATRIX) initBaseMatrix()
-                    val factor = curScale / prev
-                    imgMatrix.postScale(factor, factor, d.focusX, d.focusY)
-                    clampTranslation()
-                    imageMatrix = imgMatrix
+                // Allow soft rubber-band overshoot (0.86x..5.1x) that springs back cleanly on release
+                val rawNext = curScale * d.scaleFactor
+                curScale = when {
+                    rawNext < 1f -> (1f - (1f - rawNext) * 0.35f).coerceAtLeast(0.86f)
+                    rawNext > 4.5f -> (4.5f + (rawNext - 4.5f) * 0.30f).coerceAtMost(5.1f)
+                    else -> rawNext
                 }
+                if (scaleType != ScaleType.MATRIX) initBaseMatrix()
+                val factor = curScale / prev
+                imgMatrix.postScale(factor, factor, d.focusX, d.focusY)
+                clampTranslation()
+                imageMatrix = imgMatrix
                 return true
+            }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                when {
+                    curScale <= 1.03f -> animateScaleTo(1f, detector.focusX, detector.focusY)
+                    curScale > 4.5f -> animateScaleTo(4.5f, detector.focusX, detector.focusY)
+                }
             }
         })
 
         gestureDetector = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDoubleTap(e: MotionEvent): Boolean {
                 if (isDismissDragging) cancelDismissDrag()
-                if (curScale > 1.2f) {
-                    resetZoom()
+                UiKit.hapticTick(this@InteractivePhotoView)
+                if (curScale > 1.15f) {
+                    animateScaleTo(1f, e.x, e.y)
                 } else {
-                    initBaseMatrix()
-                    curScale = 2.4f
-                    imgMatrix.postScale(curScale, curScale, e.x, e.y)
-                    clampTranslation()
-                    imageMatrix = imgMatrix
+                    if (scaleType != ScaleType.MATRIX) initBaseMatrix()
+                    animateScaleTo(2.4f, e.x, e.y)
                 }
                 return true
             }
@@ -85,6 +97,37 @@ class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
                 return true
             }
         })
+    }
+
+    private fun animateScaleTo(targetScale: Float, focusX: Float, focusY: Float) {
+        zoomAnimator?.cancel()
+        if (drawable == null || width <= 0 || height <= 0) {
+            if (targetScale <= 1.01f) resetZoom()
+            return
+        }
+        if (scaleType != ScaleType.MATRIX) initBaseMatrix()
+        val startScale = curScale
+        var lastVal = startScale
+        zoomAnimator = ValueAnimator.ofFloat(startScale, targetScale).apply {
+            duration = 250L
+            interpolator = UiKit.APPLE_EASE_OUT
+            addUpdateListener { anim ->
+                val v = anim.animatedValue as Float
+                val factor = if (lastVal > 0f) v / lastVal else 1f
+                lastVal = v
+                curScale = v
+                imgMatrix.postScale(factor, factor, focusX, focusY)
+                clampTranslation()
+                imageMatrix = imgMatrix
+                if (anim.animatedFraction >= 1f && targetScale <= 1.01f) {
+                    curScale = 1f
+                    imgMatrix.reset()
+                    scaleType = ScaleType.FIT_CENTER
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                }
+            }
+            start()
+        }
     }
 
     private fun initBaseMatrix() {
@@ -141,9 +184,11 @@ class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
     }
 
     fun resetZoom() {
+        zoomAnimator?.cancel()
         curScale = 1f
         isPanning = false
         isDismissDragging = false
+        crossedDismissThreshold = false
         dismissing = false
         animate().cancel()
         translationY = 0f
@@ -159,7 +204,15 @@ class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
 
     private fun cancelDismissDrag() {
         isDismissDragging = false
-        animate().translationY(0f).translationX(0f).scaleX(1f).scaleY(1f).setDuration(180).start()
+        crossedDismissThreshold = false
+        animate()
+            .translationY(0f)
+            .translationX(0f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(240L)
+            .setInterpolator(UiKit.APPLE_EASE_OUT)
+            .start()
         onDismissDragProgress?.invoke(0f)
         parent?.requestDisallowInterceptTouchEvent(false)
     }
@@ -190,6 +243,7 @@ class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
                 lastY = event.y
                 isPanning = curScale > 1.02f
                 isDismissDragging = false
+                crossedDismissThreshold = false
                 parent?.requestDisallowInterceptTouchEvent(curScale > 1.02f)
             }
 
@@ -209,16 +263,23 @@ class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
                 } else if (onSwipeDownDismiss != null) {
                     val totalDx = event.rawX - downX
                     val totalDy = event.rawY - downY
-                    if (!isDismissDragging && totalDy > touchSlop * 1.15f && totalDy > abs(totalDx) * 1.25f) {
+                    if (!isDismissDragging && totalDy > touchSlop * 1.1f && totalDy > abs(totalDx) * 1.2f) {
                         isDismissDragging = true
                         parent?.requestDisallowInterceptTouchEvent(true)
                     }
                     if (isDismissDragging) {
                         val dragY = totalDy.coerceAtLeast(0f)
-                        val progress = (dragY / (dismissThresholdPx * 2.2f)).coerceIn(0f, 1f)
+                        val nowCrossed = dragY >= dismissThresholdPx
+                        if (nowCrossed && !crossedDismissThreshold) {
+                            crossedDismissThreshold = true
+                            UiKit.hapticTick(this)
+                        } else if (!nowCrossed && crossedDismissThreshold) {
+                            crossedDismissThreshold = false
+                        }
+                        val progress = (dragY / (dismissThresholdPx * 2.15f)).coerceIn(0f, 1f)
                         translationY = dragY
-                        translationX = totalDx * 0.35f
-                        val s = 1f - progress * 0.26f
+                        translationX = totalDx * 0.32f
+                        val s = 1f - progress * 0.28f
                         scaleX = s
                         scaleY = s
                         onDismissDragProgress?.invoke(progress)
@@ -236,16 +297,17 @@ class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
                 if (isDismissDragging) {
                     isDismissDragging = false
                     val shouldDismiss = event.actionMasked == MotionEvent.ACTION_UP &&
-                        (translationY >= dismissThresholdPx || (translationY > touchSlop * 2 && vy > 1100f))
+                        (translationY >= dismissThresholdPx || (translationY > touchSlop * 2 && vy > 1050f))
                     if (shouldDismiss) {
                         dismissing = true
                         val targetY = (height.takeIf { it > 0 } ?: 1200).toFloat()
                         animate()
                             .translationY(targetY * 0.45f)
-                            .scaleX(0.65f)
-                            .scaleY(0.65f)
+                            .scaleX(0.62f)
+                            .scaleY(0.62f)
                             .alpha(0f)
-                            .setDuration(170)
+                            .setDuration(190L)
+                            .setInterpolator(UiKit.APPLE_EASE_OUT)
                             .withEndAction {
                                 dismissing = false
                                 onSwipeDownDismiss?.invoke()
@@ -261,5 +323,10 @@ class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
             }
         }
         return true
+    }
+
+    override fun onDetachedFromWindow() {
+        zoomAnimator?.cancel()
+        super.onDetachedFromWindow()
     }
 }

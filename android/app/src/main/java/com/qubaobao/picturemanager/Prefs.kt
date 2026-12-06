@@ -18,8 +18,11 @@ object Prefs {
     private const val KEY_SYNC_GIF = "sync_gif_enabled"
     private const val KEY_SYNC_VIDEO = "sync_video_enabled"
     private const val KEY_SYNC_IMAGE_FORMATS = "sync_image_formats"
+    private const val KEY_SYNC_VIDEO_FORMATS = "sync_video_formats"
     private const val KEY_GALLERY_GRID_COLS = "gallery_grid_cols"
     private const val KEY_AUTO_CLEAR_SEARCH_ENABLED = "auto_clear_search_enabled"
+    private const val KEY_AUTO_CLEAR_ON_CHAT_SWITCH = "auto_clear_on_chat_switch"
+    private const val KEY_AUTO_CLEAR_ON_TIMEOUT = "auto_clear_on_timeout"
     private const val KEY_AUTO_CLEAR_SEARCH_SECONDS = "auto_clear_search_seconds"
     private const val SYNC_CACHE_PREFS = "qubaobao_sync_cache"
 
@@ -28,6 +31,7 @@ object Prefs {
     const val MAX_AUTO_CLEAR_SEARCH_SECONDS = 3600
 
     val ALL_IMAGE_FORMATS: List<String> = listOf("jpg", "png", "webp", "heic", "bmp", "avif")
+    val ALL_VIDEO_FORMATS: List<String> = listOf("mp4", "mov", "mkv", "webm")
 
     fun getServerUrl(ctx: Context): String {
         val raw = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
@@ -187,6 +191,20 @@ object Prefs {
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putStringSet(KEY_SYNC_IMAGE_FORMATS, clean).apply()
     }
 
+    fun getSyncVideoFormats(ctx: Context): LinkedHashSet<String> {
+        val sp = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        if (!sp.contains(KEY_SYNC_VIDEO_FORMATS)) {
+            return LinkedHashSet(ALL_VIDEO_FORMATS)
+        }
+        val raw = sp.getStringSet(KEY_SYNC_VIDEO_FORMATS, emptySet()).orEmpty()
+        return LinkedHashSet(raw.map { it.lowercase() }.filter { it in ALL_VIDEO_FORMATS })
+    }
+
+    fun setSyncVideoFormats(ctx: Context, formats: Collection<String>) {
+        val clean = formats.map { it.lowercase() }.filter { it in ALL_VIDEO_FORMATS }.toSet()
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putStringSet(KEY_SYNC_VIDEO_FORMATS, clean).apply()
+    }
+
     fun getGalleryGridColumns(ctx: Context): Int {
         return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
             .getInt(KEY_GALLERY_GRID_COLS, 3)
@@ -209,6 +227,30 @@ object Prefs {
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_AUTO_CLEAR_SEARCH_ENABLED, enabled)
+            .apply()
+    }
+
+    fun isAutoClearOnChatSwitchEnabled(ctx: Context): Boolean {
+        return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_CLEAR_ON_CHAT_SWITCH, true)
+    }
+
+    fun setAutoClearOnChatSwitchEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_CLEAR_ON_CHAT_SWITCH, enabled)
+            .apply()
+    }
+
+    fun isAutoClearOnTimeoutEnabled(ctx: Context): Boolean {
+        return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_AUTO_CLEAR_ON_TIMEOUT, true)
+    }
+
+    fun setAutoClearOnTimeoutEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_CLEAR_ON_TIMEOUT, enabled)
             .apply()
     }
 

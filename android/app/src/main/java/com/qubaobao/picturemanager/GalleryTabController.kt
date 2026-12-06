@@ -47,7 +47,7 @@ class GalleryTabController(
     private val thumbPool = Executors.newFixedThreadPool(4)
 
     val rootView: FrameLayout = FrameLayout(activity).apply {
-        setBackgroundColor(Color.parseColor("#0A0E14"))
+        setBackgroundColor(UiKit.Colors.BG_CANVAS)
     }
 
     // Layer 1: Album Cover Grid
@@ -202,11 +202,15 @@ class GalleryTabController(
             setPadding(dp(12), dp(7), dp(12), dp(7))
             background = clickableBg(
                 Color.parseColor(bgHex),
-                Color.parseColor("#1E293B"),
+                UiKit.Colors.SURFACE_CARD_PRESSED,
                 strokeHex?.let { Color.parseColor(it) } ?: 0,
                 18
             )
-            setOnClickListener { onClick() }
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                onClick()
+            }
         }
     }
 
@@ -291,28 +295,29 @@ class GalleryTabController(
     private fun buildAlbumsLayer() {
         albumsLayer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0A0E14"))
+            setBackgroundColor(UiKit.Colors.BG_CANVAS)
             isFocusable = true
             isFocusableInTouchMode = true
         }
 
-        // Top Header
+        // Top Header (iOS Large Title feel)
         val hdr = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(10))
+            setPadding(dp(18), dp(18), dp(16), dp(10))
         }
         val titleCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         titleCol.addView(TextView(activity).apply {
             text = "图库"
-            textSize = 22f
-            setTextColor(Color.parseColor("#F8FAFC"))
+            textSize = 26f
+            letterSpacing = -0.02f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         })
         albumsSubTitle = TextView(activity).apply {
             text = "点击任意图库即可浏览、搜图与管理"
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
             setPadding(0, dp(2), 0, 0)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -320,19 +325,19 @@ class GalleryTabController(
         titleCol.addView(albumsSubTitle)
         hdr.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-        trashPillBtn = makePill("🗑️ 回收站", "#1E293B", "#F8FAFC", "#334155") { onOpenTrash() }
-        val newLibPill = makePill("＋ 新建", "#0284C7", "#FFFFFF", "#38BDF8") { showCreateLibraryDialog() }
+        trashPillBtn = makePill("🗑️ 回收站", "#1E212B", "#E5E5EA", "#2E3240") { onOpenTrash() }
+        val newLibPill = makePill("＋ 新建", "#0A84FF", "#FFFFFF", null) { showCreateLibraryDialog() }
         hdr.addView(trashPillBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { rightMargin = dp(8) })
         hdr.addView(newLibPill)
         albumsLayer.addView(hdr)
 
-        // Inline Global Search Bar
+        // Inline Global Search Bar (Cupertino Search Pill)
         val searchBox = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#263348"), 22)
+            background = roundedBg(UiKit.Colors.SURFACE_CARD, UiKit.Colors.STROKE_SUBTLE, 14)
             setPadding(dp(14), dp(2), dp(6), dp(2))
         }
         globalSearchInput = EditText(activity).apply {
@@ -621,8 +626,15 @@ class GalleryTabController(
                 }
             }
 
-            holder.card.setOnClickListener { openAlbum(lib) }
-            holder.settingsBtn.setOnClickListener { showAlbumSettingsDialog(lib) }
+            UiKit.attachSpringPress(holder.card, scaleDown = 0.97f, dimAlpha = 0.92f)
+            holder.card.setOnClickListener {
+                UiKit.hapticTick(it)
+                openAlbum(lib)
+            }
+            holder.settingsBtn.setOnClickListener {
+                UiKit.hapticTick(it)
+                showAlbumSettingsDialog(lib)
+            }
         }
     }
 
@@ -651,26 +663,30 @@ class GalleryTabController(
     private fun buildBrowserLayer() {
         browserLayer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0A0E14"))
+            setBackgroundColor(UiKit.Colors.BG_OLED)
             visibility = View.GONE
             isFocusable = true
             isFocusableInTouchMode = true
         }
 
-        // Top Navigation Header
+        // Top Navigation Header (Cupertino Translucent Nav Bar)
         val topBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#0F1623"))
-            setPadding(dp(8), dp(10), dp(12), dp(10))
+            setBackgroundColor(UiKit.Colors.SURFACE_MODAL)
+            setPadding(dp(8), dp(12), dp(12), dp(10))
         }
         val backBtn = TextView(activity).apply {
             text = "‹ 返回"
-            textSize = 15f
-            setTextColor(Color.parseColor("#38BDF8"))
+            textSize = 15.5f
+            setTextColor(UiKit.Colors.BLUE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(dp(8), dp(8), dp(12), dp(8))
-            setOnClickListener { handleBackPressed() }
+            UiKit.attachSpringPress(this, 0.93f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                handleBackPressed()
+            }
         }
         val titleCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         browserTitle = TextView(activity).apply {
@@ -958,8 +974,12 @@ class GalleryTabController(
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
-            background = clickableBg(Color.parseColor(normalHex), Color.parseColor(pressedHex), 0, 10)
-            setOnClickListener { onClick() }
+            background = clickableBg(Color.parseColor(normalHex), Color.parseColor(pressedHex), 0, 12)
+            UiKit.attachSpringPress(this, 0.95f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                onClick()
+            }
         }
     }
 
@@ -977,12 +997,28 @@ class GalleryTabController(
         Prefs.setGalleryGridColumns(activity, clamped)
         photoGridLm.spanCount = clamped
         browserZoomBtn.text = formatZoomLabel(clamped)
+        UiKit.hapticTick(photosRecycler)
         // Re-bind pool cleanly so square cell heights recalculate smoothly
         photosRecycler.recycledViewPool.clear()
         photoAdapter.notifyDataSetChanged()
         if (showToast) {
             Toast.makeText(activity, "预览视图已切换：${formatZoomLabel(clamped).removePrefix("⊞ ")}", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun animatePushBrowser() {
+        val w = (rootView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels).toFloat()
+        browserLayer.animate().cancel()
+        browserLayer.visibility = View.VISIBLE
+        browserLayer.translationX = w * 0.22f
+        browserLayer.alpha = 0.65f
+        browserLayer.animate()
+            .translationX(0f)
+            .alpha(1f)
+            .setDuration(230L)
+            .setInterpolator(UiKit.APPLE_EASE_OUT)
+            .withEndAction { albumsLayer.visibility = View.GONE }
+            .start()
     }
 
     private fun openAlbum(lib: LibraryInfo) {
@@ -999,8 +1035,7 @@ class GalleryTabController(
         updateFolderBtnUi()
         exitMultiSelect()
 
-        albumsLayer.visibility = View.GONE
-        browserLayer.visibility = View.VISIBLE
+        animatePushBrowser()
         clearSearchFocusAndHideKeyboard()
         loadPhotos(reset = true)
     }
@@ -1019,16 +1054,27 @@ class GalleryTabController(
         updateFolderBtnUi()
         exitMultiSelect()
 
-        albumsLayer.visibility = View.GONE
-        browserLayer.visibility = View.VISIBLE
+        animatePushBrowser()
         clearSearchFocusAndHideKeyboard()
         loadPhotos(reset = true)
     }
 
     private fun closeBrowser() {
         exitMultiSelect()
-        browserLayer.visibility = View.GONE
         albumsLayer.visibility = View.VISIBLE
+        val w = (rootView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels).toFloat()
+        browserLayer.animate().cancel()
+        browserLayer.animate()
+            .translationX(w * 0.20f)
+            .alpha(0f)
+            .setDuration(180L)
+            .setInterpolator(UiKit.APPLE_EASE_OUT)
+            .withEndAction {
+                browserLayer.visibility = View.GONE
+                browserLayer.translationX = 0f
+                browserLayer.alpha = 1f
+            }
+            .start()
         clearSearchFocusAndHideKeyboard()
         refreshLibraries(silent = true)
     }
@@ -1139,26 +1185,103 @@ class GalleryTabController(
                         Toast.makeText(activity, "当前图库暂无目录分类", Toast.LENGTH_SHORT).show()
                         return@post
                     }
-                    val names = folders.map { "${it.name}（${it.count}张）" }.toTypedArray()
-                    val checked = BooleanArray(folders.size) { selectedFolders.contains(folders[it].name) }
                     val draft = LinkedHashSet(selectedFolders)
-                    AlertDialog.Builder(activity)
-                        .setTitle("📁 限定目录筛选（可多选）")
-                        .setMultiChoiceItems(names, checked) { _, which, isChecked ->
-                            if (isChecked) draft.add(folders[which].name) else draft.remove(folders[which].name)
+                    val card = LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+                        setPadding(dp(18), dp(18), dp(18), dp(16))
+                    }
+                    card.addView(TextView(activity).apply {
+                        text = "限定目录筛选"
+                        textSize = 17f
+                        setTextColor(UiKit.Colors.TEXT_PRIMARY)
+                        setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        setPadding(dp(2), 0, dp(2), dp(10))
+                    })
+                    val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                    val scroll = ScrollView(activity).apply {
+                        isVerticalScrollBarEnabled = false
+                        addView(listCol)
+                    }
+                    var dlgRef: AlertDialog? = null
+
+                    fun renderRows() {
+                        listCol.removeAllViews()
+                        for (f in folders) {
+                            val checked = draft.contains(f.name)
+                            val row = LinearLayout(activity).apply {
+                                orientation = LinearLayout.HORIZONTAL
+                                gravity = Gravity.CENTER_VERTICAL
+                                background = UiKit.clickableBg(
+                                    activity,
+                                    if (checked) Color.parseColor("#11233A") else UiKit.Colors.SURFACE_INSET,
+                                    UiKit.Colors.SURFACE_CARD_PRESSED,
+                                    if (checked) UiKit.Colors.BLUE else UiKit.Colors.SEPARATOR,
+                                    12
+                                )
+                                setPadding(dp(12), dp(10), dp(12), dp(10))
+                                setOnClickListener {
+                                    UiKit.hapticTick(this)
+                                    if (draft.contains(f.name)) draft.remove(f.name) else draft.add(f.name)
+                                    renderRows()
+                                }
+                            }
+                            row.addView(TextView(activity).apply {
+                                text = f.name
+                                textSize = 14f
+                                setTextColor(if (checked) Color.WHITE else Color.parseColor("#E5E5EA"))
+                                setTypeface(typeface, if (checked) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+                            row.addView(TextView(activity).apply {
+                                text = "${f.count}张"
+                                textSize = 12f
+                                setTextColor(if (checked) UiKit.Colors.TEAL else UiKit.Colors.TEXT_SECONDARY)
+                            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) })
+                            row.addView(TextView(activity).apply {
+                                text = if (checked) "✓" else ""
+                                textSize = 12.5f
+                                setTextColor(Color.WHITE)
+                                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                                gravity = Gravity.CENTER
+                                background = UiKit.roundedBg(
+                                    activity,
+                                    if (checked) UiKit.Colors.BLUE else Color.parseColor("#181B24"),
+                                    if (checked) Color.parseColor("#5AC8FA") else Color.parseColor("#48484A"),
+                                    11
+                                )
+                            }, LinearLayout.LayoutParams(dp(22), dp(22)))
+                            listCol.addView(row, LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                            ).apply { bottomMargin = dp(7) })
                         }
-                        .setNeutralButton("全部目录") { _, _ ->
-                            selectedFolders.clear()
-                            updateFolderBtnUi()
-                            loadPhotos(reset = true)
-                        }
-                        .setNegativeButton("取消", null)
-                        .setPositiveButton("确定") { _, _ ->
-                            selectedFolders = draft
-                            updateFolderBtnUi()
-                            loadPhotos(reset = true)
-                        }
-                        .show()
+                    }
+                    renderRows()
+
+                    val maxH = (activity.resources.displayMetrics.heightPixels * 0.45f).toInt().coerceAtLeast(dp(220))
+                    card.addView(scroll, LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        if (folders.size > 6) maxH else LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(12) })
+
+                    val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                    val resetBtn = UiKit.createButton(activity, "全部目录", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) {
+                        selectedFolders.clear()
+                        updateFolderBtnUi()
+                        dlgRef?.dismiss()
+                        loadPhotos(reset = true)
+                    }
+                    val okBtn = UiKit.createButton(activity, "确定筛选", "#0A84FF", "#0070E0", null, "#FFFFFF", 12) {
+                        selectedFolders = draft
+                        updateFolderBtnUi()
+                        dlgRef?.dismiss()
+                        loadPhotos(reset = true)
+                    }
+                    btnRow.addView(resetBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(10) })
+                    btnRow.addView(okBtn, LinearLayout.LayoutParams(0, dp(44), 1.25f))
+                    card.addView(btnRow)
+                    dlgRef = UiKit.showDarkCardDialog(activity, card)
                 }
             } catch (e: Exception) {
                 mainHandler.post { Toast.makeText(activity, "获取目录失败：${e.message}", Toast.LENGTH_SHORT).show() }
@@ -1466,7 +1589,18 @@ class GalleryTabController(
 
         viewerAdapter.notifyDataSetChanged()
         viewerPager.scrollToPosition(pos)
+        viewerLayer.animate().cancel()
         viewerLayer.visibility = View.VISIBLE
+        viewerLayer.alpha = 0f
+        viewerLayer.scaleX = 0.94f
+        viewerLayer.scaleY = 0.94f
+        viewerLayer.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(200L)
+            .setInterpolator(UiKit.APPLE_EASE_OUT)
+            .start()
         viewerLayer.requestFocus()
         hideKeyboard(viewerLayer)
         onImmersiveChanged(true)
@@ -1475,11 +1609,24 @@ class GalleryTabController(
 
     private fun closeViewer() {
         stopAllVisibleVideos()
-        viewerLayer.visibility = View.GONE
-        viewerLayer.setBackgroundColor(Color.BLACK)
-        setBackgroundSearchFocusable(true)
-        clearSearchFocusAndHideKeyboard()
-        onImmersiveChanged(false)
+        viewerLayer.animate().cancel()
+        viewerLayer.animate()
+            .alpha(0f)
+            .scaleX(0.95f)
+            .scaleY(0.95f)
+            .setDuration(150L)
+            .setInterpolator(UiKit.APPLE_EASE_OUT)
+            .withEndAction {
+                viewerLayer.visibility = View.GONE
+                viewerLayer.alpha = 1f
+                viewerLayer.scaleX = 1f
+                viewerLayer.scaleY = 1f
+                viewerLayer.setBackgroundColor(Color.BLACK)
+                setBackgroundSearchFocusable(true)
+                clearSearchFocusAndHideKeyboard()
+                onImmersiveChanged(false)
+            }
+            .start()
     }
 
     private fun updateViewerOverlay() {
@@ -1507,20 +1654,16 @@ class GalleryTabController(
 
     private fun showCurrentItemInfo() {
         val item = currentViewerItem() ?: return
-        val lines = mutableListOf<String>()
-        lines.add("所属图库：${item.libraryName.ifBlank { activeLibrary?.name ?: "-" }}")
-        lines.add("所在目录：${item.folder.ifBlank { "未分类" }}")
-        if (item.origName.isNotBlank()) lines.add("原文件名：${item.origName}")
-        lines.add("格式类型：${item.ext.uppercase(Locale.US)}（${item.mediaKind}）")
-        if (item.sizeBytes > 0L) lines.add("文件大小：${item.formatSize()}（原图无损）")
-        if (item.width > 0 && item.height > 0) lines.add("分辨率：${item.width} × ${item.height}")
-        if (item.cap.isNotBlank()) lines.add("日期：${item.cap}")
-        if (item.summary.isNotBlank()) lines.add("标签摘要：${item.summary}")
-        AlertDialog.Builder(activity)
-            .setTitle("ⓘ 图片详情")
-            .setMessage(lines.joinToString("\n"))
-            .setPositiveButton("知道了", null)
-            .show()
+        val rows = mutableListOf<Pair<String, String>>()
+        rows.add("所属图库" to item.libraryName.ifBlank { activeLibrary?.name ?: "-" })
+        rows.add("所在目录" to item.folder.ifBlank { "未分类" })
+        if (item.origName.isNotBlank()) rows.add("原文件名" to item.origName)
+        rows.add("格式类型" to "${item.ext.uppercase(Locale.US)}（${item.mediaKind}）")
+        if (item.sizeBytes > 0L) rows.add("文件大小" to "${item.formatSize()}（原图无损）")
+        if (item.width > 0 && item.height > 0) rows.add("分辨率" to "${item.width} × ${item.height}")
+        if (item.cap.isNotBlank()) rows.add("拍摄/入库" to item.cap)
+        if (item.summary.isNotBlank()) rows.add("AI 摘要" to item.summary)
+        UiKit.showInfoDialog(activity, "媒体详情", rows, buttonLabel = "完成")
     }
 
     private fun sendItemToWeChat(item: PictureItem) {
@@ -1671,80 +1814,147 @@ class GalleryTabController(
             return
         }
 
-        val labels = writableLibs.map { "${it.name}（${it.itemCount}张）" }.toTypedArray()
         val chosen = LinkedHashSet<String>()
-        val title = if (isMove) "📦 移动 ${items.size} 项到目标图库" else "📋 复制 ${items.size} 项到目标图库（可多选）"
+        if (isMove) chosen.add(writableLibs[0].id)
+        val title = if (isMove) "移动 ${items.size} 项到图库" else "复制 ${items.size} 项到图库（可多选）"
 
-        val builder = AlertDialog.Builder(activity).setTitle(title)
-        if (isMove) {
-            var pickedIdx = 0
-            chosen.add(writableLibs[0].id)
-            builder.setSingleChoiceItems(labels, 0) { _, which ->
-                pickedIdx = which
-                chosen.clear()
-                chosen.add(writableLibs[pickedIdx].id)
-            }
-        } else {
-            val checked = BooleanArray(writableLibs.size) { false }
-            builder.setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                if (isChecked) chosen.add(writableLibs[which].id) else chosen.remove(writableLibs[which].id)
-            }
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(18), dp(18), dp(16))
         }
+        card.addView(TextView(activity).apply {
+            text = title
+            textSize = 17f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(2), 0, dp(2), dp(10))
+        })
 
-        builder
-            .setNegativeButton("取消", null)
-            .setPositiveButton(if (isMove) "确认移动" else "确认复制") { _, _ ->
-                if (chosen.isEmpty()) {
-                    Toast.makeText(activity, "请至少选择 1 个目标图库", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                val targetIds = chosen.toList()
-                val pairs = items.map { Pair(it.libraryId.ifBlank { curLibId }, it.id) }
-                Toast.makeText(activity, if (isMove) "正在迁移 ${pairs.size} 项..." else "正在复制 ${pairs.size} 项...", Toast.LENGTH_SHORT).show()
-                ioPool.execute {
-                    try {
-                        val res = ApiClient.transferItems(url, tok, action, pairs, targetIds)
-                        mainHandler.post {
-                            val targetNames = res.targetNames.joinToString("、")
-                            if (res.ok) {
-                                val msg = if (isMove) {
-                                    "✅ 已移动 ${res.transferred} 项到「$targetNames」"
-                                } else {
-                                    "✅ 已复制 ${res.transferred} 项到「$targetNames」"
-                                }
-                                Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
-                                if (isMove) {
-                                    val movedIds = items.mapTo(HashSet()) { it.id }
-                                    photoItems.removeAll { movedIds.contains(it.id) }
-                                    totalMatches = (totalMatches - res.transferred).coerceAtLeast(photoItems.size)
-                                    cachedFolders = emptyList()
-                                    photoAdapter.notifyDataSetChanged()
-                                    browserSubTitle.text = "共 ${totalMatches} 项"
-                                    browserEmptyText.visibility = if (photoItems.isEmpty()) View.VISIBLE else View.GONE
-                                    if (viewerLayer.visibility == View.VISIBLE) {
-                                        if (photoItems.isEmpty()) {
-                                            closeViewer()
-                                        } else {
-                                            viewerPosition = viewerPosition.coerceIn(0, photoItems.lastIndex)
-                                            viewerAdapter.notifyDataSetChanged()
-                                            viewerPager.scrollToPosition(viewerPosition)
-                                            updateViewerOverlay()
-                                        }
-                                    }
-                                }
-                                exitMultiSelect()
-                                refreshLibraries(silent = true)
-                                onDataMutated()
-                            } else {
-                                Toast.makeText(activity, "操作失败：${res.error}", Toast.LENGTH_LONG).show()
-                            }
+        val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        fun renderTargets() {
+            listCol.removeAllViews()
+            for (lib in writableLibs) {
+                val active = chosen.contains(lib.id)
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = UiKit.clickableBg(
+                        activity,
+                        if (active) Color.parseColor("#11233A") else UiKit.Colors.SURFACE_INSET,
+                        UiKit.Colors.SURFACE_CARD_PRESSED,
+                        if (active) UiKit.Colors.BLUE else UiKit.Colors.SEPARATOR,
+                        12
+                    )
+                    setPadding(dp(12), dp(11), dp(12), dp(11))
+                    setOnClickListener {
+                        UiKit.hapticTick(this)
+                        if (isMove) {
+                            chosen.clear()
+                            chosen.add(lib.id)
+                        } else {
+                            if (chosen.contains(lib.id)) chosen.remove(lib.id) else chosen.add(lib.id)
                         }
-                    } catch (e: Exception) {
-                        mainHandler.post { Toast.makeText(activity, "操作失败：${e.message}", Toast.LENGTH_LONG).show() }
+                        renderTargets()
                     }
                 }
+                row.addView(TextView(activity).apply {
+                    text = lib.name
+                    textSize = 14f
+                    setTextColor(if (active) Color.WHITE else Color.parseColor("#E5E5EA"))
+                    setTypeface(typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+                row.addView(TextView(activity).apply {
+                    text = "${lib.itemCount}张"
+                    textSize = 12f
+                    setTextColor(if (active) UiKit.Colors.TEAL else UiKit.Colors.TEXT_SECONDARY)
+                }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(10) })
+                row.addView(TextView(activity).apply {
+                    text = if (active) "✓" else ""
+                    textSize = 12.5f
+                    setTextColor(Color.WHITE)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    background = UiKit.roundedBg(
+                        activity,
+                        if (active) UiKit.Colors.BLUE else Color.parseColor("#181B24"),
+                        if (active) Color.parseColor("#5AC8FA") else Color.parseColor("#48484A"),
+                        11
+                    )
+                }, LinearLayout.LayoutParams(dp(22), dp(22)))
+                listCol.addView(row, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(7) })
             }
-            .show()
+        }
+        renderTargets()
+        card.addView(listCol, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(activity, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) {
+            dlgRef?.dismiss()
+        }
+        val confirmBtn = UiKit.createButton(activity, if (isMove) "确认移动" else "确认复制", "#0A84FF", "#0070E0", null, "#FFFFFF", 12) {
+            if (chosen.isEmpty()) {
+                Toast.makeText(activity, "请至少选择 1 个目标图库", Toast.LENGTH_SHORT).show()
+                return@createButton
+            }
+            val targetIds = chosen.toList()
+            val pairs = items.map { Pair(it.libraryId.ifBlank { curLibId }, it.id) }
+            dlgRef?.dismiss()
+            Toast.makeText(activity, if (isMove) "正在迁移 ${pairs.size} 项..." else "正在复制 ${pairs.size} 项...", Toast.LENGTH_SHORT).show()
+            ioPool.execute {
+                try {
+                    val res = ApiClient.transferItems(url, tok, action, pairs, targetIds)
+                    mainHandler.post {
+                        val targetNames = res.targetNames.joinToString("、")
+                        if (res.ok) {
+                            val msg = if (isMove) {
+                                "✅ 已移动 ${res.transferred} 项到「$targetNames」"
+                            } else {
+                                "✅ 已复制 ${res.transferred} 项到「$targetNames」"
+                            }
+                            Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                            if (isMove) {
+                                val movedIds = items.mapTo(HashSet()) { it.id }
+                                photoItems.removeAll { movedIds.contains(it.id) }
+                                totalMatches = (totalMatches - res.transferred).coerceAtLeast(photoItems.size)
+                                cachedFolders = emptyList()
+                                photoAdapter.notifyDataSetChanged()
+                                browserSubTitle.text = "共 ${totalMatches} 项"
+                                browserEmptyText.visibility = if (photoItems.isEmpty()) View.VISIBLE else View.GONE
+                                if (viewerLayer.visibility == View.VISIBLE) {
+                                    if (photoItems.isEmpty()) {
+                                        closeViewer()
+                                    } else {
+                                        viewerPosition = viewerPosition.coerceIn(0, photoItems.lastIndex)
+                                        viewerAdapter.notifyDataSetChanged()
+                                        viewerPager.scrollToPosition(viewerPosition)
+                                        updateViewerOverlay()
+                                    }
+                                }
+                            }
+                            exitMultiSelect()
+                            refreshLibraries(silent = true)
+                            onDataMutated()
+                        } else {
+                            Toast.makeText(activity, "操作失败：${res.error}", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post { Toast.makeText(activity, "操作失败：${e.message}", Toast.LENGTH_LONG).show() }
+                }
+            }
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(10) })
+        btnRow.addView(confirmBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+        card.addView(btnRow)
+        dlgRef = UiKit.showDarkCardDialog(activity, card)
     }
 
     private fun performBatchDelete(targets: List<PictureItem>) {
@@ -1813,7 +2023,7 @@ class GalleryTabController(
         }
     }
 
-    // ==================== Equal-Rights Album Settings & Create Dialogs (Dark SwitchCompat UI) ====================
+    // ==================== Equal-Rights Album Settings & Create Dialogs (Cupertino AppleSwitchView UI) ====================
 
     private fun showCreateLibraryDialog() {
         val url = Prefs.getServerUrl(activity)
@@ -2043,9 +2253,9 @@ class GalleryTabController(
                 }
             }
 
-            // 4. Shareable Toggle (owner, default ON for ALL libraries!)
+            // 4. Shareable Toggle + nested Share Members management row (Master -> Child!)
             if (lib.isOwner) {
-                addSwitchSetting("🔓 允许分享给其他账号", "关闭后会立即暂停所有已分享成员的访问", lib.shareable, "#8B5CF6") { nextVal ->
+                addSwitchSetting("🔓 允许分享给其他账号", "关闭后会立即暂停所有已分享成员的访问", lib.shareable, "#BF5AF2") { nextVal ->
                     ioPool.execute {
                         try {
                             val updated = ApiClient.updateLibrary(url, tok, lib.id, shareable = nextVal)
@@ -2058,78 +2268,107 @@ class GalleryTabController(
                         }
                     }
                 }
+                if (lib.shareable) {
+                    val shareChildGroup = UiKit.createNestedSubGroup(activity, UiKit.Colors.PURPLE)
+                    val shareChildRow = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(2), dp(9), dp(2), dp(9))
+                        setOnClickListener {
+                            UiKit.hapticTick(this)
+                            showShareDialog(url, tok, lib) { updated -> applyLibsAndRefresh(updated, lib.id) }
+                        }
+                    }
+                    val shareCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                    shareCol.addView(TextView(activity).apply {
+                        text = "🔗 管理已分享账号（${lib.shares.size} 人）"
+                        textSize = 13.5f
+                        setTextColor(Color.parseColor("#E5E5EA"))
+                    })
+                    shareCol.addView(TextView(activity).apply {
+                        text = "添加协作者、设置只读/可编辑或随时撤销"
+                        textSize = 11.5f
+                        setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                        setPadding(0, dp(2), 0, 0)
+                    })
+                    shareChildRow.addView(shareCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    shareChildRow.addView(TextView(activity).apply {
+                        text = "›"
+                        textSize = 18f
+                        setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                    })
+                    shareChildGroup.addView(shareChildRow, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                    switchesCard.addView(shareChildGroup, LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { topMargin = dp(2); bottomMargin = dp(6) })
+                }
             }
 
             rootBox.addView(switchesCard)
 
-            // Action Buttons Row (Share / Rename / Delete or Leave)
+            // Action Buttons Row (Rename / Delete or Leave)
             val btnRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(12), 0, 0)
             }
-            if (lib.isOwner && lib.shareable) {
-                btnRow.addView(
-                    makeActionChip("🔗 分享管理(${lib.shares.size})", "#7C3AED", "#6D28D9") {
-                        showShareDialog(url, tok, lib) { updated -> applyLibsAndRefresh(updated, lib.id) }
-                    },
-                    LinearLayout.LayoutParams(0, dp(40), 1.15f).apply { rightMargin = dp(6) }
-                )
-            }
             if (lib.isOwner) {
                 btnRow.addView(
-                    makeActionChip("✏️ 重命名", "#334155", "#475569") {
-                        val et = EditText(activity).apply { setText(lib.name); isSingleLine = true }
-                        AlertDialog.Builder(activity)
-                            .setTitle("✏️ 重命名图库")
-                            .setView(et)
-                            .setNegativeButton("取消", null)
-                            .setPositiveButton("保存") { _, _ ->
-                                val newName = et.text.toString().trim()
-                                if (newName.isNotEmpty()) {
-                                    ioPool.execute {
-                                        try {
-                                            val updated = ApiClient.updateLibrary(url, tok, lib.id, name = newName)
-                                            mainHandler.post { applyLibsAndRefresh(updated, lib.id) }
-                                        } catch (e: Exception) {
-                                            mainHandler.post { Toast.makeText(activity, "重命名失败：${e.message}", Toast.LENGTH_LONG).show() }
-                                        }
-                                    }
+                    makeActionChip("✏️ 重命名", "#232632", "#2F3342") {
+                        UiKit.showInputDialog(
+                            ctx = activity,
+                            title = "重命名图库",
+                            hint = "输入新的图库名称",
+                            preset = lib.name,
+                            confirmLabel = "保存",
+                        ) { newName, dlg ->
+                            if (newName.isEmpty()) {
+                                Toast.makeText(activity, "名称不能为空", Toast.LENGTH_SHORT).show()
+                                return@showInputDialog
+                            }
+                            dlg.dismiss()
+                            ioPool.execute {
+                                try {
+                                    val updated = ApiClient.updateLibrary(url, tok, lib.id, name = newName)
+                                    mainHandler.post { applyLibsAndRefresh(updated, lib.id) }
+                                } catch (e: Exception) {
+                                    mainHandler.post { Toast.makeText(activity, "重命名失败：${e.message}", Toast.LENGTH_LONG).show() }
                                 }
                             }
-                            .show()
+                        }
                     },
-                    LinearLayout.LayoutParams(0, dp(40), 0.9f).apply { rightMargin = dp(6) }
+                    LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(8) }
                 )
             }
             if (!lib.isOwner || lib.deletable) {
-                val delTxt = if (lib.isOwner) "🗑️ 删除" else "退出共享"
+                val delTxt = if (lib.isOwner) "🗑️ 删除图库" else "退出共享"
                 btnRow.addView(
-                    makeActionChip(delTxt, "#991B1B", "#7F1D1D") {
+                    makeActionChip(delTxt, "#FF453A", "#D9382E") {
                         val warn = if (lib.isOwner) {
-                            "确定永久删除图库「${lib.name}」及其内全部 ${lib.itemCount} 个文件吗？"
+                            "确定永久删除图库「${lib.name}」及其内全部 ${lib.itemCount} 个文件吗？此操作无法撤销。"
                         } else {
                             "确定退出共享图库「${lib.name}」吗？"
                         }
-                        AlertDialog.Builder(activity)
-                            .setTitle("⚠️ 确认$delTxt")
-                            .setMessage(warn)
-                            .setNegativeButton("取消", null)
-                            .setPositiveButton("确认") { _, _ ->
-                                ioPool.execute {
-                                    try {
-                                        val updated = ApiClient.deleteOrLeaveLibrary(url, tok, lib.id)
-                                        mainHandler.post {
-                                            applyLibsAndRefresh(updated, lib.id)
-                                            Toast.makeText(activity, "✅ 已$delTxt「${lib.name}」", Toast.LENGTH_SHORT).show()
-                                        }
-                                    } catch (e: Exception) {
-                                        mainHandler.post { Toast.makeText(activity, "操作失败：${e.message}", Toast.LENGTH_LONG).show() }
+                        UiKit.showConfirmDialog(
+                            ctx = activity,
+                            title = "确认$delTxt",
+                            message = warn,
+                            confirmLabel = "确认",
+                            destructive = true,
+                        ) {
+                            ioPool.execute {
+                                try {
+                                    val updated = ApiClient.deleteOrLeaveLibrary(url, tok, lib.id)
+                                    mainHandler.post {
+                                        applyLibsAndRefresh(updated, lib.id)
+                                        Toast.makeText(activity, "✅ 已$delTxt「${lib.name}」", Toast.LENGTH_SHORT).show()
                                     }
+                                } catch (e: Exception) {
+                                    mainHandler.post { Toast.makeText(activity, "操作失败：${e.message}", Toast.LENGTH_LONG).show() }
                                 }
                             }
-                            .show()
+                        }
                     },
-                    LinearLayout.LayoutParams(0, dp(40), 0.85f)
+                    LinearLayout.LayoutParams(0, dp(42), 1f)
                 )
             }
             if (btnRow.childCount > 0) rootBox.addView(btnRow)
@@ -2164,22 +2403,23 @@ class GalleryTabController(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
 
-        val card = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            background = UiKit.roundedBg(activity, Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
-            setPadding(dp(12), dp(2), dp(12), dp(2))
+        modal.addView(TextView(activity).apply {
+            text = "访问权限"
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(2), dp(2), 0, dp(6))
+        })
+        val permSeg = UiKit.createSegmentedControl(
+            ctx = activity,
+            options = listOf("只读浏览", "可编辑（上传/整理）"),
+            initialSelected = 0,
+        ) { idx ->
+            allowWrite = idx == 1
         }
-        val (writeRow, _) = UiKit.createSwitchRow(
-            activity,
-            "允许对方上传、迁移与删除",
-            "开启后对方具备编辑权限；关闭则为只读浏览",
-            false,
-            Color.parseColor("#8B5CF6"),
-        ) { allowWrite = it }
-        card.addView(writeRow)
-        modal.addView(card, LinearLayout.LayoutParams(
+        modal.addView(permSeg, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(10) })
+        ).apply { bottomMargin = dp(12) })
 
         if (lib.shares.isNotEmpty()) {
             modal.addView(TextView(activity).apply {

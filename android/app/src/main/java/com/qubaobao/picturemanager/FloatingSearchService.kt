@@ -478,9 +478,9 @@ class FloatingSearchService : Service() {
     private fun sheetBg(topRadiusDp: Int): GradientDrawable {
         val r = dp(topRadiusDp).toFloat()
         return GradientDrawable().apply {
-            setColor(Color.parseColor("#FA0D1320"))
+            setColor(Color.parseColor("#F814161D"))
             cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
-            setStroke(dp(2), Color.parseColor("#38BDF8"))
+            setStroke(dp(1), Color.parseColor("#2E3240"))
         }
     }
 
@@ -673,11 +673,11 @@ class FloatingSearchService : Service() {
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E60284C7"))
-                cornerRadius = dp(26).toFloat()
-                setStroke(dp(2), Color.parseColor("#7DD3FC"))
+                setColor(Color.parseColor("#EB0A84FF"))
+                cornerRadius = dp(27).toFloat()
+                setStroke(dp(1), Color.parseColor("#66FFFFFF"))
             }
-            elevation = dp(6).toFloat()
+            elevation = dp(8).toFloat()
         }
 
         val dm = resources.displayMetrics
@@ -709,6 +709,8 @@ class FloatingSearchService : Service() {
                     downRawY = ev.rawY
                     startY = lp.y
                     moved = false
+                    pill.animate().cancel()
+                    pill.animate().scaleX(0.90f).scaleY(0.90f).setDuration(85L).start()
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -725,11 +727,16 @@ class FloatingSearchService : Service() {
                     }
                     true
                 }
-                MotionEvent.ACTION_UP -> {
-                    if (!moved) {
-                        openPanel()
-                    } else {
-                        Prefs.setBubbleY(this@FloatingSearchService, lp.y)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    pill.animate().cancel()
+                    pill.animate().scaleX(1f).scaleY(1f).setDuration(200L).setInterpolator(UiKit.APPLE_SPRING).start()
+                    if (ev.action == MotionEvent.ACTION_UP) {
+                        if (!moved) {
+                            UiKit.hapticTick(pill)
+                            openPanel()
+                        } else {
+                            Prefs.setBubbleY(this@FloatingSearchService, lp.y)
+                        }
                     }
                     true
                 }
@@ -802,17 +809,17 @@ class FloatingSearchService : Service() {
             pill.text = "找图\n$matchCount"
             pill.textSize = 11f
             pill.background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EE07C160"))
-                cornerRadius = dp(26).toFloat()
-                setStroke(dp(2), Color.parseColor("#6EE7B7"))
+                setColor(Color.parseColor("#EB30D158"))
+                cornerRadius = dp(27).toFloat()
+                setStroke(dp(1), Color.parseColor("#88FFFFFF"))
             }
         } else {
             pill.text = "找图"
             pill.textSize = 13f
             pill.background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E60284C7"))
-                cornerRadius = dp(26).toFloat()
-                setStroke(dp(2), Color.parseColor("#7DD3FC"))
+                setColor(Color.parseColor("#EB0A84FF"))
+                cornerRadius = dp(27).toFloat()
+                setStroke(dp(1), Color.parseColor("#66FFFFFF"))
             }
         }
     }
@@ -858,12 +865,12 @@ class FloatingSearchService : Service() {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F50B0F17"))
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(2), Color.parseColor("#38BDF8"))
+                setColor(Color.parseColor("#F614161D"))
+                cornerRadius = dp(16).toFloat()
+                setStroke(dp(1), Color.parseColor("#2E3240"))
             }
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            elevation = dp(8).toFloat()
+            setPadding(dp(12), dp(9), dp(12), dp(10))
+            elevation = dp(10).toFloat()
         }
 
         val hdr = LinearLayout(this).apply {
@@ -872,8 +879,8 @@ class FloatingSearchService : Service() {
         }
         val label = TextView(this).apply {
             text = "✨ 识别：$suggestedQuery（${total}张）"
-            textSize = 12f
-            setTextColor(Color.parseColor("#7DD3FC"))
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#64D2FF"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -883,21 +890,27 @@ class FloatingSearchService : Service() {
             textSize = 12f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = clickableBg(Color.parseColor("#0EA5E9"), Color.parseColor("#0284C7"), Color.parseColor("#7DD3FC"), 8)
-            setPadding(dp(9), dp(4), dp(9), dp(4))
+            background = clickableBg(Color.parseColor("#0A84FF"), Color.parseColor("#0070E0"), 0, 10)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            UiKit.attachSpringPress(this, 0.95f)
             setOnClickListener {
+                UiKit.hapticTick(this)
                 dismissQuickStrip(animated = false)
                 openPanel(prefillQuery = suggestedQuery)
             }
         }
         val closeX = TextView(this).apply {
             text = " ✕ "
-            textSize = 14f
-            setTextColor(Color.WHITE)
+            textSize = 13f
+            setTextColor(Color.parseColor("#98989F"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), 0, 8)
+            background = clickableBg(Color.parseColor("#252834"), Color.parseColor("#35394A"), 0, 10)
             setPadding(dp(6), dp(3), dp(6), dp(3))
-            setOnClickListener { dismissQuickStrip(animated = true) }
+            UiKit.attachSpringPress(this, 0.92f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                dismissQuickStrip(animated = true)
+            }
         }
         hdr.addView(label, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
         hdr.addView(expandBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6) })
@@ -1108,7 +1121,9 @@ class FloatingSearchService : Service() {
         if (panelContainer != null) {
             if (!prefillQuery.isNullOrBlank()) {
                 currentQueryFromAuto = true
-                if (Prefs.isAutoClearSearchEnabled(this)) {
+                val anyAutoClear = Prefs.isAutoClearSearchEnabled(this) &&
+                    (Prefs.isAutoClearOnChatSwitchEnabled(this) || Prefs.isAutoClearOnTimeoutEnabled(this))
+                if (anyAutoClear) {
                     lastManualQuery = prefillQuery
                 }
                 val chatNow = WeChatInputWatcherService.getFreshChatTitle()
@@ -1143,12 +1158,16 @@ class FloatingSearchService : Service() {
         }
 
         val currentChatTitle = WeChatInputWatcherService.getFreshChatTitle()
-        val autoClearEnabled = Prefs.isAutoClearSearchEnabled(this)
+        val autoClearMaster = Prefs.isAutoClearSearchEnabled(this)
+        val clearOnChatSwitch = autoClearMaster && Prefs.isAutoClearOnChatSwitchEnabled(this)
+        val clearOnTimeout = autoClearMaster && Prefs.isAutoClearOnTimeoutEnabled(this)
+        val anyAutoClearActive = clearOnChatSwitch || clearOnTimeout
         val autoClearMs = Prefs.getAutoClearSearchSeconds(this) * 1000L
 
-        if (autoClearEnabled) {
-            val timedOut = lastCollapseTimeMs > 0L && (now - lastCollapseTimeMs) >= autoClearMs
-            val chatSwitched = currentChatTitle.isNotBlank() &&
+        if (anyAutoClearActive) {
+            val timedOut = clearOnTimeout && lastCollapseTimeMs > 0L && (now - lastCollapseTimeMs) >= autoClearMs
+            val chatSwitched = clearOnChatSwitch &&
+                currentChatTitle.isNotBlank() &&
                 lastQueryChatTitle.isNotBlank() &&
                 currentChatTitle != lastQueryChatTitle
             if (timedOut || chatSwitched) {
@@ -1161,8 +1180,8 @@ class FloatingSearchService : Service() {
             currentQueryFromAuto = false
         }
 
-        val autoTtlMs = if (autoClearEnabled) autoClearMs else AUTO_SUGGEST_TTL_MS
-        val autoChatSwitched = autoClearEnabled &&
+        val autoTtlMs = if (clearOnTimeout) autoClearMs else AUTO_SUGGEST_TTL_MS
+        val autoChatSwitched = clearOnChatSwitch &&
             currentChatTitle.isNotBlank() &&
             lastAutoChatTitle.isNotBlank() &&
             currentChatTitle != lastAutoChatTitle
@@ -1175,7 +1194,7 @@ class FloatingSearchService : Service() {
         val initialQuery = when {
             !prefillQuery.isNullOrBlank() -> {
                 currentQueryFromAuto = true
-                if (autoClearEnabled) {
+                if (anyAutoClearActive) {
                     lastManualQuery = prefillQuery
                 }
                 if (currentChatTitle.isNotBlank()) lastQueryChatTitle = currentChatTitle
@@ -1187,7 +1206,7 @@ class FloatingSearchService : Service() {
                 lastAutoTimeMs = 0L
                 lastAutoChatTitle = ""
                 currentQueryFromAuto = true
-                if (autoClearEnabled) {
+                if (anyAutoClearActive) {
                     lastManualQuery = q
                 }
                 if (currentChatTitle.isNotBlank()) lastQueryChatTitle = currentChatTitle
@@ -1464,13 +1483,17 @@ class FloatingSearchService : Service() {
         val closeBtn = Button(this).apply {
             text = "收起 ✕"
             textSize = 11.5f
-            setTextColor(Color.WHITE)
+            setTextColor(Color.parseColor("#E5E5EA"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(dp(10), 0, dp(10), 0)
             minWidth = 0
             minimumWidth = 0
-            background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), Color.parseColor("#FB923C"), 8)
-            setOnClickListener { collapsePanel() }
+            background = clickableBg(Color.parseColor("#252834"), Color.parseColor("#35394A"), Color.parseColor("#3A3F52"), 10)
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                collapsePanel()
+            }
         }
 
         headerRow.addView(statTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
@@ -1488,15 +1511,19 @@ class FloatingSearchService : Service() {
 
         val clearBtn = Button(this).apply {
             text = "清空"
-            textSize = 12f
+            textSize = 12.5f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setPadding(dp(10), 0, dp(10), 0)
             minWidth = dp(48)
             minimumWidth = dp(48)
-            background = clickableBg(Color.parseColor("#D97706"), Color.parseColor("#B45309"), Color.parseColor("#FDE68A"), 10)
+            background = clickableBg(Color.parseColor("#FF9F0A"), Color.parseColor("#D98200"), 0, 12)
             visibility = if (initialQuery.isEmpty()) View.GONE else View.VISIBLE
-            setOnClickListener { clearQueryCompletely(runEmptySearch = true) }
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                clearQueryCompletely(runEmptySearch = true)
+            }
         }
         clearBtnView = clearBtn
 
@@ -1504,9 +1531,9 @@ class FloatingSearchService : Service() {
             hint = "说话或输入车型（如：库里南前杠、大鸡63）"
             textSize = 15f
             setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            background = roundedBg(Color.parseColor("#182338"), Color.parseColor("#38BDF8"), 10)
-            setPadding(dp(12), dp(8), dp(10), dp(8))
+            setHintTextColor(Color.parseColor("#8E8E93"))
+            background = roundedBg(Color.parseColor("#1D202A"), Color.parseColor("#35394A"), 12)
+            setPadding(dp(13), dp(8), dp(10), dp(8))
             isSingleLine = true
             setSelectAllOnFocus(true)
             imeOptions = EditorInfo.IME_ACTION_SEARCH
@@ -1657,11 +1684,13 @@ class FloatingSearchService : Service() {
             val chip = TextView(this).apply {
                 text = kw
                 textSize = 13f
-                setTextColor(Color.WHITE)
+                setTextColor(Color.parseColor("#E5E5EA"))
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
-                background = clickableBg(Color.parseColor("#1E3A5F"), Color.parseColor("#0284C7"), Color.parseColor("#38BDF8"), 16)
+                background = clickableBg(Color.parseColor("#222634"), Color.parseColor("#0A84FF"), Color.parseColor("#35394A"), 16)
                 setPadding(dp(12), dp(5), dp(12), dp(5))
+                UiKit.attachSpringPress(this, 0.94f)
                 setOnClickListener {
+                    UiKit.hapticTick(this)
                     currentQueryFromAuto = false
                     lastManualQuery = kw
                     val chatNow = WeChatInputWatcherService.getFreshChatTitle()
@@ -1844,12 +1873,13 @@ class FloatingSearchService : Service() {
         wm.addView(container, lp)
         sheetCard.animate()
             .translationY(0f)
-            .setDuration(220)
-            .setInterpolator(DecelerateInterpolator(1.6f))
+            .setDuration(250)
+            .setInterpolator(UiKit.APPLE_EASE_OUT)
             .start()
         dimScrim.animate()
             .alpha(1f)
-            .setDuration(200)
+            .setDuration(210)
+            .setInterpolator(UiKit.APPLE_EASE_OUT)
             .start()
 
         updatePrivateButtonUi()
@@ -2286,10 +2316,10 @@ class FloatingSearchService : Service() {
         val btn = micBtn ?: return
         if (listening) {
             btn.text = "⏹ 停止"
-            btn.background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 10)
+            btn.background = clickableBg(Color.parseColor("#FF453A"), Color.parseColor("#D9382E"), 0, 12)
         } else {
             btn.text = "🎤 说话"
-            btn.background = clickableBg(Color.parseColor("#0EA5E9"), Color.parseColor("#0284C7"), Color.parseColor("#7DD3FC"), 10)
+            btn.background = clickableBg(Color.parseColor("#0A84FF"), Color.parseColor("#0070E0"), 0, 12)
         }
     }
 
