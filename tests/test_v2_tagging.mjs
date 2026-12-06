@@ -232,7 +232,7 @@ try {
             parts: ['表情包', '猫耳', '看书'],
             color: '紫色',
             ocr_text: '如何装糖哄用户开心',
-            aliases: ['紫发猫耳', '哄用户开心', '二次元表情包', '捧书'],
+            aliases: ['紫发猫耳', '哄用户开心', '二次元表情包', '捧书', '粉色小猪', '敲键盘', '2026'],
             summary: '紫发猫耳二次元角色捧着书本，封面写着「如何装糖哄用户开心」',
             confidence: 'high',
           },
@@ -290,7 +290,60 @@ try {
     assert.equal(qLines.length, 0);
   });
 
-  // 7. Failure backoff -> retries up to 3 attempts then marks 'failed'
+  // 7. WeChat live typing (mode=sentence): triggers on AI tags/OCR/short keywords, ignores normal chat noise!
+  await test('WeChat mode=sentence triggers on AI custom tags/OCR/short phrases without casual-chat false positives', async () => {
+    const positiveCases = [
+      ['哄用户开心', jpgId],
+      ['给我发个敲键盘的图', jpgId],
+      ['小猪', jpgId],
+      ['发个小猪', jpgId],
+      ['紫发猫耳', jpgId],
+      ['猫耳', jpgId],
+      ['如何装糖哄用户开心', jpgId],
+      ['发一下大G大灯', mp4Id],
+    ];
+    for (const [sentence, expectedId] of positiveCases) {
+      const r = await api(`/api/search?mode=sentence&q=${encodeURIComponent(sentence)}`, {
+        headers: { 'X-API-Token': OWNER_TOKEN },
+      });
+      assert.equal(r.status, 200, `sentence=${sentence}`);
+      assert.equal(r.json.triggered, true, `expected triggered=true for "${sentence}"`);
+      assert.ok(r.json.suggested_query.length >= 2, `expected suggested_query for "${sentence}"`);
+      assert.ok(
+        r.json.items.some((it) => it.id === expectedId),
+        `expected ${expectedId} in items for "${sentence}", got ${JSON.stringify(r.json.items.map((x) => x.id))}`
+      );
+      // Verify tapping "展开全部" (mode=query with suggested_query) also hits!
+      const expand = await api(`/api/search?mode=query&q=${encodeURIComponent(r.json.suggested_query)}`, {
+        headers: { 'X-API-Token': OWNER_TOKEN },
+      });
+      assert.equal(expand.status, 200);
+      assert.ok(
+        expand.json.items.some((it) => it.id === expectedId),
+        `expand "${r.json.suggested_query}" (from "${sentence}") must match ${expectedId}`
+      );
+    }
+
+    const negativeCases = [
+      '今天晚上吃什么',
+      '好的收到',
+      '2026年计划安排',
+      '给我发个视频看看',
+      '测试相册',
+      '最近变化挺大的',
+      '变化',
+      '开心',
+    ];
+    for (const sentence of negativeCases) {
+      const r = await api(`/api/search?mode=sentence&q=${encodeURIComponent(sentence)}`, {
+        headers: { 'X-API-Token': OWNER_TOKEN },
+      });
+      assert.equal(r.status, 200);
+      assert.equal(r.json.triggered, false, `expected triggered=false for casual chat "${sentence}", got ${JSON.stringify(r.json)}`);
+    }
+  });
+
+  // 8. Failure backoff -> retries up to 3 attempts then marks 'failed'
   await test('Failure backoff marks permanently failed after 3 attempts', async () => {
     const fakeJpg3 = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(160, 0x44), Buffer.from([0xff, 0xd9])]);
     const sha3 = crypto.createHash('sha256').update(fakeJpg3).digest('hex');

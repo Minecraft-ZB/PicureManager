@@ -19,7 +19,7 @@ const fuzzyMod = await import(
     ? './fuzzy_search.mjs'
     : '../../src/search/fuzzy_search.mjs'
 );
-const { parseQuery, scoreItemAgainstQuery } = fuzzyMod;
+const { normalizeText, parseQuery, scoreItemAgainstQuery } = fuzzyMod;
 
 const PORT = Number(process.env.PORT || 8088);
 const API_TOKEN = (process.env.PM_API_TOKEN || '').trim();
@@ -84,6 +84,118 @@ function computeBrandCounts(items) {
     .sort((a, b) => b[1] - a[1])
     .slice(0, 20)
     .map(([brand, count]) => ({ brand, count }));
+}
+
+const COLOR_ONLY_CONCEPTS = new Set(['black', 'white', 'gray', 'silver', 'red', 'blue', 'green', 'yellow']);
+const CHAT_SHORT_STOPWORDS = new Set([
+  '好的', '收到', '谢谢', '感谢', '可以', '没有', '不是', '怎么', '什么', '哪里', '为什么',
+  '你好', '您好', '早上好', '晚上好', '晚安', '拜拜', '再见', '辛苦', '麻烦', '稍等', '马上',
+  '吃饭', '睡觉', '上班', '下班', '开会', '休息', '回家', '出发', '到了', '在吗', '干嘛',
+  '今天', '明天', '昨天', '现在', '刚才', '一会', '以后', '之前', '最近', '今年', '明年',
+  '这里', '那里', '我们', '你们', '他们', '自己', '大家', '别人', '朋友', '老板', '客户',
+  '已经', '正在', '一下', '这个', '那个', '一个', '一些', '很多', '比较', '非常', '特别',
+  '变化', '工作', '学习', '生活', '东西', '问题', '时间', '地方', '喜欢', '开心', '高兴',
+  '图片', '照片', '视频', '录像', '动图', '测试', '表情', '文件', '女孩', '男孩', '女生', '男生',
+  '手机', '电脑', '微信', '群里', '发给', '看看', '发来', '过来', '过去', '回来', '出来',
+]);
+const WECHAT_FILLER_PREFIX_RE = /^(请|帮我|给我|发我|发个|发一张|发张|发一下|来个|来一张|来张|找个|找一张|找张|找一下|搜个|搜一下|看看|有没有|要个|要张|想要)+/;
+const WECHAT_FILLER_SUFFIX_RE = /(的图|的图片|的表情|的表情包|的动图|的视频|照片|图片|动图|视频|一下|吧|呀|啊|呢|嘛|哦|哈|咯)+$/;
+
+function escapeRegExp(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function matchDynamicSentenceItems(rawQ, scopedItems) {
+  const cleanQ = normalizeText(rawQ);
+  const compactQ = cleanQ.replace(/\s+/g, '');
+  if (compactQ.length < 2) {
+    return { matched: [], suggestedQuery: '', notes: [] };
+  }
+
+  const hasSentencePunct = /[，。！？、；：,.!?]/.test(String(rawQ || ''));
+  const strippedCore = compactQ
+    .replace(WECHAT_FILLER_PREFIX_RE, '')
+    .replace(WECHAT_FILLER_SUFFIX_RE, '');
+  const coreQ = strippedCore.length >= 2 ? strippedCore : compactQ;
+  const coreIsCjk = /[\u4e00-\u9fff]/.test(coreQ);
+  const allowShortPartial =
+    !hasSentencePunct &&
+    compactQ.length <= 10 &&
+    coreQ.length >= 2 &&
+    coreQ.length <= 6 &&
+    !/^\d+$/.test(coreQ) &&
+    !CHAT_SHORT_STOPWORDS.has(coreQ) &&
+    (coreIsCjk || coreQ.length >= 3);
+
+  const matched = [];
+
+  for (const item of scopedItems) {
+    const tags = item._autoTags;
+    if (!Array.isArray(tags) || tags.length === 0) continue;
+
+    // Rule 1: Full semantic tag appears inside the WeChat sentence (works for short & long chat messages)
+    const directHits = [];
+    for (const tag of tags) {
+      let hit = false;
+      if (tag.isCjk) {
+        hit = compactQ.includes(tag.norm);
+      } else {
+        hit = new RegExp(`(?<![a-z0-9])${escapeRegExp(tag.norm)}(?![a-z0-9])`).test(cleanQ);
+      }
+      if (hit) {
+        if (!directHits.some((prev) => prev.norm.includes(tag.norm))) {
+          directHits.push(tag);
+        }
+      }
+    }
+
+    if (directHits.length > 0) {
+      let score = 0;
+      const reasons = [];
+      for (const h of directHits) {
+        score += 34 + Math.min(h.norm.length, 10) * 4;
+        if (h.norm === compactQ || h.norm === coreQ) score += 10;
+        reasons.push(`${h.display}(AI标签)`);
+      }
+      matched.push({ item, score, reasons, hitTerms: directHits.map((h) => h.norm) });
+      continue;
+    }
+
+    // Rule 2: Focused short keyword inside concise entity tags (e.g., "小猪" -> "粉色小猪", "发个女仆" -> "蓝发女仆")
+    if (allowShortPartial) {
+      let bestTag = null;
+      for (const tag of tags) {
+        if (tag.norm.length > 8) continue;
+        if (tag.norm.includes(coreQ)) {
+          if (!bestTag || tag.norm.length < bestTag.norm.length) {
+            bestTag = tag;
+          }
+        }
+      }
+      if (bestTag) {
+        const startsBonus = bestTag.norm.startsWith(coreQ) ? 6 : 0;
+        const score = 24 + coreQ.length * 3 + startsBonus;
+        matched.push({
+          item,
+          score,
+          reasons: [`${coreQ}→${bestTag.display}(标签联想)`],
+          hitTerms: [coreQ],
+        });
+      }
+    }
+  }
+
+  if (matched.length === 0) {
+    return { matched: [], suggestedQuery: '', notes: [] };
+  }
+
+  matched.sort((a, b) => b.score - a.score || (b.item.cap || '').localeCompare(a.item.cap || ''));
+  const topTerms = matched[0].hitTerms
+    .filter((t, i, arr) => !arr.some((other, j) => j !== i && other.length > t.length && other.includes(t)))
+    .slice(0, 2);
+  const suggestedQuery = topTerms.join(' ');
+  const notes = topTerms.map((t) => `${t}（AI标签联想）`);
+  return { matched, suggestedQuery, notes };
 }
 
 function loadCatalog() {
@@ -1534,6 +1646,16 @@ export function createAppServer() {
           : [];
         const folderSet = activeFolders.length > 0 ? new Set(activeFolders) : null;
 
+        const userItems = getEnabledItemsForAuth(auth, filterLibId);
+        const scopedItems = [];
+        for (const item of userItems) {
+          if (scope === 'sample' && item.scope !== 'sample') continue;
+          if (scope === 'private' && item.scope !== 'private_family') continue;
+          if (standaloneOnly && !item.standalone) continue;
+          if (folderSet && !folderSet.has(normalizeFolderName(item.folder))) continue;
+          scopedItems.push(item);
+        }
+
         const rawParsed = q ? parseQuery(q) : null;
         const NON_AUTO_CONCEPTS = new Set(['screenshot', 'private_photo']);
         const parsed = isSentenceMode
@@ -1546,33 +1668,55 @@ export function createAppServer() {
               : null)
           : rawParsed;
 
-        if (isSentenceMode && !parsed) {
-          return sendJson(res, 200, {
-            q,
-            mode,
-            scope,
-            active_folders: activeFolders,
-            triggered: false,
-            suggested_query: '',
-            parsed_notes: [],
-            residuals: [],
-            total: 0,
-            offset: 0,
-            limit,
-            latency_ms: Date.now() - t0,
-            items: [],
-          });
+        if (isSentenceMode) {
+          const isColorOnly = Boolean(
+            parsed && parsed.concepts.length > 0 && parsed.concepts.every((c) => COLOR_ONLY_CONCEPTS.has(c.id))
+          );
+          if (!parsed || isColorOnly) {
+            const dyn = matchDynamicSentenceItems(q, scopedItems);
+            if (dyn.matched.length > 0) {
+              const page = dyn.matched.slice(offset, offset + limit).map(({ item, score, reasons }) =>
+                formatApiItem(auth, item, score, reasons)
+              );
+              return sendJson(res, 200, {
+                q,
+                mode,
+                scope,
+                active_folders: activeFolders,
+                triggered: true,
+                suggested_query: dyn.suggestedQuery,
+                parsed_notes: dyn.notes,
+                residuals: [],
+                total: dyn.matched.length,
+                offset,
+                limit,
+                latency_ms: Date.now() - t0,
+                items: page,
+              });
+            }
+          }
+          if (!parsed) {
+            return sendJson(res, 200, {
+              q,
+              mode,
+              scope,
+              active_folders: activeFolders,
+              triggered: false,
+              suggested_query: '',
+              parsed_notes: [],
+              residuals: [],
+              total: 0,
+              offset: 0,
+              limit,
+              latency_ms: Date.now() - t0,
+              items: [],
+            });
+          }
         }
 
-        const userItems = getEnabledItemsForAuth(auth, filterLibId);
         const matched = [];
 
-        for (const item of userItems) {
-          if (scope === 'sample' && item.scope !== 'sample') continue;
-          if (scope === 'private' && item.scope !== 'private_family') continue;
-          if (standaloneOnly && !item.standalone) continue;
-          if (folderSet && !folderSet.has(normalizeFolderName(item.folder))) continue;
-
+        for (const item of scopedItems) {
           if (parsed) {
             const hit = scoreItemAgainstQuery(item._idx, parsed);
             if (!hit) continue;

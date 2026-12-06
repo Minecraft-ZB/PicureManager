@@ -9,7 +9,7 @@ const fuzzyMod = await import(
     ? './fuzzy_search.mjs'
     : '../../src/search/fuzzy_search.mjs'
 );
-const { buildItemSearchIndex } = fuzzyMod;
+const { buildItemSearchIndex, normalizeText } = fuzzyMod;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const SAFE_USER_ID_RE = /^(owner|u_[0-9a-f]{8,16})$/;
@@ -132,6 +132,53 @@ function randomInviteCode() {
   return `QBB-${out.slice(0, 4)}-${out.slice(4, 8)}`;
 }
 
+const SENTENCE_AUTO_STOPWORDS = new Set([
+  '图片', '照片', '视频', '录像', '短片', '动图', '表情', '动态图',
+  '测试', '未分类', '默认', '原图', '无损', '其他', '未知', '文件',
+  '截图', '聊天截图', '私照', '生活照', '人像', '家庭', '写真',
+  '黑色', '白色', '蓝色', '红色', '绿色', '黄色', '灰色', '银色', '粉色', '紫色', '橙色',
+  '塑料膜', '防尘袋', '透明保护膜', '汽车改装', '改装样品', '汽车配件', '改装配件',
+  '散件未装车', '黑色长条配件', '汽车外观饰件',
+]);
+
+function buildAutoSentenceTags(row) {
+  if (row.media_origin === 'legacy') return [];
+  const rawList = [];
+  if (Array.isArray(row.aliases)) rawList.push(...row.aliases);
+  if (Array.isArray(row.parts)) rawList.push(...row.parts);
+  if (row.brand && row.brand !== '未知') rawList.push(row.brand);
+  if (row.model && row.model !== '未知') rawList.push(row.model);
+  if (row.ocr_text) {
+    const ocrStr = String(row.ocr_text).trim();
+    if (ocrStr) {
+      for (const seg of ocrStr.split(/[\s,，。！？、；：|\n\r/\\]+/)) {
+        if (seg.trim()) rawList.push(seg.trim());
+      }
+      const compactOcr = normalizeText(ocrStr).replace(/\s+/g, '');
+      if (compactOcr.length >= 2 && compactOcr.length <= 14) {
+        rawList.push(ocrStr);
+      }
+    }
+  }
+  const byNorm = new Map();
+  for (const raw of rawList) {
+    const display = String(raw || '').trim();
+    if (!display) continue;
+    const norm = normalizeText(display).replace(/\s+/g, '');
+    if (!norm || /^\d+$/.test(norm) || SENTENCE_AUTO_STOPWORDS.has(norm)) continue;
+    const isCjk = /[\u4e00-\u9fff]/.test(norm);
+    if (isCjk) {
+      if (norm.length < 2 || norm.length > 14) continue;
+    } else {
+      if (norm.length < 3 || norm.length > 20) continue;
+    }
+    if (!byNorm.has(norm)) {
+      byNorm.set(norm, { norm, display: display.replace(/\s+/g, ' '), isCjk });
+    }
+  }
+  return [...byNorm.values()].sort((a, b) => b.norm.length - a.norm.length);
+}
+
 export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
   const mediaKind = row.media_kind || (row.ext === 'gif' ? 'gif' : VIDEO_EXTS.has(row.ext) ? 'video' : 'image');
   const origBase = row.orig_name ? path.basename(row.orig_name, path.extname(row.orig_name)) : '';
@@ -161,6 +208,7 @@ export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
     media_category: row.cat || mediaKind,
   };
   const _idx = buildItemSearchIndex(idxInput);
+  const _autoTags = buildAutoSentenceTags(row);
   return {
     ...row,
     owner_id: ownerId,
@@ -178,6 +226,7 @@ export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
     parts: Array.isArray(row.parts) ? row.parts : [],
     aliases: mergedAliases,
     _idx,
+    _autoTags,
   };
 }
 
