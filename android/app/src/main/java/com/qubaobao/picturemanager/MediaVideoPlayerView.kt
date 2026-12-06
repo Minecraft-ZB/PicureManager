@@ -21,6 +21,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.VideoView
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.Locale
 import kotlin.math.abs
 
@@ -30,11 +31,82 @@ import kotlin.math.abs
  * - Mute/Unmute toggle + Playback Speed selector (0.5x / 1.0x / 1.5x / 2.0x)
  * - Auto-hiding controls while playing (tap to toggle) + Loading spinner
  * - Silky downward pull-to-dismiss gesture matching InteractivePhotoView
+ * - Process-wide single-active-player registry + monotonic session guard so
+ *   off-screen, cached, or detached RecyclerView pages can NEVER leak audio/playback.
  */
 class MediaVideoPlayerView(
     ctx: Context,
     bottomControlsOffsetDp: Int = 116,
 ) : FrameLayout(ctx) {
+
+    companion object {
+        private val activePlayers = mutableListOf<WeakReference<MediaVideoPlayerView>>()
+
+        private fun registerActive(player: MediaVideoPlayerView) {
+            synchronized(activePlayers) {
+                val it = activePlayers.iterator()
+                while (it.hasNext()) {
+                    val ref = it.next().get()
+                    if (ref == null) {
+                        it.remove()
+                    } else if (ref === player) {
+                        return
+                    }
+                }
+                activePlayers.add(WeakReference(player))
+            }
+        }
+
+        private fun unregisterActive(player: MediaVideoPlayerView) {
+            synchronized(activePlayers) {
+                val it = activePlayers.iterator()
+                while (it.hasNext()) {
+                    val ref = it.next().get()
+                    if (ref == null || ref === player) {
+                        it.remove()
+                    }
+                }
+            }
+        }
+
+        fun stopAllGlobal(except: MediaVideoPlayerView? = null) {
+            val snapshot = synchronized(activePlayers) {
+                val list = mutableListOf<MediaVideoPlayerView>()
+                val it = activePlayers.iterator()
+                while (it.hasNext()) {
+                    val ref = it.next().get()
+                    if (ref == null) {
+                        it.remove()
+                    } else if (ref !== except) {
+                        list.add(ref)
+                    }
+                }
+                list
+            }
+            for (p in snapshot) {
+                p.stopAndReset()
+            }
+        }
+
+        fun pauseAllGlobal(except: MediaVideoPlayerView? = null) {
+            val snapshot = synchronized(activePlayers) {
+                val list = mutableListOf<MediaVideoPlayerView>()
+                val it = activePlayers.iterator()
+                while (it.hasNext()) {
+                    val ref = it.next().get()
+                    if (ref == null) {
+                        it.remove()
+                    } else if (ref !== except) {
+                        list.add(ref)
+                    }
+                }
+                list
+            }
+            for (p in snapshot) {
+                p.pausePlayback()
+            }
+        }
+    }
 
     var onSwipeDownDismiss: (() -> Unit)? = null
     var onDismissDragProgress: ((Float) -> Unit)? = null
@@ -60,6 +132,9 @@ class MediaVideoPlayerView(
     private val speedSteps = floatArrayOf(0.5f, 1.0f, 1.5f, 2.0f)
     private var controlsVisible = true
     private var durationMs = 0
+    private var playSessionId = 0
+    private var allowAutoPlay = false
+    private var currentFile: File? = null
 
     // Pull-down-to-dismiss state on video surface
     private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
@@ -281,12 +356,36 @@ class MediaVideoPlayerView(
         centerPlayBtn.visibility = View.GONE
     }
 
+    fun hasLoadedFile(file: File): Boolean =
+        currentFile?.absolutePath == file.absolutePath && (isPrepared || allowAutoPlay)
+
     fun playLocalFile(file: File) {
+        if (!isAttachedToWindow || visibility != View.VISIBLE) {
+            stopAndReset()
+            return
+        }
+        stopAllGlobal(except = this)
         stopAndReset()
+        val session = ++playSessionId
+        allowAutoPlay = true
+        currentFile = file
+        registerActive(this)
+
         loadingBox.visibility = View.VISIBLE
         loadingText.text = "准备播放..."
-        videoView.setVideoURI(Uri.fromFile(file))
         videoView.setOnPreparedListener { mp ->
+            if (session != playSessionId || !allowAutoPlay || !isAttachedToWindow || visibility != View.VISIBLE) {
+                try {
+                    if (mp.isPlaying) mp.stop()
+                } catch (_: Exception) {
+                }
+                try {
+                    videoView.stopPlayback()
+                    videoView.setVideoURI(null)
+                } catch (_: Exception) {
+                }
+                return@setOnPreparedListener
+            }
             mediaPlayer = mp
             isPrepared = true
             mp.isLooping = true
@@ -304,19 +403,57 @@ class MediaVideoPlayerView(
             scheduleAutoHide()
         }
         videoView.setOnErrorListener { _, _, _ ->
+            if (session != playSessionId) return@setOnErrorListener true
             loadingBox.visibility = View.VISIBLE
             loadingText.text = "视频解码失败，请尝试发微信或外部打开"
             true
         }
+        videoView.setVideoURI(Uri.fromFile(file))
+    }
+
+    fun resumePlayback() {
+        if (!isAttachedToWindow || visibility != View.VISIBLE) return
+        stopAllGlobal(except = this)
+        allowAutoPlay = true
+        registerActive(this)
+        if (isPrepared) {
+            try {
+                if (!videoView.isPlaying) {
+                    videoView.start()
+                }
+                syncPlayIcons()
+                mainHandler.removeCallbacks(progressUpdater)
+                mainHandler.post(progressUpdater)
+                scheduleAutoHide()
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun pausePlayback() {
+        allowAutoPlay = false
+        mainHandler.removeCallbacks(progressUpdater)
+        mainHandler.removeCallbacks(autoHideControls)
         try {
             if (isPrepared && videoView.isPlaying) {
                 videoView.pause()
-                syncPlayIcons()
             }
         } catch (_: Exception) {
+        }
+        syncPlayIcons()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility != View.VISIBLE) {
+            pausePlayback()
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility != View.VISIBLE) {
+            pausePlayback()
         }
     }
 
@@ -326,11 +463,14 @@ class MediaVideoPlayerView(
     }
 
     fun stopAndReset() {
+        playSessionId++
+        allowAutoPlay = false
+        currentFile = null
+        unregisterActive(this)
         mainHandler.removeCallbacks(progressUpdater)
         mainHandler.removeCallbacks(autoHideControls)
         isPrepared = false
         isSeeking = false
-        mediaPlayer = null
         durationMs = 0
         animate().cancel()
         translationY = 0f
@@ -338,9 +478,20 @@ class MediaVideoPlayerView(
         scaleY = 1f
         alpha = 1f
         try {
+            videoView.setOnPreparedListener(null)
+            videoView.setOnErrorListener(null)
+            videoView.setOnCompletionListener(null)
+        } catch (_: Exception) {
+        }
+        try {
             videoView.stopPlayback()
         } catch (_: Exception) {
         }
+        try {
+            videoView.setVideoURI(null)
+        } catch (_: Exception) {
+        }
+        mediaPlayer = null
         loadingBox.visibility = View.GONE
         controlBar.visibility = View.GONE
         centerPlayBtn.visibility = View.GONE
@@ -356,11 +507,18 @@ class MediaVideoPlayerView(
         if (!isPrepared) return
         try {
             if (videoView.isPlaying) {
+                allowAutoPlay = false
                 videoView.pause()
                 setControlsVisible(true)
+                mainHandler.removeCallbacks(progressUpdater)
                 mainHandler.removeCallbacks(autoHideControls)
             } else {
+                stopAllGlobal(except = this)
+                allowAutoPlay = true
+                registerActive(this)
                 videoView.start()
+                mainHandler.removeCallbacks(progressUpdater)
+                mainHandler.post(progressUpdater)
                 scheduleAutoHide()
             }
             syncPlayIcons()

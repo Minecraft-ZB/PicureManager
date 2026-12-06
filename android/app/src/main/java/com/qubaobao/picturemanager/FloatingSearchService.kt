@@ -2580,6 +2580,7 @@ class FloatingSearchService : Service() {
     // ==================== 5. Fullscreen Swipeable HD Preview (PagerSnapHelper + Zero Flash-Back) ====================
 
     private fun closePreviewModal(immediate: Boolean = false) {
+        MediaVideoPlayerView.stopAllGlobal()
         if (isPreviewAnimatingOut && !immediate) return
         val container = previewContainer ?: return
         val card = previewCardView
@@ -2869,6 +2870,7 @@ class FloatingSearchService : Service() {
                             statusText?.text = "取宝宝找图 · ${currentTotalMatches}张"
                             Toast.makeText(this, "✅ 已移入回收站（保留30天，可随时恢复）", Toast.LENGTH_SHORT).show()
 
+                            MediaVideoPlayerView.stopAllGlobal()
                             val rmPos = previewItems.indexOfFirst { it.id == item.id }
                             if (rmPos >= 0) {
                                 previewItems.removeAt(rmPos)
@@ -2898,12 +2900,18 @@ class FloatingSearchService : Service() {
                 val pos = pagerLm.getPosition(snapped)
                 if (pos in previewItems.indices && pos != idx) {
                     idx = pos
+                    var activeVideo: MediaVideoPlayerView? = null
                     for (i in 0 until pagerRv.childCount) {
                         val child = pagerRv.getChildAt(i) ?: continue
-                        if (pagerRv.getChildAdapterPosition(child) != pos) {
-                            child.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")?.pausePlayback()
+                        val cPos = pagerRv.getChildAdapterPosition(child)
+                        val vp = child.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")
+                        if (cPos == pos) {
+                            activeVideo = vp
+                        } else {
+                            vp?.stopAndReset()
                         }
                     }
+                    MediaVideoPlayerView.stopAllGlobal(except = activeVideo)
                     bindMeta()
                 }
             }
@@ -2913,7 +2921,9 @@ class FloatingSearchService : Service() {
             }
 
             override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
-                if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                    MediaVideoPlayerView.pauseAllGlobal()
+                } else if (newState == RecyclerView.SCROLL_STATE_IDLE) {
                     syncSnapPos()
                 }
             }
@@ -2921,6 +2931,7 @@ class FloatingSearchService : Service() {
 
         prevBtn.setOnClickListener {
             if (idx > 0) {
+                MediaVideoPlayerView.stopAllGlobal()
                 idx--
                 pagerRv.smoothScrollToPosition(idx)
                 bindMeta()
@@ -2928,6 +2939,7 @@ class FloatingSearchService : Service() {
         }
         nextBtn.setOnClickListener {
             if (idx < previewItems.size - 1) {
+                MediaVideoPlayerView.stopAllGlobal()
                 idx++
                 pagerRv.smoothScrollToPosition(idx)
                 bindMeta()
@@ -3183,6 +3195,19 @@ class FloatingSearchService : Service() {
             return PVH(root, iv, videoPlayer, playBtn)
         }
 
+        override fun onViewDetachedFromWindow(holder: PVH) {
+            holder.videoPlayer.stopAndReset()
+            if (holder.videoPlayer.visibility == View.VISIBLE) {
+                holder.videoPlayer.visibility = View.GONE
+                holder.img.visibility = View.VISIBLE
+                val p = holder.bindingAdapterPosition
+                if (p in items.indices && items[p].mediaKind == "video") {
+                    holder.playBtn.visibility = View.VISIBLE
+                }
+            }
+            super.onViewDetachedFromWindow(holder)
+        }
+
         override fun onViewRecycled(holder: PVH) {
             resetMediaHolder(holder)
             super.onViewRecycled(holder)
@@ -3221,7 +3246,10 @@ class FloatingSearchService : Service() {
                             "share/orig_${item.id}.${item.ext}"
                         )
                         mainHandler.post {
-                            if (holder.img.tag != bindTag) return@post
+                            if (holder.img.tag != bindTag || previewContainer == null || !holder.videoPlayer.isAttachedToWindow) {
+                                holder.videoPlayer.stopAndReset()
+                                return@post
+                            }
                             if (file != null) {
                                 holder.videoPlayer.playLocalFile(file)
                             } else {

@@ -33,6 +33,7 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -153,6 +154,7 @@ class GalleryTabController(
     }
 
     fun pauseActiveVideo() {
+        MediaVideoPlayerView.pauseAllGlobal()
         if (!::viewerPager.isInitialized) return
         for (i in 0 until viewerPager.childCount) {
             val v = viewerPager.getChildAt(i)?.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")
@@ -161,20 +163,94 @@ class GalleryTabController(
     }
 
     private fun stopAllVisibleVideos() {
-        if (!::viewerPager.isInitialized) return
-        for (i in 0 until viewerPager.childCount) {
-            val v = viewerPager.getChildAt(i)?.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")
-            v?.stopAndReset()
-        }
-    }
-
-    private fun pauseOtherVideos(activePos: Int) {
+        MediaVideoPlayerView.stopAllGlobal()
         if (!::viewerPager.isInitialized) return
         for (i in 0 until viewerPager.childCount) {
             val child = viewerPager.getChildAt(i) ?: continue
-            val pos = viewerPager.getChildAdapterPosition(child)
-            if (pos != activePos) {
-                child.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")?.pausePlayback()
+            val vh = viewerPager.getChildViewHolder(child) as? ViewerPagerAdapter.VVH
+            if (vh != null) {
+                vh.video.stopAndReset()
+                vh.video.visibility = View.GONE
+                vh.img.visibility = View.VISIBLE
+            } else {
+                child.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")?.stopAndReset()
+            }
+        }
+    }
+
+    private fun stopOtherVideos(activePos: Int) {
+        var activeVideo: MediaVideoPlayerView? = null
+        if (::viewerPager.isInitialized) {
+            for (i in 0 until viewerPager.childCount) {
+                val child = viewerPager.getChildAt(i) ?: continue
+                val pos = viewerPager.getChildAdapterPosition(child)
+                val vh = viewerPager.getChildViewHolder(child) as? ViewerPagerAdapter.VVH
+                if (pos == activePos && pos in photoItems.indices && photoItems[pos].mediaKind == "video") {
+                    activeVideo = vh?.video ?: child.findViewWithTag("qbb_video_player")
+                } else {
+                    if (vh != null) {
+                        vh.video.stopAndReset()
+                        vh.video.visibility = View.GONE
+                        vh.img.visibility = View.VISIBLE
+                    } else {
+                        child.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")?.stopAndReset()
+                    }
+                }
+            }
+        }
+        MediaVideoPlayerView.stopAllGlobal(except = activeVideo)
+    }
+
+    private fun activateVideoForPosition(pos: Int) {
+        if (!::viewerLayer.isInitialized || viewerLayer.visibility != View.VISIBLE) {
+            MediaVideoPlayerView.stopAllGlobal()
+            return
+        }
+        if (pos != viewerPosition || pos !in photoItems.indices) {
+            return
+        }
+        val item = photoItems[pos]
+        if (item.mediaKind != "video") {
+            stopAllVisibleVideos()
+            return
+        }
+        val vh = viewerPager.findViewHolderForAdapterPosition(pos) as? ViewerPagerAdapter.VVH
+        if (vh == null) {
+            stopOtherVideos(pos)
+            return
+        }
+        stopOtherVideos(pos)
+        val bindTag = "v_${item.id}_${item.libraryId}"
+        if (vh.img.tag != bindTag) return
+
+        val url = Prefs.getServerUrl(activity)
+        val tok = Prefs.getApiToken(activity)
+        val cachedFile = File(activity.cacheDir, "share/orig_${item.id}.${item.ext}")
+        vh.img.visibility = View.GONE
+        vh.video.visibility = View.VISIBLE
+        if (cachedFile.exists() && cachedFile.length() > 0L && vh.video.hasLoadedFile(cachedFile)) {
+            vh.video.resumePlayback()
+            return
+        }
+        vh.video.showLoading("正在拉取原画视频...")
+        thumbPool.execute {
+            val file = ApiClient.ensureDiskFile(activity, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
+            mainHandler.post {
+                if (viewerLayer.visibility != View.VISIBLE || viewerPosition != pos) {
+                    vh.video.stopAndReset()
+                    vh.video.visibility = View.GONE
+                    vh.img.visibility = View.VISIBLE
+                    return@post
+                }
+                if (vh.img.tag != bindTag || !vh.video.isAttachedToWindow) {
+                    vh.video.stopAndReset()
+                    return@post
+                }
+                if (file != null) {
+                    vh.video.playLocalFile(file)
+                } else {
+                    vh.video.showLoading("拉取视频失败，请检查网络")
+                }
             }
         }
     }
@@ -1435,15 +1511,35 @@ class GalleryTabController(
             layoutManager = LinearLayoutManager(activity, RecyclerView.HORIZONTAL, false)
             adapter = viewerAdapter
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
+                private fun currentSnappedPos(rv: RecyclerView): Int {
+                    val lm = rv.layoutManager as LinearLayoutManager
+                    val snapView = viewerSnapHelper.findSnapView(lm)
+                    return if (snapView != null) lm.getPosition(snapView) else lm.findFirstVisibleItemPosition()
+                }
+
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    if (dx == 0) return
+                    val pos = currentSnappedPos(rv)
+                    if (pos in photoItems.indices && pos != viewerPosition) {
+                        viewerPosition = pos
+                        stopOtherVideos(pos)
+                        updateViewerOverlay()
+                    }
+                }
+
                 override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                    if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                        // Immediately pause any playing video as soon as user starts swiping away
+                        MediaVideoPlayerView.pauseAllGlobal()
+                        return
+                    }
                     if (newState == RecyclerView.SCROLL_STATE_IDLE) {
-                        val lm = rv.layoutManager as LinearLayoutManager
-                        val snapView = viewerSnapHelper.findSnapView(lm)
-                        val pos = if (snapView != null) lm.getPosition(snapView) else lm.findFirstVisibleItemPosition()
+                        val pos = currentSnappedPos(rv)
                         if (pos in photoItems.indices) {
                             viewerPosition = pos
-                            pauseOtherVideos(pos)
+                            stopOtherVideos(pos)
                             updateViewerOverlay()
+                            activateVideoForPosition(pos)
                         }
                     }
                 }
@@ -1591,6 +1687,7 @@ class GalleryTabController(
         setBackgroundSearchFocusable(false)
         clearSearchFocusAndHideKeyboard()
 
+        stopAllVisibleVideos()
         viewerAdapter.notifyDataSetChanged()
         viewerPager.scrollToPosition(pos)
         viewerLayer.animate().cancel()
@@ -1609,6 +1706,11 @@ class GalleryTabController(
         hideKeyboard(viewerLayer)
         onImmersiveChanged(true)
         updateViewerOverlay()
+        viewerPager.post {
+            if (viewerLayer.visibility == View.VISIBLE && viewerPosition == pos) {
+                activateVideoForPosition(pos)
+            }
+        }
     }
 
     private fun closeViewer() {
@@ -1726,6 +1828,16 @@ class GalleryTabController(
 
         override fun getItemCount(): Int = photoItems.size
 
+        override fun onViewDetachedFromWindow(holder: VVH) {
+            super.onViewDetachedFromWindow(holder)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                (holder.animDrawable as? AnimatedImageDrawable)?.stop()
+            }
+            holder.video.stopAndReset()
+            holder.video.visibility = View.GONE
+            holder.img.visibility = View.VISIBLE
+        }
+
         override fun onViewRecycled(holder: VVH) {
             super.onViewRecycled(holder)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -1734,6 +1846,7 @@ class GalleryTabController(
             holder.animDrawable = null
             holder.video.stopAndReset()
             holder.video.visibility = View.GONE
+            holder.img.visibility = View.VISIBLE
             holder.img.resetZoom()
         }
 
@@ -1756,17 +1869,17 @@ class GalleryTabController(
             ApiClient.getCachedBitmap("t_${item.id}")?.let { holder.img.setImageBitmap(it) }
 
             if (item.mediaKind == "video") {
-                holder.img.visibility = View.GONE
-                holder.video.visibility = View.VISIBLE
-                holder.video.showLoading("正在拉取原画视频...")
-                thumbPool.execute {
-                    val file = ApiClient.ensureDiskFile(activity, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
-                    mainHandler.post {
-                        if (holder.img.tag != bindTag) return@post
-                        if (file != null) {
-                            holder.video.playLocalFile(file)
-                        } else {
-                            holder.video.showLoading("拉取视频失败，请检查网络")
+                // Never auto-play inside onBindViewHolder (RecyclerView prefetches adjacent pages!).
+                // Cover thumbnail stays crisp during swipe; playback starts ONLY when settled on this page.
+                if (ApiClient.getCachedBitmap("t_${item.id}") == null && item.thumbUrl.isNotBlank()) {
+                    thumbPool.execute {
+                        val bmp = ApiClient.loadBitmap(activity, url, tok, item.thumbUrl, "t_${item.id}", "thumbs")
+                        if (bmp != null) {
+                            mainHandler.post {
+                                if (holder.img.tag == bindTag && holder.img.visibility == View.VISIBLE) {
+                                    holder.img.setImageBitmap(bmp)
+                                }
+                            }
                         }
                     }
                 }
@@ -2010,10 +2123,17 @@ class GalleryTabController(
                     if (photoItems.isEmpty()) {
                         closeViewer()
                     } else {
+                        stopAllVisibleVideos()
                         viewerPosition = viewerPosition.coerceIn(0, photoItems.lastIndex)
                         viewerAdapter.notifyDataSetChanged()
                         viewerPager.scrollToPosition(viewerPosition)
                         updateViewerOverlay()
+                        val nextPos = viewerPosition
+                        viewerPager.post {
+                            if (viewerLayer.visibility == View.VISIBLE && viewerPosition == nextPos) {
+                                activateVideoForPosition(nextPos)
+                            }
+                        }
                     }
                     refreshLibraries(silent = true)
                     onDataMutated()
