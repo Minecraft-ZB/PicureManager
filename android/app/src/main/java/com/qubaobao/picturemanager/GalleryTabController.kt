@@ -1428,7 +1428,7 @@ class GalleryTabController(
                     Toast.makeText(activity, "拉取原图失败，请检查网络", Toast.LENGTH_SHORT).show()
                     return@post
                 }
-                val ok = WeChatSender.shareMediaToWeChat(activity, listOf(file), item.mime, preferWeChat = true)
+                val ok = WeChatSender.shareMediaToWeChat(activity, listOf(file), listOf(item.mime), preferWeChat = true)
                 if (!ok) {
                     Toast.makeText(activity, "拉起微信分享失败", Toast.LENGTH_SHORT).show()
                 }
