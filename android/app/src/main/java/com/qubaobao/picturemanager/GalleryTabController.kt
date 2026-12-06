@@ -671,7 +671,8 @@ class GalleryTabController(
                 metaParts.add("已分享${lib.shares.size}人")
             }
             if (!lib.shareable) metaParts.add("🔒禁分享")
-            if (lib.aiAutoClassify) metaParts.add("AI开") else metaParts.add("AI关")
+            metaParts.add(tagProfileShortLabel(lib.tagProfile))
+            if (!lib.autoSuggestEnabled) metaParts.add("联想关")
             if (!lib.enabled && !lib.isUploadTarget) metaParts.add("未勾选搜图/上传")
             holder.subTv.text = metaParts.joinToString(" · ")
 
@@ -1014,12 +1015,17 @@ class GalleryTabController(
         multiBar.addView(mTop)
 
         val mBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val copyBtn = makeActionChip("📋 复制到...", "#0284C7", "#0369A1") {
+        val tagBatchBtn = makeActionChip("🏷️ 打标", "#7C3AED", "#6D28D9") {
+            val items = selectedItems.values.toList()
+            if (items.isEmpty()) Toast.makeText(activity, "请先勾选至少 1 张图片", Toast.LENGTH_SHORT).show()
+            else showBatchTagDialog(items)
+        }
+        val copyBtn = makeActionChip("📋 复制", "#0284C7", "#0369A1") {
             val items = selectedItems.values.toList()
             if (items.isEmpty()) Toast.makeText(activity, "请先勾选至少 1 张图片", Toast.LENGTH_SHORT).show()
             else openTransferTargetDialog("copy", items)
         }
-        val moveBtn = makeActionChip("📦 移动到...", "#4F46E5", "#4338CA") {
+        val moveBtn = makeActionChip("📦 移动", "#4F46E5", "#4338CA") {
             val items = selectedItems.values.toList()
             if (items.isEmpty()) Toast.makeText(activity, "请先勾选至少 1 张图片", Toast.LENGTH_SHORT).show()
             else openTransferTargetDialog("move", items)
@@ -1044,9 +1050,10 @@ class GalleryTabController(
                 performBatchDelete(items)
             }
         }
+        mBtns.addView(tagBatchBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
         mBtns.addView(copyBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
         mBtns.addView(moveBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
-        mBtns.addView(multiDeleteBtn, LinearLayout.LayoutParams(0, dp(42), 0.9f))
+        mBtns.addView(multiDeleteBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
         multiBar.addView(mBtns)
         browserLayer.addView(multiBar)
 
@@ -1612,13 +1619,16 @@ class GalleryTabController(
         viewerBottomOverlay.addView(viewerMetaTv)
 
         val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val vTag = makeActionChip("🏷️ 标签", "#7C3AED", "#6D28D9") {
+            currentViewerItem()?.let { showItemTagEditorDialog(it) }
+        }
         val vCopy = makeActionChip("📋 复制", "#0284C7", "#0369A1") {
             currentViewerItem()?.let { openTransferTargetDialog("copy", listOf(it)) }
         }
         val vMove = makeActionChip("📦 移动", "#4F46E5", "#4338CA") {
             currentViewerItem()?.let { openTransferTargetDialog("move", listOf(it)) }
         }
-        val vWeChat = makeActionChip("📤 发微信", "#059669", "#047857") {
+        val vWeChat = makeActionChip("📤 微信", "#059669", "#047857") {
             currentViewerItem()?.let { sendItemToWeChat(it) }
         }
         viewerDeleteBtn = makeActionChip("🗑️ 删除", "#991B1B", "#7F1D1D") {
@@ -1641,9 +1651,10 @@ class GalleryTabController(
                 performSingleDeleteFromViewer(item)
             }
         }
-        actRow.addView(vCopy, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
-        actRow.addView(vMove, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
-        actRow.addView(vWeChat, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
+        actRow.addView(vTag, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
+        actRow.addView(vCopy, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
+        actRow.addView(vMove, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
+        actRow.addView(vWeChat, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
         actRow.addView(viewerDeleteBtn, LinearLayout.LayoutParams(0, dp(42), 0.95f))
         viewerBottomOverlay.addView(actRow)
 
@@ -1781,7 +1792,9 @@ class GalleryTabController(
         rows.add("原件位置" to if (item.hotPresent) "⚡ 广州高速热盘（秒发）" else "☁️ Google云盘冷存（发图自动回源）")
         if (item.width > 0 && item.height > 0) rows.add("分辨率" to "${item.width} × ${item.height}")
         if (item.cap.isNotBlank()) rows.add("拍摄/入库" to item.cap)
-        if (item.summary.isNotBlank()) rows.add("AI 摘要" to item.summary)
+        if (item.userTags.isNotEmpty()) rows.add("人工标签" to item.userTags.joinToString(" · "))
+        if (item.blockedTags.isNotEmpty()) rows.add("已屏蔽错词" to item.blockedTags.joinToString(" · "))
+        if (item.summary.isNotBlank()) rows.add("图片摘要" to item.summary)
         UiKit.showInfoDialog(activity, "媒体详情", rows, buttonLabel = "完成")
     }
 
@@ -2163,6 +2176,516 @@ class GalleryTabController(
         }
     }
 
+    // ==================== Stage 2: Tag Profiles, Manual/Batch Tag Editor & Quick-Tag Chips ====================
+
+    private val tagProfileCodes = listOf("car_mod", "meme", "universal", "manual_only")
+    private val tagProfileLabels = listOf("豪车改装", "表情包", "通用", "仅手动")
+
+    private fun tagProfileShortLabel(profile: String): String = when (profile) {
+        "car_mod" -> "豪车模板"
+        "meme" -> "表情模板"
+        "manual_only" -> "仅手动"
+        else -> "通用模板"
+    }
+
+    private fun tagProfileIndex(profile: String): Int {
+        val idx = tagProfileCodes.indexOf(profile)
+        return if (idx >= 0) idx else 2
+    }
+
+    private fun parseTagsInput(raw: String): List<String> {
+        return raw.split(',', '，', '、', ';', '；', ' ', '\n', '\t')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    }
+
+    private fun populateWrappingChips(
+        container: LinearLayout,
+        chips: List<View>,
+        emptyHint: String,
+        maxPerRowChars: Int = 18,
+    ) {
+        container.removeAllViews()
+        if (chips.isEmpty()) {
+            container.addView(TextView(activity).apply {
+                text = emptyHint
+                textSize = 12f
+                setTextColor(UiKit.Colors.TEXT_TERTIARY)
+                setPadding(dp(2), dp(4), dp(2), dp(4))
+            })
+            return
+        }
+        var row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        var rowChars = 0
+        for (v in chips) {
+            val labelLen = ((v as? TextView)?.text?.length ?: 4).coerceAtLeast(3) + 2
+            if (row.childCount > 0 && rowChars + labelLen > maxPerRowChars) {
+                container.addView(row, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) })
+                row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                rowChars = 0
+            }
+            row.addView(v, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) })
+            rowChars += labelLen
+        }
+        if (row.childCount > 0) {
+            container.addView(row)
+        }
+    }
+
+    private fun makeTagChipView(
+        label: String,
+        bgHex: String,
+        strokeHex: String,
+        textHex: String,
+        strikethrough: Boolean = false,
+        onClick: () -> Unit,
+        onLongClick: (() -> Unit)? = null,
+    ): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 12.5f
+            setTextColor(Color.parseColor(textHex))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            if (strikethrough) {
+                paintFlags = paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
+            }
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            background = UiKit.roundedBg(activity, Color.parseColor(bgHex), Color.parseColor(strokeHex), 16)
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                onClick()
+            }
+            if (onLongClick != null) {
+                setOnLongClickListener {
+                    UiKit.hapticSelect(this)
+                    onLongClick()
+                    true
+                }
+            }
+        }
+    }
+
+    private fun showItemTagEditorDialog(item: PictureItem) {
+        val url = Prefs.getServerUrl(activity)
+        val tok = Prefs.getApiToken(activity)
+        val libId = item.libraryId.ifBlank { activeLibrary?.id ?: "" }
+        if (url.isBlank() || tok.isBlank() || libId.isBlank()) {
+            Toast.makeText(activity, "缺少图库信息，无法编辑标签", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val workingUserTags = LinkedHashSet(item.userTags)
+        val workingBlocked = LinkedHashSet(item.blockedTags)
+        val rawAiTags = LinkedHashSet<String>().apply {
+            for (p in item.parts) if (p.isNotBlank()) add(p.trim())
+            for (a in item.aliases) if (a.isNotBlank()) add(a.trim())
+            for (b in item.blockedTags) if (b.isNotBlank()) add(b.trim())
+        }
+        var quickTags: List<QuickTagItem> = emptyList()
+
+        val modal = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        modal.addView(TextView(activity).apply {
+            text = "🏷️ 编辑标签"
+            textSize = 17f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        modal.addView(TextView(activity).apply {
+            text = "人工标签搜索权重最高，AI 重跑永不覆盖；轻点 AI 标签可屏蔽错词"
+            textSize = 11.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(0, dp(3), 0, dp(10))
+        })
+
+        val scroll = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+        }
+        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(body)
+
+        // Section 1: User tags
+        body.addView(TextView(activity).apply {
+            text = "人工标签（点 × 移除）"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(6))
+        })
+        val userChipsBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(userChipsBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        val addRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tagInput = UiKit.createDarkInput(activity, "输入标签（空格/逗号可填多个）")
+        val addBtn = UiKit.createButton(activity, "+添加", "#0A84FF", "#0070E0", null, "#FFFFFF", 10) {}
+        val saveQuickBtn = UiKit.createButton(activity, "⭐常用", "#232632", "#2F3342", "#3A3F52", "#FCD34D", 10) {}
+        addRow.addView(tagInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        addRow.addView(addBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply { rightMargin = dp(5) })
+        addRow.addView(saveQuickBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)))
+        body.addView(addRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        // Section 2: Quick-tag chips
+        body.addView(TextView(activity).apply {
+            text = "⭐ 常用快捷标签（轻点贴标 · 长按删常用）"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#FCD34D"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(6))
+        })
+        val quickChipsBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(quickChipsBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        // Section 3: AI tags (tap to block)
+        body.addView(TextView(activity).apply {
+            text = "🤖 AI 识别标签（轻点屏蔽错词）"
+            textSize = 12.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(6))
+        })
+        val aiChipsBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(aiChipsBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        // Section 4: Blocked tags (tap to restore)
+        val blockedHdr = TextView(activity).apply {
+            text = "🚫 已屏蔽错词（轻点撤销屏蔽）"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        val blockedChipsBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(blockedHdr)
+        body.addView(blockedChipsBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        // Section 5: Summary edit
+        body.addView(TextView(activity).apply {
+            text = "一句话摘要（可选修改）"
+            textSize = 12.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(6))
+        })
+        val summaryInput = UiKit.createDarkInput(activity, "输入便于搜索的中文描述", item.summary)
+        body.addView(summaryInput, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(6) })
+
+        fun renderAllChips() {
+            val uViews = workingUserTags.map { t ->
+                makeTagChipView("$t  ×", "#123055", "#0A84FF", "#E0F2FE", onClick = {
+                    workingUserTags.remove(t)
+                    renderAllChips()
+                })
+            }
+            populateWrappingChips(userChipsBox, uViews, "暂无人工标签，输入或点下方快捷胶囊即可添加")
+
+            val qViews = quickTags.map { qt ->
+                val active = workingUserTags.contains(qt.tag)
+                makeTagChipView(
+                    label = if (active) "✓ ${qt.tag}" else "+ ${qt.tag}",
+                    bgHex = if (active) "#164E63" else "#1C212E",
+                    strokeHex = if (active) "#38BDF8" else "#334155",
+                    textHex = if (active) "#E0F2FE" else "#CBD5E1",
+                    onClick = {
+                        if (active) workingUserTags.remove(qt.tag) else workingUserTags.add(qt.tag)
+                        renderAllChips()
+                    },
+                    onLongClick = {
+                        UiKit.showConfirmDialog(
+                            activity,
+                            "删除常用标签",
+                            "确定从快捷词库中删除「${qt.tag}」吗？（不会影响已贴在图片上的标签）",
+                            confirmLabel = "删除",
+                            destructive = true,
+                        ) {
+                            ioPool.execute {
+                                val next = ApiClient.deleteQuickTag(url, tok, qt.tag)
+                                if (next != null) {
+                                    mainHandler.post {
+                                        quickTags = next
+                                        renderAllChips()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+            populateWrappingChips(quickChipsBox, qViews, "还没有常用快捷标签，输入词点「⭐常用」即可沉淀")
+
+            val activeAi = rawAiTags.filter { !workingBlocked.contains(it) }.take(18)
+            val aiViews = activeAi.map { t ->
+                makeTagChipView(t, "#181C26", "#2C3244", "#CBD5E1", onClick = {
+                    workingBlocked.add(t)
+                    renderAllChips()
+                })
+            }
+            populateWrappingChips(aiChipsBox, aiViews, "暂无 AI 标签（视频仅支持人工打标）")
+
+            blockedHdr.visibility = if (workingBlocked.isEmpty()) View.GONE else View.VISIBLE
+            blockedChipsBox.visibility = if (workingBlocked.isEmpty()) View.GONE else View.VISIBLE
+            val blkViews = workingBlocked.map { t ->
+                makeTagChipView("$t  ↺", "#3B151B", "#EF4444", "#FECACA", strikethrough = true, onClick = {
+                    workingBlocked.remove(t)
+                    renderAllChips()
+                })
+            }
+            populateWrappingChips(blockedChipsBox, blkViews, "")
+        }
+
+        addBtn.setOnClickListener {
+            UiKit.hapticTick(addBtn)
+            val parsed = parseTagsInput(tagInput.text.toString())
+            if (parsed.isEmpty()) {
+                Toast.makeText(activity, "请输入标签词", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            for (t in parsed) {
+                workingUserTags.add(t)
+                workingBlocked.remove(t)
+            }
+            tagInput.setText("")
+            renderAllChips()
+        }
+
+        saveQuickBtn.setOnClickListener {
+            UiKit.hapticTick(saveQuickBtn)
+            val parsed = parseTagsInput(tagInput.text.toString())
+            if (parsed.isEmpty()) {
+                Toast.makeText(activity, "请先在输入框填写要存为常用的词", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            for (t in parsed) {
+                workingUserTags.add(t)
+                workingBlocked.remove(t)
+            }
+            tagInput.setText("")
+            renderAllChips()
+            ioPool.execute {
+                var latest: List<QuickTagItem>? = null
+                for (t in parsed) {
+                    latest = ApiClient.addQuickTag(url, tok, t) ?: latest
+                }
+                mainHandler.post {
+                    if (latest != null) {
+                        quickTags = latest
+                        renderAllChips()
+                        Toast.makeText(activity, "⭐ 已加入常用快捷词库", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+
+        renderAllChips()
+        ioPool.execute {
+            val loaded = ApiClient.listQuickTags(url, tok)
+            mainHandler.post {
+                quickTags = loaded
+                renderAllChips()
+            }
+        }
+
+        val maxScrollH = (activity.resources.displayMetrics.heightPixels * 0.56f).toInt()
+        modal.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, maxScrollH
+        ).apply { bottomMargin = dp(12) })
+
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(activity, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) {
+            dlgRef?.dismiss()
+        }
+        val saveBtn = UiKit.createButton(activity, "保存标签", "#0A84FF", "#0070E0", null, "#FFFFFF", 12) {
+            // Also include any unsubmitted text left in tagInput
+            for (t in parseTagsInput(tagInput.text.toString())) {
+                workingUserTags.add(t)
+                workingBlocked.remove(t)
+            }
+            val newSummary = summaryInput.text.toString().trim()
+            dlgRef?.dismiss()
+            ioPool.execute {
+                val res = ApiClient.updateItemTags(
+                    serverUrl = url,
+                    token = tok,
+                    libraryId = libId,
+                    itemId = item.id,
+                    userTags = workingUserTags.toList(),
+                    blockedTags = workingBlocked.toList(),
+                    summary = newSummary,
+                )
+                mainHandler.post {
+                    if (res.ok) {
+                        val idx = photoItems.indexOfFirst { it.id == item.id && it.libraryId == item.libraryId }
+                        if (idx >= 0) {
+                            photoItems[idx] = photoItems[idx].copy(
+                                userTags = res.userTags,
+                                blockedTags = res.blockedTags,
+                                parts = if (res.parts.isNotEmpty()) res.parts else photoItems[idx].parts,
+                                aliases = res.aliases,
+                                summary = res.summary.ifBlank { newSummary },
+                            )
+                        }
+                        updateViewerOverlay()
+                        photoAdapter.notifyDataSetChanged()
+                        onDataMutated()
+                        Toast.makeText(activity, "✅ 标签已保存，搜索立即生效", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(activity, "保存失败：${res.error}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(10) })
+        btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+        modal.addView(btnRow)
+
+        dlgRef = UiKit.showDarkCardDialog(activity, modal)
+    }
+
+    private fun showBatchTagDialog(items: List<PictureItem>) {
+        val url = Prefs.getServerUrl(activity)
+        val tok = Prefs.getApiToken(activity)
+        val targets = items.mapNotNull { it ->
+            val lid = it.libraryId.ifBlank { activeLibrary?.id ?: "" }
+            if (lid.isNotBlank()) Pair(lid, it.id) else null
+        }
+        if (url.isBlank() || tok.isBlank() || targets.isEmpty()) {
+            Toast.makeText(activity, "所选项目缺少图库信息", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val pickedQuick = LinkedHashSet<String>()
+        var quickTags: List<QuickTagItem> = emptyList()
+
+        val modal = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        modal.addView(TextView(activity).apply {
+            text = "🏷️ 批量打标（已选 ${targets.size} 项）"
+            textSize = 17f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        modal.addView(TextView(activity).apply {
+            text = "批量添加的人工标签权重最高，重跑 AI 不会覆盖"
+            textSize = 11.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(0, dp(3), 0, dp(12))
+        })
+
+        val addInput = UiKit.createDarkInput(activity, "批量新增标签（空格/逗号分隔，如：新款 客户案例）")
+        modal.addView(addInput, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        modal.addView(TextView(activity).apply {
+            text = "⭐ 点选常用快捷标签（可多选）"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#FCD34D"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(6))
+        })
+        val quickBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        modal.addView(quickBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        val blockInput = UiKit.createDarkInput(activity, "可选：批量屏蔽 AI 错词（空格/逗号分隔）")
+        modal.addView(blockInput, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) })
+
+        fun renderQuick() {
+            val views = quickTags.map { qt ->
+                val active = pickedQuick.contains(qt.tag)
+                makeTagChipView(
+                    label = if (active) "✓ ${qt.tag}" else "+ ${qt.tag}",
+                    bgHex = if (active) "#164E63" else "#1C212E",
+                    strokeHex = if (active) "#38BDF8" else "#334155",
+                    textHex = if (active) "#E0F2FE" else "#CBD5E1",
+                    onClick = {
+                        if (active) pickedQuick.remove(qt.tag) else pickedQuick.add(qt.tag)
+                        renderQuick()
+                    }
+                )
+            }
+            populateWrappingChips(quickBox, views, "暂无常用快捷标签（可在单图标签页点「⭐常用」沉淀）")
+        }
+        renderQuick()
+
+        ioPool.execute {
+            val loaded = ApiClient.listQuickTags(url, tok)
+            mainHandler.post {
+                quickTags = loaded
+                renderQuick()
+            }
+        }
+
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(activity, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) {
+            dlgRef?.dismiss()
+        }
+        val applyBtn = UiKit.createButton(activity, "批量应用", "#7C3AED", "#6D28D9", null, "#FFFFFF", 12) {
+            val addList = (pickedQuick.toList() + parseTagsInput(addInput.text.toString())).distinct()
+            val blockList = parseTagsInput(blockInput.text.toString())
+            if (addList.isEmpty() && blockList.isEmpty()) {
+                Toast.makeText(activity, "请先选择或输入至少一个标签", Toast.LENGTH_SHORT).show()
+                return@createButton
+            }
+            dlgRef?.dismiss()
+            ioPool.execute {
+                try {
+                    val (updated, _) = ApiClient.batchUpdateTags(
+                        serverUrl = url,
+                        token = tok,
+                        items = targets,
+                        addUserTags = addList,
+                        addBlockedTags = blockList,
+                    )
+                    mainHandler.post {
+                        exitMultiSelect()
+                        loadPhotos(reset = true)
+                        onDataMutated()
+                        Toast.makeText(activity, "✅ 已为 $updated 项批量更新标签", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post { Toast.makeText(activity, "批量打标失败：${e.message}", Toast.LENGTH_LONG).show() }
+                }
+            }
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(10) })
+        btnRow.addView(applyBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+        modal.addView(btnRow)
+
+        dlgRef = UiKit.showDarkCardDialog(activity, modal)
+    }
+
     // ==================== Equal-Rights Album Settings & Create Dialogs (Cupertino AppleSwitchView UI) ====================
 
     private fun showCreateLibraryDialog() {
@@ -2176,7 +2699,8 @@ class GalleryTabController(
         var useEnabled = true
         var uploadEnabled = true
         var shareEnabled = true
-        var aiEnabled = true
+        var selectedProfile = "universal"
+        var autoSuggestEnabled = true
 
         val modal = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -2199,12 +2723,12 @@ class GalleryTabController(
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = UiKit.roundedBg(activity, Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
+            setPadding(dp(12), dp(4), dp(12), dp(8))
         }
         val (r1, _) = UiKit.createSwitchRow(activity, "🔍 用作搜图仓库", "参与悬浮球与全局搜图", true, Color.parseColor("#10B981")) { useEnabled = it }
         val (r2, _) = UiKit.createSwitchRow(activity, "📤 用作上传目标", "接收手机无损同步的原图", true, Color.parseColor("#0EA5E9")) { uploadEnabled = it }
-        val (r3, _) = UiKit.createSwitchRow(activity, "🔓 允许分享给其他账号", "可按账号分享只读或编辑权限", true, Color.parseColor("#8B5CF6")) { shareEnabled = it }
-        val (r4, _) = UiKit.createSwitchRow(activity, "🤖 AI 自动分类打标", "新上传图片自动进入 AI 分类队列", true, Color.parseColor("#14B8A6")) { aiEnabled = it }
+        val (r3, _) = UiKit.createSwitchRow(activity, "💬 微信边打字自动联想", "关闭后仅支持手动搜索，聊天打字不自动弹出", true, UiKit.Colors.ORANGE) { autoSuggestEnabled = it }
+        val (r4, _) = UiKit.createSwitchRow(activity, "🔓 允许分享给其他账号", "可按账号分享只读或编辑权限", true, Color.parseColor("#8B5CF6")) { shareEnabled = it }
         card.addView(r1)
         card.addView(UiKit.createHairlineDivider(activity))
         card.addView(r2)
@@ -2212,6 +2736,22 @@ class GalleryTabController(
         card.addView(r3)
         card.addView(UiKit.createHairlineDivider(activity))
         card.addView(r4)
+        card.addView(UiKit.createHairlineDivider(activity))
+
+        card.addView(TextView(activity).apply {
+            text = "🤖 图片打标模板（视频始终仅手动）"
+            textSize = 13f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(2), dp(10), dp(2), dp(6))
+        })
+        val profileSeg = UiKit.createSegmentedControl(activity, tagProfileLabels, tagProfileIndex(selectedProfile)) { idx ->
+            selectedProfile = tagProfileCodes.getOrElse(idx) { "universal" }
+        }
+        card.addView(profileSeg, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(4) })
+
         modal.addView(card, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(14) })
@@ -2235,7 +2775,9 @@ class GalleryTabController(
                         enabled = useEnabled,
                         isUploadTarget = uploadEnabled,
                         shareable = shareEnabled,
-                        aiAutoClassify = aiEnabled,
+                        aiAutoClassify = selectedProfile != "manual_only",
+                        tagProfile = selectedProfile,
+                        autoSuggestEnabled = autoSuggestEnabled,
                     )
                     mainHandler.post {
                         libraries = updated
@@ -2376,21 +2918,54 @@ class GalleryTabController(
                 }
             }
 
-            // 3. AI Auto-Classify Toggle (EQUAL RIGHTS on ALL writable libraries!)
+            // 3. WeChat Auto-Suggest Toggle (T5)
+            addSwitchSetting("💬 微信边打字自动联想", "关闭后仅支持手动搜索，聊天打字时不自动联想本库", lib.autoSuggestEnabled, "#FF9F0A") { nextVal ->
+                ioPool.execute {
+                    try {
+                        val updated = ApiClient.updateLibrary(url, tok, lib.id, autoSuggestEnabled = nextVal)
+                        mainHandler.post { applyLibsAndRefresh(updated, lib.id) }
+                    } catch (e: Exception) {
+                        mainHandler.post {
+                            Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show()
+                            renderRef?.invoke(lib)
+                        }
+                    }
+                }
+            }
+
+            // 4. Per-Library Tagging Profile Selector (T1: car_mod / meme / universal / manual_only)
             if (lib.isOwner || lib.permission == "write") {
-                addSwitchSetting("🤖 AI 自动分类打标", "新上传到此图库的图片自动进入 AI 分类队列", lib.aiAutoClassify, "#14B8A6") { nextVal ->
+                if (switchesCard.childCount > 0) {
+                    switchesCard.addView(UiKit.createHairlineDivider(activity))
+                }
+                switchesCard.addView(TextView(activity).apply {
+                    text = "🤖 图片打标模板（视频始终仅手动）"
+                    textSize = 13.5f
+                    setTextColor(UiKit.Colors.TEXT_PRIMARY)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setPadding(dp(2), dp(10), dp(2), dp(6))
+                })
+                val seg = UiKit.createSegmentedControl(activity, tagProfileLabels, tagProfileIndex(lib.tagProfile)) { idx ->
+                    val nextProf = tagProfileCodes.getOrElse(idx) { "universal" }
                     ioPool.execute {
                         try {
-                            val updated = ApiClient.updateLibrary(url, tok, lib.id, aiAutoClassify = nextVal)
+                            val updated = ApiClient.updateLibrary(
+                                url, tok, lib.id,
+                                aiAutoClassify = nextProf != "manual_only",
+                                tagProfile = nextProf,
+                            )
                             mainHandler.post { applyLibsAndRefresh(updated, lib.id) }
                         } catch (e: Exception) {
                             mainHandler.post {
-                                Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show()
+                                Toast.makeText(activity, "切换模板失败：${e.message}", Toast.LENGTH_LONG).show()
                                 renderRef?.invoke(lib)
                             }
                         }
                     }
                 }
+                switchesCard.addView(seg, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) })
             }
 
             // 4. Shareable Toggle + nested Share Members management row (Master -> Child!)

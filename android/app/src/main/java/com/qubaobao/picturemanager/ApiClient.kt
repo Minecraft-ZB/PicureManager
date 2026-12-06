@@ -48,6 +48,11 @@ data class PictureItem(
     val starred: Boolean = false,
     val sendCount: Int = 0,
     val takenAtMs: Long = 0L,
+    val userTags: List<String> = emptyList(),
+    val blockedTags: List<String> = emptyList(),
+    val aliases: List<String> = emptyList(),
+    val ocrText: String = "",
+    val tagProfile: String = "",
 ) {
     fun displayTitle(): String {
         if (isPrivate) {
@@ -199,6 +204,24 @@ data class LibraryInfo(
     val deletable: Boolean,
     val shares: List<LibraryShareInfo>,
     val coverUrls: List<String> = emptyList(),
+    val tagProfile: String = "universal",
+    val autoSuggestEnabled: Boolean = true,
+)
+
+data class QuickTagItem(
+    val tag: String,
+    val groupName: String = "常用",
+    val useCount: Int = 0,
+)
+
+data class TagEditResult(
+    val ok: Boolean,
+    val userTags: List<String> = emptyList(),
+    val blockedTags: List<String> = emptyList(),
+    val parts: List<String> = emptyList(),
+    val aliases: List<String> = emptyList(),
+    val summary: String = "",
+    val error: String = "",
 )
 
 data class TransferResult(
@@ -350,6 +373,8 @@ object ApiClient {
                     deletable = o.optBoolean("deletable", false),
                     shares = shares,
                     coverUrls = covers,
+                    tagProfile = o.optString("tag_profile", if (o.optBoolean("ai_auto_classify", true)) "universal" else "manual_only"),
+                    autoSuggestEnabled = o.optBoolean("auto_suggest_enabled", o.optString("kind", "custom") != "legacy_private"),
                 )
             )
         }
@@ -372,6 +397,8 @@ object ApiClient {
         isUploadTarget: Boolean = false,
         shareable: Boolean = true,
         aiAutoClassify: Boolean = true,
+        tagProfile: String? = null,
+        autoSuggestEnabled: Boolean? = null,
     ): List<LibraryInfo> {
         val payload = JSONObject()
             .put("name", name.trim())
@@ -379,6 +406,8 @@ object ApiClient {
             .put("is_upload_target", isUploadTarget)
             .put("shareable", shareable)
             .put("ai_auto_classify", aiAutoClassify)
+        if (tagProfile != null) payload.put("tag_profile", tagProfile)
+        if (autoSuggestEnabled != null) payload.put("auto_suggest_enabled", autoSuggestEnabled)
         val (code, j) = postJson("$serverUrl/api/libraries", token, payload)
         if (code !in 200..299 || !j.optBoolean("ok", false)) {
             throw IllegalStateException(j.optString("error").ifBlank { "新建仓库失败（HTTP $code）" })
@@ -395,6 +424,8 @@ object ApiClient {
         isUploadTarget: Boolean? = null,
         shareable: Boolean? = null,
         aiAutoClassify: Boolean? = null,
+        tagProfile: String? = null,
+        autoSuggestEnabled: Boolean? = null,
     ): List<LibraryInfo> {
         val payload = JSONObject()
         if (name != null) payload.put("name", name.trim())
@@ -402,6 +433,8 @@ object ApiClient {
         if (isUploadTarget != null) payload.put("is_upload_target", isUploadTarget)
         if (shareable != null) payload.put("shareable", shareable)
         if (aiAutoClassify != null) payload.put("ai_auto_classify", aiAutoClassify)
+        if (tagProfile != null) payload.put("tag_profile", tagProfile)
+        if (autoSuggestEnabled != null) payload.put("auto_suggest_enabled", autoSuggestEnabled)
         val (code, j) = jsonRequest("PATCH", "$serverUrl/api/libraries/$libId", token, payload)
         if (code !in 200..299 || !j.optBoolean("ok", false)) {
             throw IllegalStateException(j.optString("error").ifBlank { "更新仓库失败（HTTP $code）" })
@@ -497,6 +530,119 @@ object ApiClient {
             targetNames = names,
             error = err,
         )
+    }
+
+    private fun jsonArrayToStringList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i).trim()
+            if (s.isNotEmpty()) out.add(s)
+        }
+        return out
+    }
+
+    private fun stringListToJsonArray(list: List<String>): JSONArray {
+        val arr = JSONArray()
+        for (s in list) {
+            val t = s.trim()
+            if (t.isNotEmpty()) arr.put(t)
+        }
+        return arr
+    }
+
+    fun updateItemTags(
+        serverUrl: String,
+        token: String,
+        libraryId: String,
+        itemId: String,
+        userTags: List<String>? = null,
+        blockedTags: List<String>? = null,
+        summary: String? = null,
+    ): TagEditResult {
+        val payload = JSONObject()
+        if (userTags != null) payload.put("user_tags", stringListToJsonArray(userTags))
+        if (blockedTags != null) payload.put("blocked_tags", stringListToJsonArray(blockedTags))
+        if (summary != null) payload.put("summary", summary.trim())
+        val (code, j) = jsonRequest("PATCH", "$serverUrl/api/libraries/$libraryId/items/$itemId/tags", token, payload)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            return TagEditResult(ok = false, error = j.optString("error").ifBlank { "保存标签失败（HTTP $code）" })
+        }
+        val itemObj = j.optJSONObject("item")
+        return TagEditResult(
+            ok = true,
+            userTags = jsonArrayToStringList(itemObj?.optJSONArray("user_tags")),
+            blockedTags = jsonArrayToStringList(itemObj?.optJSONArray("blocked_tags")),
+            parts = jsonArrayToStringList(itemObj?.optJSONArray("parts")),
+            aliases = jsonArrayToStringList(itemObj?.optJSONArray("aliases")),
+            summary = itemObj?.optString("summary", summary.orEmpty()) ?: summary.orEmpty(),
+        )
+    }
+
+    fun batchUpdateTags(
+        serverUrl: String,
+        token: String,
+        items: List<Pair<String, String>>,
+        addUserTags: List<String> = emptyList(),
+        removeUserTags: List<String> = emptyList(),
+        addBlockedTags: List<String> = emptyList(),
+        removeBlockedTags: List<String> = emptyList(),
+    ): Pair<Int, String> {
+        val itemArr = JSONArray()
+        for ((libId, itemId) in items) {
+            itemArr.put(JSONObject().put("library_id", libId).put("id", itemId))
+        }
+        val payload = JSONObject().put("items", itemArr)
+        if (addUserTags.isNotEmpty()) payload.put("add_user_tags", stringListToJsonArray(addUserTags))
+        if (removeUserTags.isNotEmpty()) payload.put("remove_user_tags", stringListToJsonArray(removeUserTags))
+        if (addBlockedTags.isNotEmpty()) payload.put("add_blocked_tags", stringListToJsonArray(addBlockedTags))
+        if (removeBlockedTags.isNotEmpty()) payload.put("remove_blocked_tags", stringListToJsonArray(removeBlockedTags))
+        val (code, j) = postJson("$serverUrl/api/items/batch-tags", token, payload)
+        val updated = j.optInt("updated", 0)
+        val err = j.optString("error", "")
+        if (code !in 200..299 && updated == 0) {
+            throw IllegalStateException(err.ifBlank { "批量打标失败（HTTP $code）" })
+        }
+        return Pair(updated, err)
+    }
+
+    private fun parseQuickTags(arr: JSONArray?): List<QuickTagItem> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<QuickTagItem>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val t = o.optString("tag").trim()
+            if (t.isNotEmpty()) {
+                out.add(
+                    QuickTagItem(
+                        tag = t,
+                        groupName = o.optString("group_name", "常用"),
+                        useCount = o.optInt("use_count", 0),
+                    )
+                )
+            }
+        }
+        return out
+    }
+
+    fun listQuickTags(serverUrl: String, token: String): List<QuickTagItem> {
+        val (code, j) = jsonRequest("GET", "$serverUrl/api/quick-tags", token)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) return emptyList()
+        return parseQuickTags(j.optJSONArray("tags"))
+    }
+
+    fun addQuickTag(serverUrl: String, token: String, tag: String, groupName: String = "常用"): List<QuickTagItem>? {
+        val payload = JSONObject().put("tag", tag.trim()).put("group_name", groupName)
+        val (code, j) = postJson("$serverUrl/api/quick-tags", token, payload)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) return null
+        return parseQuickTags(j.optJSONArray("tags"))
+    }
+
+    fun deleteQuickTag(serverUrl: String, token: String, tag: String): List<QuickTagItem>? {
+        val encoded = URLEncoder.encode(tag.trim(), "UTF-8").replace("+", "%20")
+        val (code, j) = jsonRequest("DELETE", "$serverUrl/api/quick-tags/$encoded", token)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) return null
+        return parseQuickTags(j.optJSONArray("tags"))
     }
 
     fun fetchTrash(serverUrl: String, token: String): TrashListResponse {
@@ -1190,6 +1336,11 @@ object ApiClient {
                             starred = o.optBoolean("starred", false),
                             sendCount = o.optInt("send_count", 0),
                             takenAtMs = o.optLong("taken_at_ms", 0L),
+                            userTags = jsonArrayToStringList(o.optJSONArray("user_tags")),
+                            blockedTags = jsonArrayToStringList(o.optJSONArray("blocked_tags")),
+                            aliases = jsonArrayToStringList(o.optJSONArray("aliases")),
+                            ocrText = o.optString("ocr_text", ""),
+                            tagProfile = o.optString("tag_profile", ""),
                         )
                     )
                 }
