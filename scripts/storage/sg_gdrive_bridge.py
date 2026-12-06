@@ -43,7 +43,71 @@ from pathlib import Path
 
 SAFE_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_KEY_RE = re.compile(r"^[0-9a-f]{2}/[0-9a-f]{64}\.[a-z0-9]{2,5}$")
+SAFE_PACK_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,80}\.pack$")
 RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+class SamplesPackIndex:
+    """Thread-safe, mtime-cached lookup for packed legacy originals (sha256 -> (pack_name, offset, length))."""
+
+    def __init__(self, index_paths: list):
+        self._paths = [Path(p) for p in index_paths if p]
+        self._lock = threading.Lock()
+        self._loaded_path = None
+        self._loaded_mtime = -1.0
+        self._entries = {}
+
+    def _refresh_locked(self):
+        chosen = None
+        chosen_mtime = -1.0
+        for p in self._paths:
+            try:
+                st = p.stat()
+                if st.st_size > 0:
+                    chosen = p
+                    chosen_mtime = st.st_mtime
+                    break
+            except OSError:
+                continue
+        if chosen is None:
+            return
+        if chosen == self._loaded_path and chosen_mtime == self._loaded_mtime:
+            return
+        try:
+            raw = json.loads(chosen.read_text(encoding="utf-8"))
+            entries_raw = raw.get("entries") if isinstance(raw, dict) else None
+            parsed = {}
+            if isinstance(entries_raw, dict):
+                for sha, rec in entries_raw.items():
+                    s = str(sha).strip().lower()
+                    if not SAFE_SHA_RE.match(s):
+                        continue
+                    if isinstance(rec, list) and len(rec) >= 3:
+                        pack_name, off, size = str(rec[0]).strip(), int(rec[1]), int(rec[2])
+                    elif isinstance(rec, dict):
+                        pack_name = str(rec.get("pack", "")).strip()
+                        off = int(rec.get("offset", -1))
+                        size = int(rec.get("size", 0))
+                    else:
+                        continue
+                    if SAFE_PACK_NAME_RE.match(pack_name) and off >= 0 and size > 0:
+                        parsed[s] = (pack_name, off, size)
+            self._entries = parsed
+            self._loaded_path = chosen
+            self._loaded_mtime = chosen_mtime
+            print(f"[cold-bridge] loaded samples pack index: {len(parsed)} entries from {chosen}", flush=True)
+        except Exception as exc:
+            print(f"[cold-bridge] pack index load warning ({chosen}): {exc}", flush=True)
+
+    def lookup(self, sha: str):
+        with self._lock:
+            self._refresh_locked()
+            return self._entries.get(sha)
+
+    def count(self) -> int:
+        with self._lock:
+            self._refresh_locked()
+            return len(self._entries)
 
 
 def load_env_file(env_path: Path):
@@ -99,7 +163,14 @@ def rclone_stat(remote: str, key: str):
     return None
 
 
-def make_bridge_handler(remote: str, bridge_token: str):
+def make_bridge_handler(remote: str, bridge_token: str, pack_index=None):
+    if pack_index is None:
+        default_idx_paths = [
+            os.environ.get("PM_SAMPLES_PACK_INDEX", "/opt/apps/picturemanager/cold_bridge/samples_pack_index.json").strip(),
+            str(Path(os.environ.get("PM_GDRIVE_SAMPLES_MOUNT_DIR", "/mnt/gdrive/qubaobao-samples").strip()) / "packs" / "samples_pack_index.json"),
+        ]
+        pack_index = SamplesPackIndex(default_idx_paths)
+
     class BridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -132,7 +203,13 @@ def make_bridge_handler(remote: str, bridge_token: str):
         def _handle_get(self, head_only: bool):
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path == "/health":
-                body = json.dumps({"ok": True, "remote": remote}).encode("utf-8")
+                body = json.dumps(
+                    {
+                        "ok": True,
+                        "remote": remote,
+                        "samples_pack_entries": pack_index.count(),
+                    }
+                ).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -166,28 +243,52 @@ def make_bridge_handler(remote: str, bridge_token: str):
                 self.send_error(400, "Invalid bucket")
                 return
 
-            # Fast-path: if rclone FUSE mount exists and already sees this archived blob, serve directly via seek/read!
+            # Packed samples fast-path: O(1) in-memory offset lookup -> single byte-range read from ~500MB pack
             mount_file = None
+            remote_rel_key = key
+            base_offset = 0
             total_size = 0
-            if mount_root:
-                cand = Path(mount_root) / key
-                try:
-                    st_f = cand.stat()
-                    if st_f.st_size > 0:
-                        mount_file = cand
-                        total_size = int(st_f.st_size)
-                except OSError:
-                    mount_file = None
+            pack_hit = pack_index.lookup(sha) if bucket == "samples" else None
 
-            if mount_file is None:
-                meta = rclone_stat(target_remote, key)
-                if not meta:
-                    self.send_error(404, "Blob not found in Google Drive")
-                    return
-                total_size = int(meta.get("Size", 0))
-                if total_size <= 0:
-                    self.send_error(404, "Empty remote blob")
-                    return
+            if pack_hit is not None:
+                pack_name, p_offset, p_size = pack_hit
+                remote_rel_key = f"packs/{pack_name}"
+                base_offset = p_offset
+                total_size = p_size
+                if mount_root:
+                    cand = Path(mount_root) / remote_rel_key
+                    try:
+                        st_f = cand.stat()
+                        if st_f.st_size >= base_offset + total_size:
+                            mount_file = cand
+                    except OSError:
+                        mount_file = None
+                if mount_file is None:
+                    meta = rclone_stat(target_remote, remote_rel_key)
+                    if not meta or int(meta.get("Size", 0)) < base_offset + total_size:
+                        self.send_error(404, "Packed sample not found in Google Drive")
+                        return
+            else:
+                # Loose blob path: serve from FUSE mount if present, else stat + rclone cat
+                if mount_root:
+                    cand = Path(mount_root) / remote_rel_key
+                    try:
+                        st_f = cand.stat()
+                        if st_f.st_size > 0:
+                            mount_file = cand
+                            total_size = int(st_f.st_size)
+                    except OSError:
+                        mount_file = None
+
+                if mount_file is None:
+                    meta = rclone_stat(target_remote, remote_rel_key)
+                    if not meta:
+                        self.send_error(404, "Blob not found in Google Drive")
+                        return
+                    total_size = int(meta.get("Size", 0))
+                    if total_size <= 0:
+                        self.send_error(404, "Empty remote blob")
+                        return
 
             range_hdr = (self.headers.get("Range") or "").strip()
             start = 0
@@ -214,6 +315,7 @@ def make_bridge_handler(remote: str, bridge_token: str):
                     is_partial = True
 
             length = end - start + 1
+            actual_offset = base_offset + start
             self.send_response(206 if is_partial else 200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Accept-Ranges", "bytes")
@@ -225,26 +327,30 @@ def make_bridge_handler(remote: str, bridge_token: str):
                 return
 
             if mount_file is not None:
+                wrote_any = False
                 try:
                     with open(mount_file, "rb") as fp:
-                        fp.seek(start)
+                        fp.seek(actual_offset)
                         rem = length
                         while rem > 0:
                             chunk = fp.read(min(256 * 1024, rem))
                             if not chunk:
                                 break
                             self.wfile.write(chunk)
+                            wrote_any = True
                             rem -= len(chunk)
                     self.wfile.flush()
-                    return
+                    if rem == 0:
+                        return
                 except (BrokenPipeError, ConnectionResetError):
                     return
                 except OSError:
-                    # Fall through to rclone cat if FUSE hit transient error before writing
-                    pass
+                    if wrote_any:
+                        return
+                    # Fall through to rclone cat if FUSE failed before any bytes were sent
 
-            target = f"{target_remote.rstrip('/')}/{key}"
-            cmd = rclone_base_cmd() + ["cat", "--offset", str(start), "--count", str(length), target]
+            target = f"{target_remote.rstrip('/')}/{remote_rel_key}"
+            cmd = rclone_base_cmd() + ["cat", "--offset", str(actual_offset), "--count", str(length), target]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 assert proc.stdout is not None
