@@ -474,7 +474,7 @@ class GeminiWebCdpSession:
         info["needs_human"] = needs_human
         return info
 
-    def open_fresh_chat(self):
+    def open_fresh_chat(self, preferred_models: list = None):
         self.call("Page.navigate", {"url": "https://gemini.google.com/app"})
         for _ in range(25):
             time.sleep(0.6)
@@ -482,10 +482,57 @@ class GeminiWebCdpSession:
             if p.get("captcha") or p.get("isAuthUrl") or p.get("signInBtn"):
                 raise NeedsHumanError(p.get("needs_human") or "Login/CAPTCHA required")
             if p.get("loggedIn") and p.get("hasInput"):
-                time.sleep(0.8)
+                time.sleep(1.0)
+                if preferred_models:
+                    self.ensure_web_model(preferred_models)
                 return
         p = self.probe()
         raise NeedsHumanError(p.get("needs_human") or f"Gemini fresh chat did not become ready ({p.get('url')})")
+
+    def ensure_web_model(self, preferred_models: list) -> str:
+        """Selects the first matching fast multimodal model (e.g. Hydrogen) if not already active."""
+        wanted = [m.strip().lower() for m in (preferred_models or []) if m and m.strip()]
+        if not wanted:
+            return ""
+        cur = (self.probe().get("modelText") or "").lower()
+        for w in wanted:
+            if w in cur:
+                return cur
+
+        opened = self.eval_js(
+            r"""(() => {
+                const b = document.querySelector('button[data-test-id="bard-mode-menu-button"], button[aria-label*="mode picker"]');
+                if (!b || b.offsetParent === null) return false;
+                b.click();
+                return true;
+            })()"""
+        )
+        if not opened:
+            return cur
+        time.sleep(0.8)
+
+        chosen = self.eval_js(
+            f"""(() => {{
+                const wanted = {json.dumps(wanted)};
+                const sels = '[data-test-id^="bard-mode-option-"], gem-menu-item, [role="menuitemradio"], [role="menuitem"]';
+                const items = Array.from(document.querySelectorAll(sels)).filter(el => el.offsetParent !== null);
+                for (const w of wanted) {{
+                    const hit = items.find(el => (el.innerText || '').toLowerCase().includes(w));
+                    if (hit) {{
+                        hit.click();
+                        return (hit.innerText || '').trim().replace(/\\s+/g, ' ');
+                    }}
+                }}
+                return '';
+            }})()"""
+        ) or ""
+        if not chosen:
+            self.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+            self.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+            return cur
+        time.sleep(0.8)
+        print(f"[web-tagger] Switched Gemini Web model -> {chosen}", flush=True)
+        return chosen
 
     def _wait_upload_settled(self, max_wait_sec: float = 15.0):
         deadline = time.time() + max_wait_sec
@@ -738,18 +785,21 @@ def tag_batch_via_web(
     tmp_dir: Path,
     turn_timeout: int,
     fresh_chat: bool,
+    preferred_models: list = None,
 ) -> dict:
     grid_path = tmp_dir / f"grid_{int(time.time() * 1000)}.jpg"
     compose_batch_grid([Path(t["local_file"]) for t in tasks], grid_path)
 
     if fresh_chat:
-        cdp.open_fresh_chat()
+        cdp.open_fresh_chat(preferred_models=preferred_models)
     else:
         p = cdp.probe()
         if p.get("needs_human"):
             raise NeedsHumanError(p["needs_human"])
         if not p.get("loggedIn"):
-            cdp.open_fresh_chat()
+            cdp.open_fresh_chat(preferred_models=preferred_models)
+        elif preferred_models:
+            cdp.ensure_web_model(preferred_models)
 
     attach_mode = cdp.attach_image(grid_path)
     profile = tasks[0].get("tag_profile") or "universal"
@@ -775,6 +825,7 @@ def process_one_cycle(
     gemlatch_port: int,
     turn_counter: list,
     new_chat_every: int,
+    preferred_models: list = None,
 ) -> int:
     if is_gemlatch_busy(gemlatch_port):
         print("[web-tagger] GemLatch coding task active; yielding cleanly.", flush=True)
@@ -823,7 +874,9 @@ def process_one_cycle(
             fresh = (turn_counter[0] == 0) or (turn_counter[0] % max(1, new_chat_every) == 0)
             tagged_map = {}
             try:
-                tagged_map = tag_batch_via_web(cdp, ready_tasks, tmp_dir, turn_timeout, fresh_chat=fresh)
+                tagged_map = tag_batch_via_web(
+                    cdp, ready_tasks, tmp_dir, turn_timeout, fresh_chat=fresh, preferred_models=preferred_models
+                )
                 turn_counter[0] += 1
             except NeedsHumanError:
                 raise
@@ -831,7 +884,9 @@ def process_one_cycle(
                 print(f"[web-tagger] Grid turn failed ({e}); falling back to single-image turns...", flush=True)
                 for single in ready_tasks:
                     try:
-                        sub = tag_batch_via_web(cdp, [single], tmp_dir, turn_timeout, fresh_chat=True)
+                        sub = tag_batch_via_web(
+                            cdp, [single], tmp_dir, turn_timeout, fresh_chat=True, preferred_models=preferred_models
+                        )
                         tagged_map.update(sub)
                         turn_counter[0] += 1
                     except NeedsHumanError:
@@ -902,7 +957,8 @@ def main():
     cdp_host = (os.environ.get("PM_CDP_HOST") or "127.0.0.1").strip()
     cdp_port = int(os.environ.get("PM_CDP_PORT") or 9222)
     gemlatch_port = int(os.environ.get("PM_GEMLATCH_PORT") or 3006)
-    turn_timeout = max(30, int(os.environ.get("PM_TURN_TIMEOUT_SEC") or 150))
+    turn_timeout = max(30, int(os.environ.get("PM_TURN_TIMEOUT_SEC") or 180))
+    preferred_models = [m.strip() for m in (os.environ.get("PM_WEB_MODEL") or "Hydrogen,Fast").split(",") if m.strip()]
 
     cdp = GeminiWebCdpSession(host=cdp_host, port=cdp_port)
 
@@ -936,7 +992,7 @@ def main():
                 "orig_name": img_p.name,
                 "tag_profile": "universal",
             }]
-            out = tag_batch_via_web(cdp, fake_task, tmp_dir, turn_timeout, fresh_chat=True)
+            out = tag_batch_via_web(cdp, fake_task, tmp_dir, turn_timeout, fresh_chat=True, preferred_models=preferred_models)
             print(json.dumps({"ok": True, "result": out}, ensure_ascii=False, indent=2))
             sys.exit(0)
         except NeedsHumanError as nh:
@@ -979,6 +1035,7 @@ def main():
                 gemlatch_port=gemlatch_port,
                 turn_counter=turn_counter,
                 new_chat_every=new_chat_every,
+                preferred_models=preferred_models,
             )
             if args.once:
                 if processed == 0:
