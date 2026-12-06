@@ -165,9 +165,11 @@ export class StorageDb {
       CREATE TABLE IF NOT EXISTS quick_tags (
         user_id TEXT NOT NULL,
         tag TEXT NOT NULL,
+        group_name TEXT NOT NULL DEFAULT '',
         pinned INTEGER NOT NULL DEFAULT 0,
         use_count INTEGER NOT NULL DEFAULT 1,
         last_used_at_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT '',
         PRIMARY KEY (user_id, tag)
       );
 
@@ -176,6 +178,15 @@ export class StorageDb {
         v TEXT NOT NULL
       );
     `);
+
+    // Ensure V3 Stage 2 columns exist on pre-existing SQLite databases
+    const qtCols = new Set(this.db.prepare('PRAGMA table_info(quick_tags)').all().map((c) => c.name));
+    if (!qtCols.has('group_name')) {
+      this.db.exec("ALTER TABLE quick_tags ADD COLUMN group_name TEXT NOT NULL DEFAULT ''");
+    }
+    if (!qtCols.has('updated_at')) {
+      this.db.exec("ALTER TABLE quick_tags ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''");
+    }
   }
 
   close() {
@@ -736,7 +747,7 @@ export class StorageDb {
 
     for (const r of rows) {
       const lib = libsMap[r.library_id];
-      const aiOn = lib ? lib.ai_auto_classify !== false : true;
+      const aiOn = lib ? (lib.ai_auto_classify !== false && lib.tag_profile !== 'manual_only') : true;
       const st = String(r.tag_status || 'done');
       if (st === 'done') {
         done++;
@@ -777,7 +788,7 @@ export class StorageDb {
     for (const r of rows) {
       if (picked.length >= maxItems) break;
       const lib = libsMap[r.library_id];
-      if (!lib || lib.ai_auto_classify === false) continue;
+      if (!lib || lib.ai_auto_classify === false || lib.tag_profile === 'manual_only') continue;
       if (r.tag_status === 'processing') {
         const claimedMs = Date.parse(r.tag_claimed_at || '') || 0;
         if (nowMs - claimedMs < leaseMs) continue;
@@ -801,7 +812,7 @@ export class StorageDb {
         library_id: r.library_id,
         library_name: lib.name,
         owner_id: lib.owner_id,
-        tag_profile: lib.tag_profile || 'universal',
+        tag_profile: lib.tag_profile || (lib.kind === 'legacy_sample' ? 'car_mod' : 'universal'),
         scope: r.scope || (lib.kind === 'legacy_private' ? 'private_family' : 'sample'),
         id: r.id,
         ext: r.ext || 'jpg',
@@ -951,6 +962,279 @@ export class StorageDb {
       this.db.prepare('DELETE FROM upload_sessions WHERE session_id = ?').run(s.session_id);
     }
     return stale.length;
+  }
+
+  // ==================== Manual Tags, Blocked Tags, Legacy Prefs & Quick Tags (V3 Stage 2 T2/T6) ====================
+
+  _normalizeTagArray(arr, maxCount = 60, maxLen = 40) {
+    if (!Array.isArray(arr)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of arr) {
+      const s = String(raw || '').trim().slice(0, maxLen);
+      if (!s) continue;
+      const key = s.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(s);
+      if (out.length >= maxCount) break;
+    }
+    return out;
+  }
+
+  _mergeTagList(existing = [], { replace, add, remove } = {}) {
+    if (Array.isArray(replace)) {
+      return this._normalizeTagArray(replace);
+    }
+    const rmSet = new Set(
+      (Array.isArray(remove) ? remove : [])
+        .map((x) => String(x || '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    const kept = (Array.isArray(existing) ? existing : []).filter(
+      (x) => !rmSet.has(String(x || '').trim().toLowerCase())
+    );
+    const merged = [...kept, ...(Array.isArray(add) ? add : [])];
+    return this._normalizeTagArray(merged);
+  }
+
+  runInTransaction(fn) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const res = fn();
+      this.db.exec('COMMIT');
+      return res;
+    } catch (err) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
+  updateItemTags(libId, itemId, patch = {}) {
+    const cur = this.getLibraryItem(libId, itemId);
+    if (!cur) return null;
+    const nextUserTags = this._mergeTagList(cur.user_tags, {
+      replace: patch.user_tags,
+      add: patch.add_user_tags,
+      remove: patch.remove_user_tags,
+    });
+    const nextBlockedTags = this._mergeTagList(cur.blocked_tags, {
+      replace: patch.blocked_tags,
+      add: patch.add_blocked_tags,
+      remove: patch.remove_blocked_tags,
+    });
+    const nextSummary = patch.summary !== undefined
+      ? String(patch.summary || '').trim().slice(0, 180)
+      : cur.summary;
+
+    this.db.prepare(`
+      UPDATE library_items
+      SET user_tags_json = ?, blocked_tags_json = ?, summary = ?
+      WHERE library_id = ? AND LOWER(id) = LOWER(?)
+    `).run(
+      JSON.stringify(nextUserTags),
+      JSON.stringify(nextBlockedTags),
+      nextSummary,
+      libId,
+      String(itemId || '').trim()
+    );
+    return this.getLibraryItem(libId, itemId);
+  }
+
+  batchUpdateItemTags(entries = [], patch = {}) {
+    return this.runInTransaction(() => {
+      const results = [];
+      for (const entry of entries) {
+        const libId = String(entry?.library_id || '').trim();
+        const itemId = String(entry?.id || entry?.item_id || '').trim().toLowerCase();
+        if (!libId || !itemId) {
+          results.push({ ok: false, library_id: libId, id: itemId, error: 'Invalid item' });
+          continue;
+        }
+        const existing = this.getLibraryItem(libId, itemId);
+        if (existing) {
+          const updated = this.updateItemTags(libId, itemId, patch);
+          results.push({ ok: true, is_legacy: false, library_id: libId, id: itemId, item: updated });
+        } else if (entry.is_legacy) {
+          const prefs = this.upsertLegacyItemPrefs(libId, itemId, patch);
+          results.push({ ok: true, is_legacy: true, library_id: libId, id: itemId, prefs });
+        } else {
+          results.push({ ok: false, library_id: libId, id: itemId, error: 'Item not found' });
+        }
+      }
+      return results;
+    });
+  }
+
+  _hydrateLegacyPrefs(r) {
+    if (!r) return null;
+    return {
+      library_id: r.library_id,
+      item_id: r.item_id,
+      starred: Boolean(r.starred),
+      send_count: Number(r.send_count || 0),
+      last_sent_at_ms: Number(r.last_sent_at_ms || 0),
+      user_tags: safeJsonParse(r.user_tags_json, []),
+      blocked_tags: safeJsonParse(r.blocked_tags_json, []),
+      summary_override: r.summary_override || '',
+      updated_at: r.updated_at || '',
+    };
+  }
+
+  getLegacyItemPrefs(libId, itemId) {
+    const row = this.db.prepare(
+      'SELECT * FROM legacy_item_prefs WHERE library_id = ? AND LOWER(item_id) = LOWER(?)'
+    ).get(String(libId || '').trim(), String(itemId || '').trim());
+    return this._hydrateLegacyPrefs(row);
+  }
+
+  upsertLegacyItemPrefs(libId, itemId, patch = {}) {
+    const cleanLib = String(libId || '').trim();
+    const cleanId = String(itemId || '').trim().toLowerCase();
+    const cur = this.getLegacyItemPrefs(cleanLib, cleanId) || {
+      starred: false,
+      send_count: 0,
+      last_sent_at_ms: 0,
+      user_tags: [],
+      blocked_tags: [],
+      summary_override: '',
+    };
+    const nextUserTags = this._mergeTagList(cur.user_tags, {
+      replace: patch.user_tags,
+      add: patch.add_user_tags,
+      remove: patch.remove_user_tags,
+    });
+    const nextBlockedTags = this._mergeTagList(cur.blocked_tags, {
+      replace: patch.blocked_tags,
+      add: patch.add_blocked_tags,
+      remove: patch.remove_blocked_tags,
+    });
+    const nextSummary = patch.summary !== undefined
+      ? String(patch.summary || '').trim().slice(0, 180)
+      : patch.summary_override !== undefined
+        ? String(patch.summary_override || '').trim().slice(0, 180)
+        : cur.summary_override;
+    const nextStarred = patch.starred !== undefined ? (patch.starred ? 1 : 0) : (cur.starred ? 1 : 0);
+    const nextSendCount = patch.send_count !== undefined ? Number(patch.send_count || 0) : Number(cur.send_count || 0);
+    const nextLastSent = patch.last_sent_at_ms !== undefined ? Number(patch.last_sent_at_ms || 0) : Number(cur.last_sent_at_ms || 0);
+    const nowIso = new Date().toISOString();
+
+    this.db.prepare(`
+      INSERT INTO legacy_item_prefs (
+        library_id, item_id, starred, send_count, last_sent_at_ms,
+        user_tags_json, blocked_tags_json, summary_override, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(library_id, item_id) DO UPDATE SET
+        starred = excluded.starred,
+        send_count = excluded.send_count,
+        last_sent_at_ms = excluded.last_sent_at_ms,
+        user_tags_json = excluded.user_tags_json,
+        blocked_tags_json = excluded.blocked_tags_json,
+        summary_override = excluded.summary_override,
+        updated_at = excluded.updated_at
+    `).run(
+      cleanLib,
+      cleanId,
+      nextStarred,
+      nextSendCount,
+      nextLastSent,
+      JSON.stringify(nextUserTags),
+      JSON.stringify(nextBlockedTags),
+      nextSummary,
+      nowIso
+    );
+    return this.getLegacyItemPrefs(cleanLib, cleanId);
+  }
+
+  getAllLegacyItemPrefsMap(libId = '') {
+    const cleanLib = String(libId || '').trim();
+    const rows = cleanLib
+      ? this.db.prepare('SELECT * FROM legacy_item_prefs WHERE library_id = ?').all(cleanLib)
+      : this.db.prepare('SELECT * FROM legacy_item_prefs').all();
+    const map = new Map();
+    for (const r of rows) {
+      const h = this._hydrateLegacyPrefs(r);
+      const key = cleanLib ? h.item_id.toLowerCase() : `${h.library_id}|${h.item_id.toLowerCase()}`;
+      map.set(key, h);
+    }
+    return map;
+  }
+
+  listQuickTags(userId) {
+    const rows = this.db.prepare(`
+      SELECT user_id, tag, group_name, pinned, use_count, last_used_at_ms, updated_at
+      FROM quick_tags
+      WHERE user_id = ?
+      ORDER BY use_count DESC, updated_at DESC, last_used_at_ms DESC, tag ASC
+    `).all(String(userId || '').trim());
+    return rows.map((r) => ({
+      tag: r.tag,
+      group_name: r.group_name || '',
+      pinned: Boolean(r.pinned),
+      use_count: Number(r.use_count || 0),
+      last_used_at_ms: Number(r.last_used_at_ms || 0),
+      updated_at: r.updated_at || '',
+    }));
+  }
+
+  upsertQuickTag(userId, tag, groupName = '') {
+    const cleanUser = String(userId || '').trim();
+    const cleanTag = String(tag || '').trim().slice(0, 40);
+    const cleanGroup = String(groupName || '').trim().slice(0, 32);
+    if (!cleanUser || !cleanTag) return null;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    this.db.prepare(`
+      INSERT INTO quick_tags (user_id, tag, group_name, pinned, use_count, last_used_at_ms, updated_at)
+      VALUES (?, ?, ?, 0, 1, ?, ?)
+      ON CONFLICT(user_id, tag) DO UPDATE SET
+        group_name = CASE WHEN excluded.group_name != '' THEN excluded.group_name ELSE quick_tags.group_name END,
+        last_used_at_ms = excluded.last_used_at_ms,
+        updated_at = excluded.updated_at
+    `).run(cleanUser, cleanTag, cleanGroup, nowMs, nowIso);
+    const row = this.db.prepare(
+      'SELECT user_id, tag, group_name, pinned, use_count, last_used_at_ms, updated_at FROM quick_tags WHERE user_id = ? AND tag = ?'
+    ).get(cleanUser, cleanTag);
+    return row
+      ? {
+          tag: row.tag,
+          group_name: row.group_name || '',
+          pinned: Boolean(row.pinned),
+          use_count: Number(row.use_count || 0),
+          last_used_at_ms: Number(row.last_used_at_ms || 0),
+          updated_at: row.updated_at || '',
+        }
+      : null;
+  }
+
+  deleteQuickTag(userId, tag) {
+    const cleanUser = String(userId || '').trim();
+    const cleanTag = String(tag || '').trim();
+    if (!cleanUser || !cleanTag) return false;
+    const info = this.db.prepare('DELETE FROM quick_tags WHERE user_id = ? AND tag = ?').run(cleanUser, cleanTag);
+    return Number(info.changes || 0) > 0;
+  }
+
+  bumpQuickTagsUsage(userId, tags = []) {
+    const cleanUser = String(userId || '').trim();
+    if (!cleanUser || !Array.isArray(tags) || tags.length === 0) return 0;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const stmt = this.db.prepare(`
+      UPDATE quick_tags
+      SET use_count = use_count + 1, last_used_at_ms = ?, updated_at = ?
+      WHERE user_id = ? AND tag = ?
+    `);
+    let bumped = 0;
+    const seen = new Set();
+    for (const raw of tags) {
+      const t = String(raw || '').trim();
+      if (!t || seen.has(t)) continue;
+      seen.add(t);
+      const info = stmt.run(nowMs, nowIso, cleanUser, t);
+      bumped += Number(info.changes || 0);
+    }
+    return bumped;
   }
 
   exportSnapshot() {

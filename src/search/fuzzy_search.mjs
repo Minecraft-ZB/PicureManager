@@ -48,73 +48,145 @@ const CHAR_PY_OVERRIDES = {
 
 // Domain concept lexicon: canonical label -> synonyms / spoken aliases / English / abbreviations / common typos
 export const DOMAIN_CONCEPTS = [
-  // Brands & Models
+  // Brands & Models — Rolls-Royce
   { id: 'rolls_royce', canonical: '劳斯莱斯', aliases: ['劳斯莱斯', '大劳', '劳斯', 'rr', 'rolls', 'rollsroyce'] },
   { id: 'cullinan', canonical: '库里南', aliases: ['库里南', '裤里难', '苦力难', '古里南', '酷里南', 'cullinan', 'kln'] },
   { id: 'wraith', canonical: '魅影', aliases: ['魅影', '媚影', '美影', '妹影', 'wraith'] },
   { id: 'ghost', canonical: '古思特', aliases: ['古思特', '古斯特', '古斯', 'ghost'] },
   { id: 'phantom', canonical: '幻影', aliases: ['幻影', '换影', 'phantom'] },
-  { id: 'lamborghini', canonical: '兰博基尼', aliases: ['兰博基尼', '兰博', '大牛', '小牛', '蛮牛', 'lamborghini', 'lambo'] },
+  { id: 'rr_spectre', canonical: '闪灵', aliases: ['劳斯莱斯闪灵', '闪灵', 'spectre'] },
+  { id: 'rr_dawn', canonical: '曜影', aliases: ['劳斯莱斯曜影', '曜影', '耀影', 'dawn'] },
+
+  // Brands & Models — Lamborghini
+  { id: 'lamborghini', canonical: '兰博基尼', aliases: ['兰博基尼', '兰博', '蛮牛', 'lamborghini', 'lambo'] },
   { id: 'urus', canonical: 'Urus', aliases: ['urus', '乌鲁斯', '乌路斯', '优路斯', '尤鲁斯', '兰博suv'] },
+  { id: 'lambo_huracan', canonical: '小牛/Huracan', aliases: ['小牛', 'huracan', '飓风'] },
+  { id: 'lambo_aventador', canonical: '大牛/Aventador', aliases: ['大牛', 'aventador', 'revuelto'] },
+
+  // Brands & Models — Porsche
   { id: 'porsche', canonical: '保时捷', aliases: ['保时捷', '波子', '保时节', 'porsche'] },
-  { id: 'panamera', canonical: '帕拉梅拉', aliases: ['帕拉梅拉', '帕拉美拉', '怕拉梅拉', '帕梅', '大帕', 'panamera', 'plml', '970', '971'] },
+  { id: 'porsche_911', canonical: '保时捷911', aliases: ['保时捷911', '911turbo', '911', '991', '992', 'gt3', 'turbo'] },
+  { id: 'panamera', canonical: '帕拉梅拉', aliases: ['帕拉梅拉', '帕拉美拉', '怕拉梅拉', '帕梅', '帕美', '大帕', 'panamera', 'plml', '0913', '970', '971'] },
   { id: 'cayenne', canonical: '卡宴', aliases: ['卡宴', '卡燕', 'cayenne'] },
-  { id: 'mercedes', canonical: '奔驰', aliases: ['奔驰', '大奔', 'benz', 'mercedes', 'amg'] },
-  { id: 'g_class', canonical: '奔驰G级/大G', aliases: ['大g63', '大g500', '大g350', '大鸡63', '大g', '大鸡', '大机', '奔驰g', 'g级', 'g63', 'g500', 'g350', 'w463', 'w464', 'gclass'] },
+  { id: 'macan', canonical: 'Macan', aliases: ['保时捷macan', 'macan', '迈凯'] },
+  { id: 'taycan', canonical: 'Taycan', aliases: ['保时捷taycan', 'taycan'] },
+
+  // Brands & Models — Mercedes-Benz (amg split out to independent kit concept)
+  { id: 'mercedes', canonical: '奔驰', aliases: ['奔驰', '大奔', 'benz', 'mercedes'] },
+  { id: 'g_class', canonical: '奔驰G级/大G', aliases: ['25款g63', '大g包围', '大g63', '大g500', '大g350', '大鸡63', '大g', '大鸡', '大机', '奔驰g', 'g级', 'g63', 'g580', 'g500', 'g350', 'w463', 'w464', 'w465', 'gclass'] },
+  { id: 's_class', canonical: '奔驰S级', aliases: ['奔驰s级', '奔驰s', 's级', 's480', 's580', 's450', 's500', 'w222', 'w223'] },
+  { id: 'e_class', canonical: '奔驰E级', aliases: ['奔驰e级', '奔驰e', 'e级', 'e63', 'e300', 'w213', 'w214'] },
+  { id: 'c_class', canonical: '奔驰C级', aliases: ['奔驰c级', '奔驰c', 'c级', 'c63', 'c260', 'w205', 'w206'] },
+  { id: 'glc', canonical: '奔驰GLC', aliases: ['奔驰glc', 'glc63', 'glc'] },
+  { id: 'gle', canonical: '奔驰GLE', aliases: ['奔驰gle', 'gle63', 'gle'] },
+  { id: 'gls', canonical: '奔驰GLS', aliases: ['奔驰gls', 'gls600', 'gls450', 'gls', 'x167'] },
+  { id: 'cla', canonical: '奔驰CLA', aliases: ['奔驰cla', 'cla45', 'cla'] },
   { id: 'v_class', canonical: '奔驰V级/威霆', aliases: ['v级', 'v260', '威霆', 'w447', '商务车', 'eqv'] },
   { id: 'sprinter', canonical: '斯宾特', aliases: ['斯宾特', '思宾特', '斯宾德', 'sprinter'] },
   { id: 'maybach', canonical: '迈巴赫', aliases: ['迈巴赫', '麦巴赫', '买巴赫', 'maybach', 's680', 'gls600'] },
+
+  // Brands & Models — BMW
   { id: 'bmw', canonical: '宝马', aliases: ['宝马', 'bmw'] },
-  { id: 'bmw_7', canonical: '宝马7系', aliases: ['7系', '七系', '宝马7', '老7', '新7', 'f02', 'g12', 'g70', '760li'] },
+  { id: 'bmw_7', canonical: '宝马7系', aliases: ['宝马7系', '宝马7', '7系', '七系', '老7', '新7', 'f02', 'g12', 'g70', '760li'] },
+  { id: 'bmw_3', canonical: '宝马3系', aliases: ['宝马3系', '宝马3', '3系', '三系', 'f30', 'g20'] },
+  { id: 'bmw_5', canonical: '宝马5系', aliases: ['宝马5系', '宝马5', '5系', '五系', 'g30'] },
+  { id: 'bmw_x5', canonical: '宝马X5', aliases: ['宝马x5', 'x5', 'g05'] },
+  { id: 'bmw_x6', canonical: '宝马X6', aliases: ['宝马x6', 'x6', 'g06'] },
+  { id: 'bmw_x7', canonical: '宝马X7', aliases: ['宝马x7', 'x7', 'g07'] },
+  { id: 'bmw_m', canonical: '宝马M系', aliases: ['宝马m3', '宝马m4', '宝马m5', 'm3', 'm4', 'm5', 'g80', 'g82', 'f82'] },
+
+  // Brands & Models — Land Rover
   { id: 'land_rover', canonical: '路虎', aliases: ['路虎', '陆虎', 'landrover'] },
-  { id: 'range_rover', canonical: '揽胜', aliases: ['揽胜', '揽胜行政', '路虎行政', '兰胜', '懒胜', '览胜', 'rangerover'] },
-  { id: 'defender', canonical: '卫士', aliases: ['卫士', '威士', '未士', '路虎卫士', 'defender'] },
+  { id: 'range_rover_sport', canonical: '揽胜运动版', aliases: ['揽胜运动版', '揽胜运动', '运动版揽胜', '揽运', 'l494'] },
+  { id: 'range_rover', canonical: '揽胜', aliases: ['23款揽胜', '揽胜行政', '路虎行政', '大揽', '揽胜', '兰胜', '懒胜', '览胜', 'l405', 'l460', 'rangerover'] },
+  { id: 'defender', canonical: '卫士', aliases: ['路虎卫士', '卫士110', '卫士90', '卫士', '威士', '未士', 'l663', 'defender'] },
+
+  // Brands & Models — Toyota / Lexus / Nissan
   { id: 'toyota', canonical: '丰田', aliases: ['丰田', 'toyota'] },
   { id: 'sienna', canonical: '赛那', aliases: ['赛那', '塞纳', '赛纳', '塞那', 'sienna'] },
-  { id: 'lm', canonical: 'LM/雷尔法', aliases: ['lm', 'lm300', 'lm350', '雷尔法', '累尔法', 'lm套件'] },
+  { id: 'granvia', canonical: '格瑞维亚', aliases: ['格瑞维亚', 'granvia'] },
+  { id: 'lm', canonical: 'LM/雷尔法', aliases: ['lm套件', 'lm300', 'lm350', '雷尔法', '累尔法', 'lm'] },
   { id: 'alphard', canonical: '埃尔法/威尔法', aliases: ['埃尔法', '爱尔法', '艾尔法', '阿尔法', '威尔法', 'alphard', 'vellfire'] },
   { id: 'land_cruiser', canonical: '兰德酷路泽/陆巡', aliases: ['兰德酷路泽', '酷路泽', '陆巡', '陆地巡洋舰', 'lc200', 'lc300', 'landcruiser'] },
+  { id: 'prado', canonical: '普拉多/霸道', aliases: ['普拉多', '霸道', 'prado'] },
+  { id: 'patrol', canonical: '途乐', aliases: ['日产途乐', '途乐', 'y62', 'patrol'] },
   { id: 'lexus', canonical: '雷克萨斯', aliases: ['雷克萨斯', '凌志', '雷车', 'lexus'] },
   { id: 'lexus_is', canonical: '雷克萨斯IS', aliases: ['雷克萨斯is', 'is250', 'is300', 'is350'] },
+  { id: 'lexus_lx', canonical: '雷克萨斯LX', aliases: ['雷克萨斯lx', 'lx570', 'lx600'] },
+
+  // Brands & Models — Cadillac / Bentley / Maserati / Chevrolet / Others
   { id: 'cadillac', canonical: '凯迪拉克', aliases: ['凯迪拉克', '凯迪', 'cadillac'] },
   { id: 'escalade', canonical: '凯雷德', aliases: ['凯雷德', '开雷德', '凯莱德', 'escalade'] },
   { id: 'bentley', canonical: '宾利', aliases: ['宾利', '宾力', 'bentley'] },
-  { id: 'continental', canonical: '欧陆', aliases: ['欧陆', '偶路', '欧路', '欧陆gt', 'gtc', 'continental'] },
+  { id: 'continental', canonical: '欧陆', aliases: ['欧陆gt', '欧陆', '偶路', '欧路', 'gtc', 'continental'] },
   { id: 'bentayga', canonical: '添越', aliases: ['添越', '天越', 'bentayga'] },
+  { id: 'bentley_flying_spur', canonical: '飞驰', aliases: ['宾利飞驰', 'flyingspur', 'flying spur', '飞驰'] },
   { id: 'maserati', canonical: '玛莎拉蒂', aliases: ['玛莎拉蒂', '玛莎', '马莎', '马萨', 'maserati'] },
   { id: 'levante', canonical: '莱万特', aliases: ['莱万特', '来万特', '赖万特', 'levante'] },
+  { id: 'maserati_sedan', canonical: '玛莎拉蒂轿车', aliases: ['吉博力', '总裁', 'ghibli', 'quattroporte'] },
   { id: 'chevrolet', canonical: '雪佛兰', aliases: ['雪佛兰', 'chevrolet'] },
   { id: 'camaro', canonical: '科迈罗/大黄蜂', aliases: ['科迈罗', '科卖罗', '克迈罗', '大黄蜂', 'camaro', 'zl1'] },
   { id: 'corvette', canonical: '克尔维特', aliases: ['克尔维特', '科尔维特', '可尔维特', 'corvette', 'zr1', 'z06'] },
   { id: 'tank700', canonical: '坦克700', aliases: ['坦克700', '坦700', '坦克', 'tank700'] },
-  { id: 'cybertruck', canonical: 'Cybertruck', aliases: ['cybertruck', '赛博皮卡', '赛博', '塞博', '特斯拉皮卡', '赛博越野'] },
+  { id: 'cybertruck', canonical: 'Cybertruck', aliases: ['cybertruck', '赛博皮卡', '赛博越野', '特斯拉皮卡', '赛博', '塞博'] },
   { id: 'tesla', canonical: '特斯拉', aliases: ['特斯拉', 'tesla'] },
   { id: 'audi', canonical: '奥迪', aliases: ['奥迪', 'audi'] },
+  { id: 'audi_rs', canonical: '奥迪RS/运动', aliases: ['奥迪rs6', '奥迪rs7', '奥迪q8', '奥迪a7', 'rs6', 'rs7', 'r8', 'q8', 'a7'] },
   { id: 'ferrari', canonical: '法拉利', aliases: ['法拉利', '发拉利', 'ferrari'] },
+  { id: 'ferrari_models', canonical: '法拉利跑车', aliases: ['法拉利488', '法拉利f8', '488', 'f8', '296', 'roma', '812'] },
 
   // Kits & Styles
+  { id: 'amg', canonical: 'AMG套件', aliases: ['amg套件', 'amg包围', 'amg风格', 'g63包围', 'amg'] },
   { id: 'mansory', canonical: 'Mansory/曼索里', aliases: ['mansory', '曼索里', '满索里', '曼锁里', '慢索里', '迈莎锐', '麦莎锐', '迈沙锐', 'msy', 'msr'] },
   { id: 'topcar', canonical: 'TopCar', aliases: ['topcar', '托普卡', '拓普卡', '拖普卡'] },
   { id: 'brabus', canonical: '巴博斯/Brabus', aliases: ['巴博斯', '八博斯', '巴伯斯', '巴勃斯', 'brabus'] },
   { id: 'mulliner', canonical: '穆勒/Mulliner', aliases: ['穆勒', '慕勒', '木勒', 'mulliner'] },
-  { id: 'art_kit', canonical: 'ART套件', aliases: ['art套件', 'art包围'] },
+  { id: 'art_kit', canonical: 'ART套件', aliases: ['art套件', 'art包围', 'art'] },
   { id: 'm_kit', canonical: 'M运动套件', aliases: ['m套', 'm运动', 'm套件', 'm包围'] },
+  { id: 'hamann', canonical: 'Hamann/哈曼', aliases: ['hamann', '哈曼'] },
+  { id: 'larte', canonical: 'Larte Design', aliases: ['larte design', 'lartedesign', 'larte', '拉特'] },
+  { id: 'gts_kit', canonical: 'GTS/Turbo套件', aliases: ['gts套件', 'turbo套件', 'gts包围', 'gts'] },
+  { id: 'maybach_kit', canonical: '迈巴赫套件', aliases: ['迈巴赫套件', '改迈巴赫', '直瀑'] },
+  { id: 'techart', canonical: 'Techart/泰赫雅特', aliases: ['techart', '泰赫雅特'] },
+  { id: 'novitec', canonical: 'Novitec/诺维特克', aliases: ['novitec', '诺维特克'] },
+  { id: 'wald', canonical: 'Wald/瓦尔德', aliases: ['wald', '瓦尔德'] },
+  { id: 'lumma', canonical: 'Lumma/虏曼', aliases: ['lumma', '虏曼'] },
+  { id: 'urban_kit', canonical: 'Urban/Keyvany/1016', aliases: ['urban', 'keyvany', '1016'] },
+  { id: 'akrapovic', canonical: '天蝎排气/Akrapovic', aliases: ['天蝎排气', '天蝎', 'akrapovic'] },
+  { id: 'brembo', canonical: 'Brembo/布雷博', aliases: ['brembo', '布雷博', '大六活塞', '大八活塞'] },
+  { id: 'forged_wheel_brand', canonical: 'BBS/HRE/Vossen锻造轮毂', aliases: ['bbs', 'hre', 'vossen'] },
   { id: 'black_warrior', canonical: '黑武士', aliases: ['黑武士', '黑曜', '暗夜黑', '全黑'] },
   { id: 'old_to_new', canonical: '老改新', aliases: ['老改新', '低升高', '低配升高配', '一代改二代'] },
   { id: 'carbon', canonical: '碳纤维', aliases: ['碳纤维', '碳纤', '干碳', '锻碳', '锻造碳', '碳布', '碳盖', 'carbon'] },
 
-  // Parts & Views
+  // Parts & Views (split caliper/wheel, headlight/taillight, widebody/skirt, steering_wheel/seat/interior)
   { id: 'front_bumper', canonical: '前杠/前包围', aliases: ['前杠', '钱杠', '前扛', '前包围', '前保', '前唇', '前铲'] },
   { id: 'rear_bumper', canonical: '后杠/后唇/扩散器', aliases: ['后杠', '候杠', '后包围', '后保', '后唇', '扩散器', '扰流板'] },
-  { id: 'grille', canonical: '中网/格栅', aliases: ['中网', '中往', '格栅', '直瀑中网', '进气格栅', '鬼脸'] },
-  { id: 'hood', canonical: '机盖/引擎盖', aliases: ['机盖', '鸡盖', '引擎盖', '发动机盖', '前盖'] },
-  { id: 'wheel', canonical: '轮毂/卡钳', aliases: ['轮毂', '轮古', '轮鼓', '轮谷', '轮圈', '钢圈', '卡钳', '锻造轮毂'] },
+  { id: 'grille', canonical: '中网/格栅', aliases: ['直瀑中网', '进气格栅', '中网', '中往', '格栅', '鬼脸'] },
+  { id: 'hood', canonical: '机盖/引擎盖', aliases: ['发动机盖', '引擎盖', '机盖', '鸡盖', '前盖'] },
+  { id: 'caliper', canonical: '卡钳/刹车', aliases: ['刹车卡钳', '刹车盘', '卡钳', '刹车', '大六', '大八', '卡钱', '卡前'] },
+  { id: 'wheel', canonical: '轮毂/轮圈', aliases: ['锻造轮毂', '大饼轮毂', '轮毂', '轮古', '轮鼓', '轮谷', '轮圈', '钢圈'] },
   { id: 'wing', canonical: '尾翼/顶翼', aliases: ['尾翼', '尾艺', '顶翼', '压尾', '扰流翼'] },
-  { id: 'skirt', canonical: '侧裙/宽体轮眉', aliases: ['侧裙', '宽体', '轮眉', '叶子板', '翼子板'] },
-  { id: 'light', canonical: '大灯/尾灯', aliases: ['大灯', '尾灯', '车灯', '探照灯', '领航灯', '雾灯'] },
-  { id: 'exhaust', canonical: '排气/尾喉', aliases: ['排气', '尾喉', '四出', '排气管'] },
-  { id: 'interior', canonical: '内饰/座椅/方向盘', aliases: ['内饰', '座椅', '方向盘', '中控', '仪表台', '脚垫'] },
-  { id: 'body_kit', canonical: '大包围/套件', aliases: ['大包围', '包围', '套件', '全套'] },
+  { id: 'widebody', canonical: '宽体/轮眉', aliases: ['宽体轮眉', '宽体', '轮眉', '叶子板', '翼子板'] },
+  { id: 'skirt', canonical: '侧裙/裙边', aliases: ['侧裙', '裙边'] },
+  { id: 'headlight', canonical: '大灯/前大灯', aliases: ['几何多光束', '矩阵大灯', '激光大灯', '前大灯', '日行灯', '大灯'] },
+  { id: 'taillight', canonical: '尾灯/后尾灯', aliases: ['贯穿尾灯', '后尾灯', '尾灯'] },
+  { id: 'light', canonical: '车灯/灯具', aliases: ['车灯', '探照灯', '领航灯', '雾灯'] },
+  { id: 'exhaust', canonical: '排气/尾喉', aliases: ['排气管', '排气', '尾喉', '四出'] },
+  { id: 'steering_wheel', canonical: '方向盘', aliases: ['碳纤方向盘', '翻毛皮方向盘', '方向盘'] },
+  { id: 'seat', canonical: '座椅', aliases: ['航空座椅', '头等舱', '座椅'] },
+  { id: 'interior', canonical: '内饰/中控', aliases: ['内饰', '中控', '仪表台', '脚垫', '桃木'] },
+  { id: 'mirror', canonical: '后视镜', aliases: ['概念版后视镜', '后视镜', '倒车镜', '牛角', '耳朵'] },
+  { id: 'spare_cover', canonical: '备胎罩/小书包', aliases: ['备胎罩', '小书包', '书包'] },
+  { id: 'running_board', canonical: '踏板/侧踏', aliases: ['电动踏板', '迎宾踏板', '侧踏', '踏板'] },
+  { id: 'roof_gear', canonical: '车顶装备/顶灯/行李架', aliases: ['车顶灯', '行李架', '书包梯', '顶灯', '射灯', '爬梯'] },
+  { id: 'suspension', canonical: '避震/低趴', aliases: ['避震', '绞牙', '气动', '低趴', '短簧'] },
+  { id: 'wrap', canonical: '改色膜/车衣', aliases: ['改色膜', '哑光膜', '贴膜', '车衣', '拉花'] },
+  { id: 'starlight', canonical: '星空顶', aliases: ['星空顶', '流星顶'] },
+  { id: 'soft_close', canonical: '电吸门', aliases: ['电吸门', '吸合门'] },
+  { id: 'emblem', canonical: '车标/立标', aliases: ['发光标', '车标', '立标', '标'] },
+  { id: 'before_after', canonical: '对比图/装车效果', aliases: ['改前改后', '装车效果', '对比图'] },
+  { id: 'body_kit', canonical: '大包围/套件', aliases: ['大包围', '包围', '套件'] },
   { id: 'standalone_part', canonical: '散件/未装车', aliases: ['散件', '三件', '拆件', '未装车', '裸件', '毛坯', '底漆', '配件'] },
   { id: 'front_view', canonical: '前脸', aliases: ['前脸', '车头', '正面'] },
   { id: 'rear_view', canonical: '车尾', aliases: ['车尾', '屁股', '尾部', '背面'] },
@@ -135,6 +207,78 @@ export const DOMAIN_CONCEPTS = [
   { id: 'screenshot', canonical: '截图', aliases: ['截图', '聊天截图', '收款', '转账', '地址', '订单'] },
   { id: 'private_photo', canonical: '生活照/人像', aliases: ['私照', '生活照', '人像', '家庭', '婴儿', '写真'] },
 ];
+
+// Sub-model -> parent brand automatic propagation for buildItemSearchIndex
+const MODEL_TO_BRAND = {
+  // Mercedes
+  g_class: 'mercedes', s_class: 'mercedes', e_class: 'mercedes', c_class: 'mercedes',
+  glc: 'mercedes', gle: 'mercedes', gls: 'mercedes', cla: 'mercedes',
+  v_class: 'mercedes', sprinter: 'mercedes', maybach: 'mercedes',
+  // BMW
+  bmw_7: 'bmw', bmw_3: 'bmw', bmw_5: 'bmw', bmw_x5: 'bmw', bmw_x6: 'bmw', bmw_x7: 'bmw', bmw_m: 'bmw',
+  // Porsche
+  porsche_911: 'porsche', panamera: 'porsche', cayenne: 'porsche', macan: 'porsche', taycan: 'porsche',
+  // Land Rover
+  range_rover: 'land_rover', range_rover_sport: 'land_rover', defender: 'land_rover',
+  // Rolls-Royce
+  cullinan: 'rolls_royce', wraith: 'rolls_royce', ghost: 'rolls_royce', phantom: 'rolls_royce',
+  rr_spectre: 'rolls_royce', rr_dawn: 'rolls_royce',
+  // Lamborghini
+  urus: 'lamborghini', lambo_huracan: 'lamborghini', lambo_aventador: 'lamborghini',
+  // Toyota
+  sienna: 'toyota', alphard: 'toyota', land_cruiser: 'toyota', prado: 'toyota', granvia: 'toyota',
+  // Bentley
+  continental: 'bentley', bentayga: 'bentley', bentley_flying_spur: 'bentley',
+  // Maserati
+  levante: 'maserati', maserati_sedan: 'maserati',
+  // Chevrolet
+  camaro: 'chevrolet', corvette: 'chevrolet',
+  // Lexus
+  lexus_is: 'lexus', lexus_lx: 'lexus', lm: 'lexus',
+  // Cadillac
+  escalade: 'cadillac',
+  // Tesla / Audi / Ferrari
+  cybertruck: 'tesla',
+  audi_rs: 'audi',
+  ferrari_models: 'ferrari',
+};
+
+const BRAND_MODEL_CONCEPT_IDS = new Set([
+  ...Object.keys(MODEL_TO_BRAND),
+  ...Object.values(MODEL_TO_BRAND),
+  'patrol', 'tank700',
+]);
+
+// Spoken filler words & suffixes in automotive Chinese queries (sorted longest-first for greedy stripping)
+const QUERY_FILLER_WORDS = [
+  '发一下', '找一下', '发几张', '效果图', '有没有', '给我', '发我', '来张', '发个', '看下', '帮忙', '帮我',
+  '参考', '整车', '看看', '一下', '照片', '图片', '新款', '老款', '最新', '实拍', '效果', '案例', '样图',
+  '改装', '装车', '上车', '风格', '全套', '原厂', '升级', '加装', '来个', '一张', '几张',
+  '版', '图', '的', '改', '装', '款', '发',
+].sort((a, b) => b.length - a.length);
+const QUERY_FILLER_SET = new Set(QUERY_FILLER_WORDS);
+
+function stripChineseFillers(seg) {
+  let s = String(seg || '');
+  let changed = true;
+  while (changed && s) {
+    changed = false;
+    if (QUERY_FILLER_SET.has(s)) return '';
+    for (const fw of QUERY_FILLER_WORDS) {
+      if (s.startsWith(fw)) {
+        s = s.slice(fw.length);
+        changed = true;
+        break;
+      }
+      if (s.endsWith(fw)) {
+        s = s.slice(0, s.length - fw.length);
+        changed = true;
+        break;
+      }
+    }
+  }
+  return s;
+}
 
 const COLLATOR = new Intl.Collator('zh-CN-u-co-pinyin');
 
@@ -222,11 +366,24 @@ for (const c of DOMAIN_CONCEPTS) {
     if (!alias) continue;
     const isChinese = /[\u4e00-\u9fff]/.test(alias);
     const phon = textToPhonetic(alias);
+    const isShortAscii = !isChinese && alias.length <= 3;
+    let boundaryRe = null;
+    if (isShortAscii) {
+      if (/^[a-z]+$/.test(alias)) {
+        boundaryRe = new RegExp(`(?<![a-z])${alias}(?![a-z])`, 'g');
+      } else {
+        boundaryRe = new RegExp(`(?<![a-z0-9])${alias}(?![a-z0-9])`, 'g');
+      }
+    } else if (alias === '标') {
+      // Guard single-char '标' so it does not false-match '标准/标签/目标/坐标/指标'
+      boundaryRe = /(?<![目图指坐])标(?![准签题点])/g;
+    }
     ALIAS_ENTRIES.push({
       conceptId: c.id,
       canonical: c.canonical,
       alias,
       isChinese,
+      boundaryRe,
       fullCompact: phon.fullPyCompact,
       fuzzyCompact: phon.fuzzyPyCompact,
       len: alias.length,
@@ -256,11 +413,10 @@ export function parseQuery(rawQuery) {
   const clean = normalizeText(rawQuery);
   if (!clean) return { concepts: [], residuals: [], notes: [] };
 
-  const matchedConcepts = new Map(); // conceptId -> { id, canonical, source, matchType }
+  const matchedConcepts = new Map(); // conceptId -> { id, canonical, surface, matchType }
   let working = clean.replace(/\s+/g, ' ');
 
   // Step 1: Exact substring match on mixed/no-space input (longest alias first)
-  // Pad spaces around latin boundaries to prevent short english alias (e.g. 'lm', 'rr', 'is') matching inside other english words
   const markMatch = (entry, rawSurface, matchType) => {
     if (!matchedConcepts.has(entry.conceptId)) {
       matchedConcepts.set(entry.conceptId, {
@@ -273,9 +429,8 @@ export function parseQuery(rawQuery) {
   };
 
   for (const entry of ALIAS_ENTRIES) {
-    if (!entry.isChinese && entry.alias.length <= 2) {
-      // Short ascii alias must not match inside a longer ascii word (e.g. 'lm' inside 'film', 'rr' inside 'ferrari')
-      const re = new RegExp(`(?<![a-z0-9])${entry.alias}(?![a-z0-9])`, 'g');
+    if (entry.boundaryRe) {
+      const re = new RegExp(entry.boundaryRe.source, 'g');
       if (re.test(working)) {
         markMatch(entry, entry.alias, entry.alias === normalizeText(entry.canonical) ? '精确' : '同义/简称');
         working = working.replace(re, ' ');
@@ -291,45 +446,50 @@ export function parseQuery(rawQuery) {
   const finalResiduals = [];
 
   for (let seg of residualSegments) {
-    // Strip common filler words in spoken Chinese queries
-    if (['的', '改', '升级', '加装', '装', '款', '图', '图片', '照片', '发', '发一下', '给我', '看看', '一下'].includes(seg)) {
-      continue;
-    }
+    if (QUERY_FILLER_SET.has(seg)) continue;
 
-    if (/^[\u4e00-\u9fff]{2,}$/.test(seg)) {
-      // Greedy phonetic scan across this Chinese chunk so e.g. "裤里难满索里钱杠" splits cleanly!
-      let pos = 0;
-      let leftover = '';
-      const chars = [...seg];
-      while (pos < chars.length) {
-        let found = null;
-        for (let end = Math.min(chars.length, pos + 5); end >= pos + 2; end--) {
-          const sub = chars.slice(pos, end).join('');
-          const subFuzzy = textToPhonetic(sub).fuzzyPyCompact;
-          const hit = ALIAS_ENTRIES.find(
-            (e) => e.isChinese && e.len >= 2 && e.fuzzyCompact === subFuzzy
-          );
-          if (hit) {
-            found = { hit, sub, end };
-            break;
+    if (/^[\u4e00-\u9fff]+$/.test(seg)) {
+      seg = stripChineseFillers(seg);
+      if (!seg) continue;
+
+      if (seg.length >= 2) {
+        // Greedy phonetic scan across this Chinese chunk so e.g. "裤里难满索里钱杠" splits cleanly!
+        let pos = 0;
+        let leftover = '';
+        const chars = [...seg];
+        while (pos < chars.length) {
+          let found = null;
+          for (let end = Math.min(chars.length, pos + 5); end >= pos + 2; end--) {
+            const sub = chars.slice(pos, end).join('');
+            if (QUERY_FILLER_SET.has(sub)) continue;
+            const subFuzzy = textToPhonetic(sub).fuzzyPyCompact;
+            const hit = ALIAS_ENTRIES.find(
+              (e) => e.isChinese && e.len >= 2 && e.fuzzyCompact === subFuzzy
+            );
+            if (hit) {
+              found = { hit, sub, end };
+              break;
+            }
+          }
+          if (found) {
+            if (leftover) {
+              const trimmedLeft = stripChineseFillers(leftover);
+              if (trimmedLeft) finalResiduals.push(trimmedLeft);
+              leftover = '';
+            }
+            markMatch(found.hit, found.sub, '谐音纠错');
+            pos = found.end;
+          } else {
+            leftover += chars[pos];
+            pos++;
           }
         }
-        if (found) {
-          if (leftover) {
-            finalResiduals.push(leftover);
-            leftover = '';
-          }
-          markMatch(found.hit, found.sub, '谐音纠错');
-          pos = found.end;
-        } else {
-          leftover += chars[pos];
-          pos++;
+        if (leftover) {
+          const trimmed = stripChineseFillers(leftover);
+          if (trimmed) finalResiduals.push(trimmed);
         }
-      }
-      if (leftover) {
-        // Strip single-char connector '改' if left at edge of leftover
-        const trimmed = leftover.replace(/^[改的装]+|[改的装]+$/g, '');
-        if (trimmed) finalResiduals.push(trimmed);
+      } else {
+        finalResiduals.push(seg);
       }
     } else {
       // Check if an ASCII/pinyin string (e.g. "kulinan" or "mansuoli" or "qiangang") matches a Chinese concept's full or fuzzy pinyin
@@ -351,43 +511,164 @@ export function parseQuery(rawQuery) {
   return { concepts, residuals: finalResiduals, notes };
 }
 
-// Build a compact search index for one item (works on pilot items or Stage-2 DB records)
+function escapeRegExpSafe(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function stripBlockedFromText(text, blockedList) {
+  let out = String(text || '');
+  if (!out || blockedList.length === 0) return out;
+  for (const b of blockedList) {
+    if (!b.raw) continue;
+    try {
+      const re = new RegExp(escapeRegExpSafe(b.raw), 'gi');
+      out = out.replace(re, ' ');
+    } catch {}
+    if (b.norm && b.norm !== b.raw.toLowerCase()) {
+      try {
+        const re2 = new RegExp(escapeRegExpSafe(b.norm), 'gi');
+        out = out.replace(re2, ' ');
+      } catch {}
+    }
+  }
+  return out;
+}
+
+function detectConceptsInText(joinedText, compactText) {
+  const set = new Set();
+  if (!joinedText && !compactText) return set;
+  for (const entry of ALIAS_ENTRIES) {
+    if (entry.boundaryRe) {
+      const re = new RegExp(entry.boundaryRe.source);
+      if (re.test(joinedText)) set.add(entry.conceptId);
+    } else if (compactText.includes(entry.alias)) {
+      set.add(entry.conceptId);
+    }
+  }
+  // Propagate sub-model -> parent brand & headlight/taillight -> light
+  for (const cid of [...set]) {
+    if (MODEL_TO_BRAND[cid]) set.add(MODEL_TO_BRAND[cid]);
+  }
+  if (set.has('headlight') || set.has('taillight')) {
+    set.add('light');
+  }
+  return set;
+}
+
+// Build a compact search index for one item (works on pilot items or Stage-2/V3 DB records)
 export function buildItemSearchIndex(item) {
   const ai = item.ai || item;
+  const rawBlocked = Array.isArray(item.blocked_tags)
+    ? item.blocked_tags
+    : Array.isArray(ai.blocked_tags)
+      ? ai.blocked_tags
+      : [];
+  const blockedNormSet = new Set();
+  const blockedList = [];
+  for (const raw of rawBlocked) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    const norm = normalizeText(s);
+    const compact = norm.replace(/\s+/g, '');
+    if (compact) {
+      blockedNormSet.add(compact);
+      blockedList.push({ raw: s, norm, compact });
+    }
+  }
+  // Sort longest first so multi-char blocked tags strip cleanly before shorter ones
+  blockedList.sort((a, b) => b.compact.length - a.compact.length);
+
+  const isBlockedTerm = (val) => {
+    const compact = normalizeText(val).replace(/\s+/g, '');
+    if (!compact) return false;
+    return blockedNormSet.has(compact);
+  };
+
+  const filterField = (val) => {
+    const s = String(val || '').trim();
+    if (!s) return '';
+    if (isBlockedTerm(s)) return '';
+    return stripBlockedFromText(s, blockedList);
+  };
+
+  const filterList = (arr) => {
+    if (!Array.isArray(arr)) return [];
+    const out = [];
+    for (const v of arr) {
+      const s = String(v || '').trim();
+      if (!s || isBlockedTerm(s)) continue;
+      const cleaned = stripBlockedFromText(s, blockedList).trim();
+      if (cleaned) out.push(cleaned);
+    }
+    return out;
+  };
+
+  const rawUserTags = Array.isArray(item.user_tags)
+    ? item.user_tags
+    : Array.isArray(ai.user_tags)
+      ? ai.user_tags
+      : [];
+  const userTags = [];
+  for (const raw of rawUserTags) {
+    const s = String(raw || '').trim();
+    if (!s) continue;
+    const norm = normalizeText(s);
+    const compact = norm.replace(/\s+/g, '');
+    if (!compact) continue;
+    userTags.push({
+      raw: s,
+      norm,
+      compact,
+      phon: textToPhonetic(norm),
+    });
+  }
+  const userJoined = normalizeText(userTags.map((u) => u.raw).join(' '));
+  const userCompact = userJoined.replace(/\s+/g, '');
+  const userConceptSet = detectConceptsInText(userJoined, userCompact);
+
+  const coreFields = [
+    item.pool === 'classified' ? filterField(item.ground_truth_folder || item.folder || '') : '',
+    filterField(ai.brand || ''),
+    filterField(ai.model || ''),
+    filterField(ai.generation_or_year || ai.year || ''),
+    filterField(ai.kit_or_style || ai.kit || ''),
+    filterField(ai.color || ''),
+    ...filterList(ai.part_or_view || ai.parts || []),
+  ];
+  const coreJoined = normalizeText(coreFields.join(' '));
+  const coreCompact = coreJoined.replace(/\s+/g, '');
+  const coreConceptSet = detectConceptsInText(coreJoined, coreCompact);
+  for (const cid of userConceptSet) coreConceptSet.add(cid);
+
   const rawFields = [
     item.sample_id || '',
-    item.pool === 'classified' ? (item.ground_truth_folder || '') : '',
-    ai.brand || '',
-    ai.model || '',
-    ai.generation_or_year || '',
-    ai.kit_or_style || '',
-    ai.color || '',
-    ai.is_standalone_part ? '散件 未装车 配件' : '',
-    ai.summary_zh || '',
-    ai.reason || '',
-    ...(ai.part_or_view || []),
-    ...(ai.search_aliases || []),
+    ...coreFields,
+    (ai.is_standalone_part || ai.standalone) ? '散件 未装车 配件' : '',
+    filterField(ai.summary_zh || ai.summary || ''),
+    filterField(ai.reason || ''),
+    filterField(ai.ocr_text || item.ocr_text || ''),
+    ...filterList(ai.search_aliases || ai.aliases || []),
+    ...userTags.map((u) => u.raw),
   ];
   const rawJoined = normalizeText(rawFields.join(' '));
   const rawCompact = rawJoined.replace(/\s+/g, '');
   const phon = textToPhonetic(rawJoined);
 
-  // Detect all domain concepts present in this item
-  const conceptSet = new Set();
-  for (const entry of ALIAS_ENTRIES) {
-    if (!entry.isChinese && entry.alias.length <= 2) {
-      const re = new RegExp(`(?<![a-z0-9])${entry.alias}(?![a-z0-9])`);
-      if (re.test(rawJoined)) conceptSet.add(entry.conceptId);
-    } else if (rawCompact.includes(entry.alias)) {
-      conceptSet.add(entry.conceptId);
-    }
-  }
-  if (ai.media_category === 'chat_screenshot') conceptSet.add('screenshot');
-  if (ai.media_category === 'private_or_portrait') conceptSet.add('private_photo');
+  const conceptSet = detectConceptsInText(rawJoined, rawCompact);
+  for (const cid of userConceptSet) conceptSet.add(cid);
+  if (ai.media_category === 'chat_screenshot' && !isBlockedTerm('截图')) conceptSet.add('screenshot');
+  if (ai.media_category === 'private_or_portrait' && !isBlockedTerm('生活照')) conceptSet.add('private_photo');
 
   return {
     rawJoined,
     rawCompact,
+    coreJoined,
+    coreCompact,
+    coreConceptSet,
+    userTags,
+    userJoined,
+    userCompact,
+    userConceptSet,
     fullPy: phon.fullPy,
     fullPyCompact: phon.fullPyCompact,
     fuzzyPy: phon.fuzzyPy,
@@ -398,72 +679,207 @@ export function buildItemSearchIndex(item) {
 }
 
 // Score one indexed item against a parsed query; returns null if not matched
-export function scoreItemAgainstQuery(idx, parsed) {
+export function scoreItemAgainstQuery(idx, parsed, opts = {}) {
+  const relaxed = Boolean(opts && opts.relaxed);
   let score = 0;
   const reasons = [];
+  let matchedCount = 0;
+  const matchedConceptIds = new Set();
+  const totalConds = parsed.concepts.length + parsed.residuals.length;
 
   for (const c of parsed.concepts) {
-    if (idx.conceptSet.has(c.id)) {
-      score += c.matchType === '精确' ? 35 : 30;
+    if (idx.userConceptSet && idx.userConceptSet.has(c.id)) {
+      score += (c.matchType === '精确' ? 35 : 30) + 65;
+      reasons.push(c.canonical + '(人工标签)');
+      matchedCount++;
+      matchedConceptIds.add(c.id);
+    } else if (idx.coreConceptSet && idx.coreConceptSet.has(c.id)) {
+      score += c.matchType === '精确' ? 42 : 36;
       reasons.push(c.canonical);
+      matchedCount++;
+      matchedConceptIds.add(c.id);
+    } else if (idx.conceptSet.has(c.id)) {
+      score += c.matchType === '精确' ? 32 : 28;
+      reasons.push(c.canonical);
+      matchedCount++;
+      matchedConceptIds.add(c.id);
     } else {
-      // Fallback: check canonical or aliases phonetically in item
+      // Fallback: check canonical phonetically in userTags first, then item
       const def = CONCEPT_BY_ID.get(c.id);
-      const canonFuzzy = textToPhonetic(def.canonical).fuzzyPyCompact;
-      if (canonFuzzy.length >= 4 && idx.fuzzyPyCompact.includes(canonFuzzy)) {
+      const canonFuzzy = def ? textToPhonetic(def.canonical).fuzzyPyCompact : '';
+      const userHit = canonFuzzy.length >= 4 && Array.isArray(idx.userTags)
+        && idx.userTags.some((u) => u.phon.fuzzyPyCompact.includes(canonFuzzy));
+      if (userHit) {
+        score += 20 + 40;
+        reasons.push(c.canonical + '(人工标签近音)');
+        matchedCount++;
+        matchedConceptIds.add(c.id);
+      } else if (canonFuzzy.length >= 4 && idx.fuzzyPyCompact.includes(canonFuzzy)) {
         score += 20;
         reasons.push(c.canonical + '(近音)');
-      } else {
+        matchedCount++;
+        matchedConceptIds.add(c.id);
+      } else if (!relaxed) {
         return null; // All explicit domain concepts in query must match (AND semantics)
       }
     }
   }
 
   for (const tok of parsed.residuals) {
-    if (idx.rawCompact.includes(tok)) {
-      score += 28;
+    const tokPhon = textToPhonetic(tok);
+
+    // 1. Check user_tags first (highest weight!)
+    if (Array.isArray(idx.userTags) && idx.userTags.length > 0) {
+      const exactUser = idx.userTags.some((u) => u.compact === tok);
+      if (exactUser) {
+        score += 28 + 65;
+        reasons.push(tok + '(人工标签)');
+        matchedCount++;
+        continue;
+      }
+      const subUser = idx.userCompact && idx.userCompact.includes(tok);
+      if (subUser) {
+        score += 28 + 40;
+        reasons.push(tok + '(人工标签)');
+        matchedCount++;
+        continue;
+      }
+      if (/[\u4e00-\u9fff]/.test(tok) && tokPhon.fuzzyPyCompact.length >= 3) {
+        const phonUser = idx.userTags.some((u) => u.phon.fuzzyPyCompact.includes(tokPhon.fuzzyPyCompact));
+        if (phonUser) {
+          score += 22 + 40;
+          reasons.push(tok + '(人工标签近音)');
+          matchedCount++;
+          continue;
+        }
+      }
+    }
+
+    // 2. Core fields exact match > general rawCompact match
+    if (idx.coreCompact && idx.coreCompact.includes(tok)) {
+      score += 34;
       reasons.push(tok);
+      matchedCount++;
       continue;
     }
-    const tokPhon = textToPhonetic(tok);
+    if (idx.rawCompact.includes(tok)) {
+      score += 26;
+      reasons.push(tok);
+      matchedCount++;
+      continue;
+    }
+
     if (/[\u4e00-\u9fff]/.test(tok)) {
       if (tokPhon.fullPyCompact.length >= 3 && idx.fullPyCompact.includes(tokPhon.fullPyCompact)) {
         score += 22;
         reasons.push(tok + '(同音)');
+        matchedCount++;
         continue;
       }
       if (tokPhon.fuzzyPyCompact.length >= 3 && idx.fuzzyPyCompact.includes(tokPhon.fuzzyPyCompact)) {
         score += 18;
         reasons.push(tok + '(谐音)');
+        matchedCount++;
         continue;
       }
       // Single-char fuzzy fallback only if exact char didn't hit
       if (tok.length === 1 && idx.fuzzyPy.split(' ').includes(tokPhon.fuzzyPy)) {
         score += 12;
         reasons.push(tok + '(同音字)');
+        matchedCount++;
         continue;
       }
-      return null;
+      if (!relaxed) return null;
     } else {
       // Pure latin or digits: check full pinyin / fuzzy pinyin / initials
       if (tok.length >= 2 && idx.fullPyCompact.includes(tok)) {
         score += 20;
         reasons.push(tok + '(拼音)');
+        matchedCount++;
         continue;
       }
       if (tok.length >= 2 && idx.fuzzyPyCompact.includes(tok)) {
         score += 16;
         reasons.push(tok + '(近拼)');
+        matchedCount++;
         continue;
       }
       if (/^[a-z]{2,6}$/.test(tok) && idx.initials.includes(tok)) {
         score += 14;
         reasons.push(tok + '(首字母)');
+        matchedCount++;
         continue;
       }
-      return null;
+      if (!relaxed) return null;
     }
   }
 
-  return { score, reasons };
+  const isFullMatch = matchedCount === totalConds;
+  if (relaxed && totalConds > 0) {
+    if (matchedCount === 0) return null;
+    // Brand/model guard: if query mentions any brand/model concept, item must match at least one of them (or its parent brand)
+    const queryBmConcepts = parsed.concepts.filter((c) => BRAND_MODEL_CONCEPT_IDS.has(c.id));
+    if (queryBmConcepts.length > 0) {
+      const hitBm = queryBmConcepts.some(
+        (c) => matchedConceptIds.has(c.id) || (MODEL_TO_BRAND[c.id] && idx.conceptSet.has(MODEL_TO_BRAND[c.id]))
+      );
+      if (!hitBm) return null;
+    }
+    if (matchedCount / totalConds < 0.5) return null;
+    if (isFullMatch) score += 120;
+  }
+
+  return { score, reasons, matchedCount, totalCount: totalConds, isFullMatch };
+}
+
+/**
+ * Two-tier search with soft fallback:
+ * - Strict full matches always rank first (with +120 tier bonus).
+ * - When a multi-condition query (concepts + residuals >= 2) has fewer than `minFullMatches` (default 5)
+ *   strict full matches, supplements partial matches (ratio >= 0.5, brand/model guarded) strictly below full matches.
+ */
+export function searchWithSoftFallback(items, rawQuery, opts = {}) {
+  const parsed = opts.parsed || parseQuery(rawQuery);
+  const minFullMatches = opts.minFullMatches ?? 5;
+  const getIdx = typeof opts.getIdx === 'function' ? opts.getIdx : (it) => it._idx || buildItemSearchIndex(it);
+  const totalConds = parsed.concepts.length + parsed.residuals.length;
+
+  const fullMatches = [];
+  const fullSet = new Set();
+
+  for (const item of items) {
+    const idx = getIdx(item);
+    const hit = scoreItemAgainstQuery(idx, parsed, { relaxed: false });
+    if (hit) {
+      fullMatches.push({
+        item,
+        score: hit.score + (totalConds >= 2 ? 120 : 0),
+        reasons: hit.reasons,
+        isFullMatch: true,
+      });
+      fullSet.add(item);
+    }
+  }
+
+  const partialMatches = [];
+  if (totalConds >= 2 && fullMatches.length < minFullMatches) {
+    for (const item of items) {
+      if (fullSet.has(item)) continue;
+      const idx = getIdx(item);
+      const hit = scoreItemAgainstQuery(idx, parsed, { relaxed: true });
+      if (hit && !hit.isFullMatch) {
+        partialMatches.push({
+          item,
+          score: hit.score,
+          reasons: [...hit.reasons, '部分匹配'],
+          isFullMatch: false,
+        });
+      }
+    }
+  }
+
+  const cmp = (a, b) => b.score - a.score || (b.item.cap || '').localeCompare(a.item.cap || '');
+  fullMatches.sort(cmp);
+  partialMatches.sort(cmp);
+  return { parsed, results: [...fullMatches, ...partialMatches] };
 }

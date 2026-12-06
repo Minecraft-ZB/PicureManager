@@ -19,7 +19,7 @@ const fuzzyMod = await import(
     ? './fuzzy_search.mjs'
     : '../../src/search/fuzzy_search.mjs'
 );
-const { normalizeText, parseQuery, scoreItemAgainstQuery } = fuzzyMod;
+const { normalizeText, parseQuery, scoreItemAgainstQuery, searchWithSoftFallback } = fuzzyMod;
 
 const PORT = Number(process.env.PORT || 8088);
 const API_TOKEN = (process.env.PM_API_TOKEN || '').trim();
@@ -208,6 +208,41 @@ function matchDynamicSentenceItems(rawQ, scopedItems) {
   return { matched, suggestedQuery, notes };
 }
 
+function buildIndexedLegacyItem(rawRow, libId, libName, tagProfile, prefs = null) {
+  const merged = {
+    ...rawRow,
+    media_origin: 'legacy',
+    ext: 'jpg',
+    mime: 'image/jpeg',
+    media_kind: 'image',
+    user_tags: prefs?.user_tags || [],
+    blocked_tags: prefs?.blocked_tags || [],
+    summary: prefs?.summary_override ? prefs.summary_override : (rawRow.summary || ''),
+    starred: prefs ? Boolean(prefs.starred) : Boolean(rawRow.starred),
+    send_count: prefs ? Number(prefs.send_count || 0) : Number(rawRow.send_count || 0),
+  };
+  const indexed = indexCatalogRow(merged, 'owner', libId, libName, tagProfile);
+  indexed._rawLegacyRow = rawRow;
+  return indexed;
+}
+
+function refreshLegacyItemInMemory(libId, itemId) {
+  const cleanId = String(itemId || '').trim().toLowerCase();
+  const isPriv = libId === LIB_LEGACY_PRIVATE;
+  const pool = isPriv ? state.privateItems : libId === LIB_LEGACY_SAMPLES ? state.sampleItems : null;
+  if (!pool) return null;
+  const idx = pool.findIndex((it) => String(it.id).toLowerCase() === cleanId);
+  if (idx < 0) return null;
+  const rawRow = pool[idx]._rawLegacyRow || pool[idx];
+  const libObj = usersStore.getLibrary(libId);
+  const libName = libObj?.name || (isPriv ? '历史私密家庭库' : '历史改装样品库');
+  const tagProfile = libObj?.tag_profile || (isPriv ? 'universal' : 'car_mod');
+  const prefs = usersStore.db.getLegacyItemPrefs(libId, cleanId);
+  const nextItem = buildIndexedLegacyItem(rawRow, libId, libName, tagProfile, prefs);
+  pool[idx] = nextItem;
+  return nextItem;
+}
+
 function loadCatalog() {
   if (!fs.existsSync(CATALOG_PATH)) {
     console.warn('Catalog file not found yet:', CATALOG_PATH);
@@ -217,17 +252,18 @@ function loadCatalog() {
   const raw = JSON.parse(fs.readFileSync(CATALOG_PATH, 'utf8'));
   const sampleItems = [];
   const privateItems = [];
+  const prefsMap = usersStore.db.getAllLegacyItemPrefsMap();
+  const sampleLib = usersStore.getLibrary(LIB_LEGACY_SAMPLES);
+  const privateLib = usersStore.getLibrary(LIB_LEGACY_PRIVATE);
 
   for (const row of raw.items || []) {
     const isPriv = row.scope === 'private_family';
     const libId = isPriv ? LIB_LEGACY_PRIVATE : LIB_LEGACY_SAMPLES;
-    const libName = isPriv ? '历史私密家庭库' : '历史改装样品库';
-    const indexed = indexCatalogRow(
-      { ...row, media_origin: 'legacy', ext: 'jpg', mime: 'image/jpeg', media_kind: 'image' },
-      'owner',
-      libId,
-      libName
-    );
+    const libObj = isPriv ? privateLib : sampleLib;
+    const libName = libObj?.name || (isPriv ? '历史私密家庭库' : '历史改装样品库');
+    const tagProfile = libObj?.tag_profile || (isPriv ? 'universal' : 'car_mod');
+    const prefs = prefsMap.get(`${libId}|${String(row.id || '').toLowerCase()}`) || null;
+    const indexed = buildIndexedLegacyItem(row, libId, libName, tagProfile, prefs);
     if (isPriv) privateItems.push(indexed);
     else sampleItems.push(indexed);
   }
@@ -460,13 +496,15 @@ function findLegacyItemWithPaths(libId, itemId) {
   };
 }
 
-function getEnabledItemsForAuth(auth, filterLibId = '') {
+function getEnabledItemsForAuth(auth, filterLibId = '', opts = {}) {
+  const autoSuggestOnly = Boolean(opts && opts.autoSuggestOnly);
   const libs = usersStore.listAccessibleLibraries(auth, getActiveLegacyCounts());
   const out = [];
 
   for (const lib of libs) {
     if (filterLibId && lib.id !== filterLibId) continue;
     if (!filterLibId && !lib.enabled) continue;
+    if (autoSuggestOnly && lib.auto_suggest_enabled === false) continue;
 
     // Equal rights: ALL libraries may contain newly uploaded/copied disk items (newest first!)
     const diskItems = usersStore.getCustomLibItems(lib.id);
@@ -548,10 +586,21 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
     originalUrl = previewUrl;
   }
 
+  const blockedTags = Array.isArray(item.blocked_tags) ? item.blocked_tags : [];
+  const blockedNormSet = new Set(
+    blockedTags.map((t) => normalizeText(t).replace(/\s+/g, '')).filter(Boolean)
+  );
+  const keepNotBlocked = (arr) =>
+    (Array.isArray(arr) ? arr : []).filter((v) => {
+      const n = normalizeText(v).replace(/\s+/g, '');
+      return !n || !blockedNormSet.has(n);
+    });
+
   return {
     id: item.id,
     library_id: libId,
     library_name: libName,
+    tag_profile: libObj?.tag_profile || item.tag_profile || (libObj?.kind === 'legacy_sample' ? 'car_mod' : 'universal'),
     can_delete: canDelete,
     scope: item.scope,
     is_private: isPriv,
@@ -568,13 +617,14 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
     model: item.model || '',
     year: item.year || '',
     kit: item.kit || '',
-    parts: item.parts || [],
+    parts: keepNotBlocked(item.parts),
     color: item.color || '',
     standalone: Boolean(item.standalone),
     summary: item.summary || '',
     ocr_text: item.ocr_text || '',
+    aliases: keepNotBlocked(item.aliases),
     user_tags: Array.isArray(item.user_tags) ? item.user_tags : [],
-    blocked_tags: Array.isArray(item.blocked_tags) ? item.blocked_tags : [],
+    blocked_tags: blockedTags,
     starred: Boolean(item.starred),
     send_count: Number(item.send_count || 0),
     taken_at_ms: Number(item.taken_at_ms || 0),
@@ -1283,6 +1333,8 @@ export function createAppServer() {
           isUploadTarget: body.is_upload_target !== undefined ? Boolean(body.is_upload_target) : Boolean(body.set_upload_target),
           shareable: body.shareable !== false,
           aiAutoClassify: body.ai_auto_classify !== false,
+          tagProfile: body.tag_profile,
+          autoSuggestEnabled: body.auto_suggest_enabled,
         });
         if (!resCreate.ok) return sendJson(res, resCreate.status, { ok: false, error: resCreate.error });
         const libs = usersStore.listAccessibleLibraries(auth, getActiveLegacyCounts());
@@ -1313,6 +1365,96 @@ export function createAppServer() {
         if (!resRev.ok) return sendJson(res, resRev.status, { ok: false, error: resRev.error });
         const libs = usersStore.listAccessibleLibraries(auth, getActiveLegacyCounts());
         return sendJson(res, 200, { ok: true, libraries: libs });
+      }
+
+      // Manual item tags / blocked_tags edit (custom + legacy): PATCH /api/libraries/:libId/items/:itemId/tags
+      const mItemTags = pathname.match(/^\/api\/libraries\/(lib_[a-z0-9_]+)\/items\/([0-9a-f]{16,64})\/tags$/i);
+      if (mItemTags && req.method === 'PATCH') {
+        const body = JSON.parse((await readBody(req, 65536)) || '{}');
+        const libId = mItemTags[1];
+        const itemId = mItemTags[2];
+        const legacyMeta = findLegacyItemMeta(libId, itemId);
+        const resTags = usersStore.updateItemTags(
+          auth,
+          libId,
+          itemId,
+          {
+            add_user_tags: body.add_user_tags,
+            remove_user_tags: body.remove_user_tags,
+            user_tags: body.user_tags,
+            add_blocked_tags: body.add_blocked_tags,
+            remove_blocked_tags: body.remove_blocked_tags,
+            blocked_tags: body.blocked_tags,
+            summary: body.summary,
+          },
+          Boolean(legacyMeta)
+        );
+        if (!resTags.ok) return sendJson(res, resTags.status, { ok: false, error: resTags.error });
+        const itemObj = resTags.is_legacy
+          ? refreshLegacyItemInMemory(libId, itemId)
+          : resTags.item;
+        return sendJson(res, 200, {
+          ok: true,
+          item: itemObj ? formatApiItem(auth, itemObj) : null,
+        });
+      }
+
+      // Batch manual tags edit (up to 200 items, single transaction): POST /api/items/batch-tags
+      if (pathname === '/api/items/batch-tags' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, 256 * 1024)) || '{}');
+        const resBatch = usersStore.batchUpdateItemTags(
+          auth,
+          {
+            items: Array.isArray(body.items) ? body.items : [],
+            add_user_tags: body.add_user_tags,
+            remove_user_tags: body.remove_user_tags,
+            add_blocked_tags: body.add_blocked_tags,
+            remove_blocked_tags: body.remove_blocked_tags,
+          },
+          (lid, iid) => Boolean(findLegacyItemMeta(lid, iid))
+        );
+        if (!resBatch.ok && resBatch.updated === 0) {
+          return sendJson(res, resBatch.status, { ok: false, error: resBatch.error, updated: 0, failed: resBatch.failed });
+        }
+        for (const t of resBatch.touched_legacy || []) {
+          refreshLegacyItemInMemory(t.library_id, t.id);
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          updated: resBatch.updated,
+          failed: resBatch.failed,
+          error: resBatch.error || '',
+        });
+      }
+
+      // Quick tags CRUD (V3 Stage 2 T6)
+      if (pathname === '/api/quick-tags' && req.method === 'GET') {
+        const tags = usersStore.db.listQuickTags(auth.userId);
+        return sendJson(res, 200, { ok: true, tags });
+      }
+      if (pathname === '/api/quick-tags' && req.method === 'POST') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令无法管理快捷标签' });
+        }
+        const body = JSON.parse((await readBody(req, 16384)) || '{}');
+        const row = usersStore.db.upsertQuickTag(auth.userId, body.tag, body.group_name || '');
+        if (!row) {
+          return sendJson(res, 400, { ok: false, error: '请输入有效的快捷标签' });
+        }
+        return sendJson(res, 201, { ok: true, tag: row, tags: usersStore.db.listQuickTags(auth.userId) });
+      }
+      const mQuickTagDel = pathname.match(/^\/api\/quick-tags\/(.+)$/);
+      if (mQuickTagDel && req.method === 'DELETE') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令无法删除快捷标签' });
+        }
+        let rawTag = mQuickTagDel[1];
+        try { rawTag = decodeURIComponent(rawTag); } catch {}
+        const deleted = usersStore.db.deleteQuickTag(auth.userId, rawTag);
+        if (!deleted) {
+          return sendJson(res, 404, { ok: false, error: '快捷标签不存在' });
+        }
+        return sendJson(res, 200, { ok: true, deleted: true, tags: usersStore.db.listQuickTags(auth.userId) });
       }
 
       // Soft-delete single item (30-day Recycle Bin retention): DELETE /api/libraries/:libId/items/:itemId
@@ -1502,6 +1644,8 @@ export function createAppServer() {
           isUploadTarget: uploadFlag,
           shareable: body.shareable,
           aiAutoClassify: body.ai_auto_classify,
+          tagProfile: body.tag_profile,
+          autoSuggestEnabled: body.auto_suggest_enabled,
         });
         if (!resUpd.ok) return sendJson(res, resUpd.status, { ok: false, error: resUpd.error });
         const libs = usersStore.listAccessibleLibraries(auth, getActiveLegacyCounts());
@@ -2409,7 +2553,7 @@ export function createAppServer() {
           : [];
         const folderSet = activeFolders.length > 0 ? new Set(activeFolders) : null;
 
-        const userItems = getEnabledItemsForAuth(auth, filterLibId);
+        const userItems = getEnabledItemsForAuth(auth, filterLibId, { autoSuggestOnly: isSentenceMode });
         const scopedItems = [];
         for (const item of userItems) {
           if (scope === 'sample' && item.scope !== 'sample') continue;
@@ -2477,20 +2621,24 @@ export function createAppServer() {
           }
         }
 
-        const matched = [];
+        let matched = [];
 
-        for (const item of scopedItems) {
-          if (parsed) {
-            const hit = scoreItemAgainstQuery(item._idx, parsed);
-            if (!hit) continue;
-            matched.push({ item, score: hit.score, reasons: hit.reasons });
-          } else {
-            matched.push({ item, score: 0, reasons: [] });
+        if (parsed && !isSentenceMode) {
+          const softRes = searchWithSoftFallback(scopedItems, q, { parsed, minFullMatches: 5 });
+          matched = softRes.results;
+        } else {
+          for (const item of scopedItems) {
+            if (parsed) {
+              const hit = scoreItemAgainstQuery(item._idx, parsed);
+              if (!hit) continue;
+              matched.push({ item, score: hit.score, reasons: hit.reasons });
+            } else {
+              matched.push({ item, score: 0, reasons: [] });
+            }
           }
-        }
-
-        if (parsed) {
-          matched.sort((a, b) => b.score - a.score || (b.item.cap || '').localeCompare(a.item.cap || ''));
+          if (parsed) {
+            matched.sort((a, b) => b.score - a.score || (b.item.cap || '').localeCompare(a.item.cap || ''));
+          }
         }
 
         const rawSuggestedTerms = parsed

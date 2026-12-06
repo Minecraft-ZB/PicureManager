@@ -160,21 +160,29 @@ const SENTENCE_AUTO_STOPWORDS = new Set([
 ]);
 
 function buildAutoSentenceTags(row) {
-  if (row.media_origin === 'legacy') return [];
+  const blockedSet = new Set(
+    (Array.isArray(row.blocked_tags) ? row.blocked_tags : [])
+      .map((t) => normalizeText(t).replace(/\s+/g, ''))
+      .filter(Boolean)
+  );
+  if (row.media_origin === 'legacy' && (!Array.isArray(row.user_tags) || row.user_tags.length === 0)) return [];
   const rawList = [];
-  if (Array.isArray(row.aliases)) rawList.push(...row.aliases);
-  if (Array.isArray(row.parts)) rawList.push(...row.parts);
-  if (row.brand && row.brand !== '未知') rawList.push(row.brand);
-  if (row.model && row.model !== '未知') rawList.push(row.model);
-  if (row.ocr_text) {
-    const ocrStr = String(row.ocr_text).trim();
-    if (ocrStr) {
-      for (const seg of ocrStr.split(/[\s,，。！？、；：|\n\r/\\]+/)) {
-        if (seg.trim()) rawList.push(seg.trim());
-      }
-      const compactOcr = normalizeText(ocrStr).replace(/\s+/g, '');
-      if (compactOcr.length >= 2 && compactOcr.length <= 14) {
-        rawList.push(ocrStr);
+  if (Array.isArray(row.user_tags)) rawList.push(...row.user_tags);
+  if (row.media_origin !== 'legacy') {
+    if (Array.isArray(row.aliases)) rawList.push(...row.aliases);
+    if (Array.isArray(row.parts)) rawList.push(...row.parts);
+    if (row.brand && row.brand !== '未知') rawList.push(row.brand);
+    if (row.model && row.model !== '未知') rawList.push(row.model);
+    if (row.ocr_text) {
+      const ocrStr = String(row.ocr_text).trim();
+      if (ocrStr) {
+        for (const seg of ocrStr.split(/[\s,，。！？、；：|\n\r/\\]+/)) {
+          if (seg.trim()) rawList.push(seg.trim());
+        }
+        const compactOcr = normalizeText(ocrStr).replace(/\s+/g, '');
+        if (compactOcr.length >= 2 && compactOcr.length <= 14) {
+          rawList.push(ocrStr);
+        }
       }
     }
   }
@@ -183,7 +191,7 @@ function buildAutoSentenceTags(row) {
     const display = String(raw || '').trim();
     if (!display) continue;
     const norm = normalizeText(display).replace(/\s+/g, '');
-    if (!norm || /^\d+$/.test(norm) || SENTENCE_AUTO_STOPWORDS.has(norm)) continue;
+    if (!norm || /^\d+$/.test(norm) || SENTENCE_AUTO_STOPWORDS.has(norm) || blockedSet.has(norm)) continue;
     const isCjk = /[\u4e00-\u9fff]/.test(norm);
     if (isCjk) {
       if (norm.length < 2 || norm.length > 14) continue;
@@ -197,9 +205,33 @@ function buildAutoSentenceTags(row) {
   return [...byNorm.values()].sort((a, b) => b.norm.length - a.norm.length);
 }
 
-export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
+export const VALID_TAG_PROFILES = new Set(['car_mod', 'meme', 'universal', 'manual_only']);
+
+export function defaultTagProfileForLib(lib) {
+  if (!lib) return 'universal';
+  if (lib.kind === 'legacy_sample') return 'car_mod';
+  if (lib.kind === 'legacy_private') return 'universal';
+  return lib.ai_auto_classify === false ? 'manual_only' : 'universal';
+}
+
+export function defaultAutoSuggestForLib(lib) {
+  if (!lib) return true;
+  return lib.kind !== 'legacy_private';
+}
+
+export function indexCatalogRow(row, ownerId, libraryId, libraryName = '', tagProfile = '') {
   const mediaKind = row.media_kind || (row.ext === 'gif' ? 'gif' : VIDEO_EXTS.has(row.ext) ? 'video' : 'image');
   const origBase = row.orig_name ? path.basename(row.orig_name, path.extname(row.orig_name)) : '';
+  const userTags = Array.isArray(row.user_tags) ? row.user_tags : [];
+  const blockedTags = Array.isArray(row.blocked_tags) ? row.blocked_tags : [];
+  const blockedNormSet = new Set(
+    blockedTags.map((t) => normalizeText(t).replace(/\s+/g, '')).filter(Boolean)
+  );
+  const isBlocked = (s) => {
+    const n = normalizeText(s).replace(/\s+/g, '');
+    return Boolean(n && blockedNormSet.has(n));
+  };
+
   const extraAliases = [];
   if (row.folder) extraAliases.push(row.folder);
   if (row.ocr_text) extraAliases.push(row.ocr_text);
@@ -207,7 +239,10 @@ export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
   if (row.ext) extraAliases.push(row.ext);
   if (mediaKind === 'gif') extraAliases.push('gif', '动图', '表情', '动态图');
   if (mediaKind === 'video') extraAliases.push('video', '视频', '录像', '短片');
-  const mergedAliases = [...new Set([...(Array.isArray(row.aliases) ? row.aliases : []), ...extraAliases])];
+  const filteredAiAliases = (Array.isArray(row.aliases) ? row.aliases : []).filter((a) => !isBlocked(a));
+  const mergedAliases = [...new Set([...filteredAiAliases, ...extraAliases])]
+    .filter((a) => !isBlocked(a));
+  const filteredParts = (Array.isArray(row.parts) ? row.parts : []).filter((p) => !isBlocked(p));
 
   const idxInput = {
     sample_id: row.id,
@@ -220,18 +255,22 @@ export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
     color: row.color || '',
     is_standalone_part: Boolean(row.standalone),
     summary_zh: row.summary || (origBase ? `${row.folder || ''} ${origBase}`.trim() : ''),
+    ocr_text: row.ocr_text || '',
     reason: '',
-    part_or_view: Array.isArray(row.parts) ? row.parts : [],
+    part_or_view: filteredParts,
     search_aliases: mergedAliases,
+    user_tags: userTags,
+    blocked_tags: blockedTags,
     media_category: row.cat || mediaKind,
   };
   const _idx = buildItemSearchIndex(idxInput);
-  const _autoTags = buildAutoSentenceTags(row);
+  const _autoTags = buildAutoSentenceTags({ ...row, parts: filteredParts, aliases: filteredAiAliases, user_tags: userTags, blocked_tags: blockedTags });
   return {
     ...row,
     owner_id: ownerId,
     library_id: libraryId,
     library_name: libraryName || row.library_name || '',
+    tag_profile: tagProfile || row.tag_profile || '',
     scope: row.scope || 'sample',
     folder: row.folder || '',
     ext: row.ext || 'jpg',
@@ -241,8 +280,10 @@ export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
     duration_ms: Number(row.duration_ms || 0),
     orig_name: row.orig_name || '',
     tag_status: row.tag_status || 'done',
-    parts: Array.isArray(row.parts) ? row.parts : [],
+    parts: filteredParts,
     aliases: mergedAliases,
+    user_tags: userTags,
+    blocked_tags: blockedTags,
     _idx,
     _autoTags,
   };
@@ -369,6 +410,8 @@ export class UsersStore {
         owner_id: 'owner',
         shareable: true,
         ai_auto_classify: true,
+        tag_profile: 'car_mod',
+        auto_suggest_enabled: true,
         deletable: false,
         shares: {},
         created_at: now,
@@ -383,6 +426,8 @@ export class UsersStore {
         owner_id: 'owner',
         shareable: true, // All libraries default to shareable=true; owner can toggle anytime
         ai_auto_classify: true,
+        tag_profile: 'universal',
+        auto_suggest_enabled: false,
         deletable: false,
         shares: {},
         created_at: now,
@@ -390,7 +435,7 @@ export class UsersStore {
       libDirty = true;
     }
 
-    // Backfill shareable / ai_auto_classify defaults cleanly across all libraries
+    // Backfill shareable / ai_auto_classify / tag_profile / auto_suggest_enabled defaults cleanly across all libraries
     for (const lib of Object.values(this.librariesData.libraries)) {
       if (lib.shareable === undefined) {
         lib.shareable = true;
@@ -398,6 +443,21 @@ export class UsersStore {
       }
       if (lib.ai_auto_classify === undefined) {
         lib.ai_auto_classify = true;
+        libDirty = true;
+      }
+      if (!VALID_TAG_PROFILES.has(lib.tag_profile)) {
+        lib.tag_profile = defaultTagProfileForLib(lib);
+        libDirty = true;
+      }
+      if (lib.tag_profile === 'manual_only' && lib.ai_auto_classify !== false) {
+        lib.ai_auto_classify = false;
+        libDirty = true;
+      } else if (lib.ai_auto_classify === false && lib.tag_profile !== 'manual_only') {
+        lib.tag_profile = 'manual_only';
+        libDirty = true;
+      }
+      if (lib.auto_suggest_enabled === undefined) {
+        lib.auto_suggest_enabled = defaultAutoSuggestForLib(lib);
         libDirty = true;
       }
       // Migrate pre-v1.2.1 hardcoded shareable=false on legacy_private if never explicitly toggled by user
@@ -430,6 +490,8 @@ export class UsersStore {
           owner_id: user.id,
           shareable: true,
           ai_auto_classify: true,
+          tag_profile: 'universal',
+          auto_suggest_enabled: true,
           deletable: true,
           shares: {},
           created_at: now,
@@ -879,7 +941,8 @@ export class UsersStore {
         { scope: defaultScope, ...row, hot_present: hotPresent, cold_status: coldStatus, media_origin: 'lib' },
         lib.owner_id,
         lib.id,
-        lib.name
+        lib.name,
+        lib.tag_profile || defaultTagProfileForLib(lib)
       );
     });
     this.libCatalogCache.set(libId, { version: ver, items });
@@ -1001,7 +1064,9 @@ export class UsersStore {
         enabled: this.isLibraryEnabledForUser(auth, lib.id),
         is_upload_target: canBeUploadTarget && uploadSet.has(lib.id),
         can_upload: canBeUploadTarget,
-        ai_auto_classify: lib.ai_auto_classify !== false,
+        ai_auto_classify: lib.ai_auto_classify !== false && lib.tag_profile !== 'manual_only',
+        tag_profile: VALID_TAG_PROFILES.has(lib.tag_profile) ? lib.tag_profile : defaultTagProfileForLib(lib),
+        auto_suggest_enabled: lib.auto_suggest_enabled !== undefined ? Boolean(lib.auto_suggest_enabled) : defaultAutoSuggestForLib(lib),
         item_count: itemCount,
         used_bytes: usedBytes,
         cover_urls: coverUrls,
@@ -1018,7 +1083,7 @@ export class UsersStore {
     });
   }
 
-  createLibrary(auth, { name, enabled = true, isUploadTarget = false, shareable = true, aiAutoClassify = true }) {
+  createLibrary(auth, { name, enabled = true, isUploadTarget = false, shareable = true, aiAutoClassify = true, tagProfile, autoSuggestEnabled }) {
     if (auth.role === 'staff') {
       return { ok: false, status: 403, error: '只读口令无法创建图片仓库' };
     }
@@ -1026,6 +1091,21 @@ export class UsersStore {
     if (!cleanName) {
       return { ok: false, status: 400, error: '请输入仓库名称' };
     }
+    let resolvedProfile;
+    let resolvedAi;
+    if (tagProfile !== undefined) {
+      const p = String(tagProfile || '').trim();
+      if (!VALID_TAG_PROFILES.has(p)) {
+        return { ok: false, status: 400, error: `无效的 tag_profile：${p}` };
+      }
+      resolvedProfile = p;
+      resolvedAi = p !== 'manual_only';
+    } else {
+      resolvedAi = Boolean(aiAutoClassify);
+      resolvedProfile = resolvedAi ? 'universal' : 'manual_only';
+    }
+    const resolvedAutoSuggest = autoSuggestEnabled !== undefined ? Boolean(autoSuggestEnabled) : true;
+
     const ownedCount = Object.values(this.librariesData.libraries).filter(
       (l) => l.owner_id === auth.userId && l.kind === 'custom'
     ).length;
@@ -1041,7 +1121,9 @@ export class UsersStore {
       owner_id: auth.userId,
       shareable: Boolean(shareable),
       shareable_user_set: true,
-      ai_auto_classify: Boolean(aiAutoClassify),
+      ai_auto_classify: resolvedAi,
+      tag_profile: resolvedProfile,
+      auto_suggest_enabled: resolvedAutoSuggest,
       deletable: true,
       shares: {},
       created_at: new Date().toISOString(),
@@ -1071,7 +1153,7 @@ export class UsersStore {
    *  - ai_auto_classify (owner/write toggle — default true; controls whether new uploads enter AI tagging queue)
    *  - name (owner rename)
    */
-  updateLibrary(auth, libId, { name, enabled, isUploadTarget, shareable, aiAutoClassify }) {
+  updateLibrary(auth, libId, { name, enabled, isUploadTarget, shareable, aiAutoClassify, tagProfile, autoSuggestEnabled }) {
     if (auth.role === 'staff') {
       return { ok: false, status: 403, error: '只读口令无法修改仓库设置' };
     }
@@ -1099,11 +1181,37 @@ export class UsersStore {
       libDirty = true;
     }
 
-    if (aiAutoClassify !== undefined) {
+    if (tagProfile !== undefined) {
+      if (perm !== 'owner' && perm !== 'write') {
+        return { ok: false, status: 403, error: '无权修改该仓库的 AI 打标模式' };
+      }
+      const p = String(tagProfile || '').trim();
+      if (!VALID_TAG_PROFILES.has(p)) {
+        return { ok: false, status: 400, error: `无效的 tag_profile：${p}` };
+      }
+      lib.tag_profile = p;
+      lib.ai_auto_classify = p !== 'manual_only';
+      libDirty = true;
+      this.invalidateLibraryCatalog(libId);
+    } else if (aiAutoClassify !== undefined) {
       if (perm !== 'owner' && perm !== 'write') {
         return { ok: false, status: 403, error: '无权修改该仓库的 AI 分类设置' };
       }
       lib.ai_auto_classify = Boolean(aiAutoClassify);
+      if (!lib.ai_auto_classify) {
+        lib.tag_profile = 'manual_only';
+      } else if (lib.tag_profile === 'manual_only' || !VALID_TAG_PROFILES.has(lib.tag_profile)) {
+        lib.tag_profile = lib.kind === 'legacy_sample' ? 'car_mod' : 'universal';
+      }
+      libDirty = true;
+      this.invalidateLibraryCatalog(libId);
+    }
+
+    if (autoSuggestEnabled !== undefined) {
+      if (perm !== 'owner' && perm !== 'write') {
+        return { ok: false, status: 403, error: '无权修改该仓库的自动联想设置' };
+      }
+      lib.auto_suggest_enabled = Boolean(autoSuggestEnabled);
       libDirty = true;
     }
 
@@ -2017,7 +2125,7 @@ export class UsersStore {
     }
 
     const isVideo = assetMeta.media_kind === 'video';
-    const wantAi = !isVideo && lib.ai_auto_classify !== false;
+    const wantAi = !isVideo && lib.ai_auto_classify !== false && lib.tag_profile !== 'manual_only';
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const takenAtMs = Number(assetMeta.taken_at_ms || 0) > 946684800000
@@ -2092,7 +2200,13 @@ export class UsersStore {
 
     return {
       deduplicated: false,
-      item: indexCatalogRow({ ...row, media_origin: 'lib' }, lib.owner_id, lib.id, lib.name),
+      item: indexCatalogRow(
+        { ...row, media_origin: 'lib' },
+        lib.owner_id,
+        lib.id,
+        lib.name,
+        lib.tag_profile || defaultTagProfileForLib(lib)
+      ),
     };
   }
 
@@ -2214,9 +2328,20 @@ export class UsersStore {
           if (s.length >= 2) rawAliases.push(s);
         }
       }
-      const blockedSet = new Set((row.blocked_tags || []).map((t) => String(t).trim().toLowerCase()));
+      const preservedUserTags = Array.isArray(row.user_tags) ? [...row.user_tags] : [];
+      const preservedBlockedTags = Array.isArray(row.blocked_tags) ? [...row.blocked_tags] : [];
+      const blockedSet = new Set(
+        preservedBlockedTags
+          .flatMap((t) => [String(t).trim().toLowerCase(), normalizeText(t).replace(/\s+/g, '')])
+          .filter(Boolean)
+      );
+      const isBlockedVal = (x) => {
+        const low = String(x || '').trim().toLowerCase();
+        const norm = normalizeText(x).replace(/\s+/g, '');
+        return blockedSet.has(low) || (norm && blockedSet.has(norm));
+      };
       const aliases = [...new Set(rawAliases.map((x) => String(x || '').trim().slice(0, 48)).filter(Boolean))]
-        .filter((x) => !blockedSet.has(x.toLowerCase()))
+        .filter((x) => !isBlockedVal(x))
         .slice(0, 36);
 
       row.cat = cat;
@@ -2224,12 +2349,15 @@ export class UsersStore {
       row.model = model;
       row.year = year;
       row.kit = kit;
-      row.parts = parts.filter((x) => !blockedSet.has(x.toLowerCase()));
+      row.parts = parts.filter((x) => !isBlockedVal(x));
       row.color = color;
       row.standalone = Boolean(r.standalone ?? r.is_standalone_part);
       if (summary) row.summary = summary;
       if (ocrText) row.ocr_text = ocrText;
       row.aliases = aliases;
+      // V3 T2 invariant: AI re-tagging NEVER overwrites manual user_tags or blocked_tags!
+      row.user_tags = preservedUserTags;
+      row.blocked_tags = preservedBlockedTags;
       row.conf = normConf(r.conf ?? r.confidence);
       row.tag_status = 'done';
       row.tagged_at = nowIso;
@@ -2385,6 +2513,8 @@ export class UsersStore {
       owner_id: userId,
       shareable: true,
       ai_auto_classify: true,
+      tag_profile: 'universal',
+      auto_suggest_enabled: true,
       deletable: true,
       shares: {},
       created_at: now,
@@ -2453,6 +2583,125 @@ export class UsersStore {
 
     const { rawToken } = this.issueSession(user.id, 'EmailBind');
     return { ok: true, status: 200, token: rawToken, user: this.publicUser(user) };
+  }
+
+  // ==================== Manual Tags & Quick Tags (V3 Stage 2 T2/T6) ====================
+
+  canUserEditItemTags(auth, libId) {
+    if (!auth || auth.role === 'staff') return false;
+    const lib = this.getLibrary(libId);
+    if (!lib) return false;
+    const perm = this.getUserLibraryPermission(auth, libId);
+    if (lib.kind === 'custom') return perm === 'owner' || perm === 'write';
+    return perm === 'owner';
+  }
+
+  updateItemTags(auth, libId, itemId, patch = {}, isLegacyItem = false) {
+    if (auth.role === 'staff') {
+      return { ok: false, status: 403, error: '只读口令无法修改标签' };
+    }
+    const lib = this.getLibrary(libId);
+    if (!lib) return { ok: false, status: 404, error: '图片仓库不存在' };
+    if (!this.canUserEditItemTags(auth, libId)) {
+      return { ok: false, status: 403, error: '无权修改该仓库中的图片标签' };
+    }
+    const cleanId = String(itemId || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{16,64}$/.test(cleanId)) {
+      return { ok: false, status: 400, error: '无效的文件 ID' };
+    }
+
+    this.ingestCatalogJsonIfPresent(libId);
+    const existing = this.db.getLibraryItem(libId, cleanId);
+    const addedTags = [
+      ...(Array.isArray(patch.add_user_tags) ? patch.add_user_tags : []),
+      ...(Array.isArray(patch.user_tags) ? patch.user_tags : []),
+    ];
+
+    if (existing) {
+      const updated = this.db.updateItemTags(libId, cleanId, patch);
+      this.invalidateLibraryCatalog(libId);
+      if (addedTags.length > 0) this.db.bumpQuickTagsUsage(auth.userId, addedTags);
+      const indexed = indexCatalogRow(
+        { ...updated, media_origin: 'lib' },
+        lib.owner_id,
+        lib.id,
+        lib.name,
+        lib.tag_profile || defaultTagProfileForLib(lib)
+      );
+      return { ok: true, status: 200, is_legacy: false, item: indexed };
+    }
+
+    if (isLegacyItem && (lib.kind === 'legacy_sample' || lib.kind === 'legacy_private')) {
+      const prefs = this.db.upsertLegacyItemPrefs(libId, cleanId, patch);
+      if (addedTags.length > 0) this.db.bumpQuickTagsUsage(auth.userId, addedTags);
+      return { ok: true, status: 200, is_legacy: true, prefs };
+    }
+
+    return { ok: false, status: 404, error: '图片不存在' };
+  }
+
+  batchUpdateItemTags(auth, { items = [], add_user_tags, remove_user_tags, add_blocked_tags, remove_blocked_tags } = {}, legacyChecker = null) {
+    if (auth.role === 'staff') {
+      return { ok: false, status: 403, error: '只读口令无法批量修改标签' };
+    }
+    const list = Array.isArray(items) ? items.slice(0, 200) : [];
+    if (list.length === 0) {
+      return { ok: false, status: 400, error: '请至少选择 1 张图片' };
+    }
+
+    const allowedEntries = [];
+    const errors = [];
+    let failed = 0;
+
+    for (const raw of list) {
+      const libId = String(raw?.library_id || '').trim();
+      const itemId = String(raw?.id || raw?.item_id || '').trim().toLowerCase();
+      if (!libId || !/^[0-9a-f]{16,64}$/.test(itemId)) {
+        failed++;
+        errors.push('无效的项目 ID');
+        continue;
+      }
+      if (!this.canUserEditItemTags(auth, libId)) {
+        failed++;
+        errors.push(`无权修改仓库 ${libId} 中的图片标签`);
+        continue;
+      }
+      this.ingestCatalogJsonIfPresent(libId);
+      const isLeg = typeof legacyChecker === 'function' ? Boolean(legacyChecker(libId, itemId)) : false;
+      allowedEntries.push({ library_id: libId, id: itemId, is_legacy: isLeg });
+    }
+
+    const patch = { add_user_tags, remove_user_tags, add_blocked_tags, remove_blocked_tags };
+    const txResults = allowedEntries.length > 0
+      ? this.db.batchUpdateItemTags(allowedEntries, patch)
+      : [];
+
+    let updated = 0;
+    const touchedLibs = new Set();
+    const touchedLegacy = [];
+    for (const r of txResults) {
+      if (r.ok) {
+        updated++;
+        if (r.is_legacy) touchedLegacy.push({ library_id: r.library_id, id: r.id });
+        else touchedLibs.add(r.library_id);
+      } else {
+        failed++;
+        errors.push(r.error || '更新失败');
+      }
+    }
+    for (const lid of touchedLibs) this.invalidateLibraryCatalog(lid);
+    if (updated > 0 && Array.isArray(add_user_tags) && add_user_tags.length > 0) {
+      this.db.bumpQuickTagsUsage(auth.userId, add_user_tags);
+    }
+
+    return {
+      ok: updated > 0 || failed === 0,
+      status: updated > 0 || failed === 0 ? 200 : 403,
+      updated,
+      failed,
+      touched_legacy: touchedLegacy,
+      error: errors[0] || '',
+    };
   }
 
   publicUser(u) {
