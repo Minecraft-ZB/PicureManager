@@ -71,14 +71,22 @@ def http_json(url: str, token: str, method: str = "GET", payload=None, timeout: 
         return json.loads(resp.read().decode("utf-8"))
 
 
+def rclone_base_cmd() -> list:
+    bind_addr = os.environ.get("PM_RCLONE_BIND", "0.0.0.0").strip()
+    cmd = ["rclone", "--drive-pacer-min-sleep", "200ms"]
+    if bind_addr:
+        cmd.extend(["--bind", bind_addr])
+    return cmd
+
+
 def rclone_stat(remote: str, key: str):
     """Returns dict {Size, Name, ...} if remote file exists, else None."""
     target = f"{remote.rstrip('/')}/{key}"
     proc = subprocess.run(
-        ["rclone", "lsjson", "--files-only", target],
+        rclone_base_cmd() + ["lsjson", "--files-only", "--retries", "3", target],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=90,
     )
     if proc.returncode != 0:
         return None
@@ -147,14 +155,29 @@ def make_bridge_handler(remote: str, bridge_token: str):
                 self.send_error(400, "Invalid key")
                 return
 
-            meta = rclone_stat(remote, key)
-            if not meta:
-                self.send_error(404, "Blob not found in Google Drive")
-                return
-            total_size = int(meta.get("Size", 0))
-            if total_size <= 0:
-                self.send_error(404, "Empty remote blob")
-                return
+            # Fast-path: if rclone FUSE mount exists and already sees this archived blob, serve directly via seek/read!
+            mount_root = os.environ.get("PM_GDRIVE_MOUNT_DIR", "/mnt/gdrive/qubaobao-blobs").strip()
+            mount_file = None
+            total_size = 0
+            if mount_root:
+                cand = Path(mount_root) / key
+                try:
+                    st_f = cand.stat()
+                    if st_f.st_size > 0:
+                        mount_file = cand
+                        total_size = int(st_f.st_size)
+                except OSError:
+                    mount_file = None
+
+            if mount_file is None:
+                meta = rclone_stat(remote, key)
+                if not meta:
+                    self.send_error(404, "Blob not found in Google Drive")
+                    return
+                total_size = int(meta.get("Size", 0))
+                if total_size <= 0:
+                    self.send_error(404, "Empty remote blob")
+                    return
 
             range_hdr = (self.headers.get("Range") or "").strip()
             start = 0
@@ -191,8 +214,27 @@ def make_bridge_handler(remote: str, bridge_token: str):
             if head_only:
                 return
 
+            if mount_file is not None:
+                try:
+                    with open(mount_file, "rb") as fp:
+                        fp.seek(start)
+                        rem = length
+                        while rem > 0:
+                            chunk = fp.read(min(256 * 1024, rem))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            rem -= len(chunk)
+                    self.wfile.flush()
+                    return
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+                except OSError:
+                    # Fall through to rclone cat if FUSE hit transient error before writing
+                    pass
+
             target = f"{remote.rstrip('/')}/{key}"
-            cmd = ["rclone", "cat", "--offset", str(start), "--count", str(length), target]
+            cmd = rclone_base_cmd() + ["cat", "--offset", str(start), "--count", str(length), target]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:
                 assert proc.stdout is not None
@@ -263,25 +305,19 @@ def run_archiver_once(server_url: str, cold_token: str, remote: str, worker_id: 
                     cold_key = it["cold_key"]
                     size_bytes = int(it.get("size_bytes", 0))
                     try:
-                        # Skip re-upload if already present with exact size in Google Drive!
-                        existing = rclone_stat(remote, cold_key)
-                        if existing and int(existing.get("Size", -1)) == size_bytes:
-                            print(f"[cold-archiver] already on gdrive ({cold_key}, {size_bytes}B), acking", flush=True)
-                        else:
-                            local_f = download_and_verify_from_gz(server_url, cold_token, it, stage_dir)
-                            target = f"{remote.rstrip('/')}/{cold_key}"
-                            up = subprocess.run(
-                                ["rclone", "copyto", str(local_f), target, "--retries", "3"],
-                                capture_output=True,
-                                text=True,
-                                timeout=1800,
-                            )
-                            local_f.unlink(missing_ok=True)
-                            if up.returncode != 0:
-                                raise RuntimeError(f"rclone copyto failed: {up.stderr.strip()[:200]}")
-                            verify = rclone_stat(remote, cold_key)
-                            if not verify or int(verify.get("Size", -1)) != size_bytes:
-                                raise RuntimeError("rclone remote size verify failed after upload")
+                        # Single rclone copyto call per blob (3x fewer Google Drive API calls!).
+                        # rclone copyto natively skips identical existing files AND verifies Drive MD5+Size before exit 0.
+                        local_f = download_and_verify_from_gz(server_url, cold_token, it, stage_dir)
+                        target = f"{remote.rstrip('/')}/{cold_key}"
+                        up = subprocess.run(
+                            rclone_base_cmd() + ["copyto", str(local_f), target, "--no-traverse", "--retries", "5"],
+                            capture_output=True,
+                            text=True,
+                            timeout=1800,
+                        )
+                        local_f.unlink(missing_ok=True)
+                        if up.returncode != 0:
+                            raise RuntimeError(f"rclone copyto failed: {up.stderr.strip()[:200]}")
 
                         ack = http_json(
                             f"{server_url.rstrip('/')}/api/cold/ack",
@@ -320,7 +356,7 @@ def run_archiver_once(server_url: str, cold_token: str, remote: str, worker_id: 
             sha = d.get("sha256", "")
             if SAFE_KEY_RE.match(key):
                 subprocess.run(
-                    ["rclone", "deletefile", f"{remote.rstrip('/')}/{key}"],
+                    rclone_base_cmd() + ["deletefile", f"{remote.rstrip('/')}/{key}"],
                     capture_output=True,
                     text=True,
                     timeout=30,
