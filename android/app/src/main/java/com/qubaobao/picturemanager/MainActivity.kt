@@ -22,7 +22,6 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -512,9 +511,8 @@ class MainActivity : AppCompatActivity() {
             setTextColor(Color.parseColor("#7DD3FC"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }
-        val presetChipRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val presetGridBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
         }
 
         fun formatAutoClearSec(sec: Int): String {
@@ -616,51 +614,70 @@ class MainActivity : AppCompatActivity() {
             val curSec = Prefs.getAutoClearSearchSeconds(this@MainActivity)
             autoClearTimeoutBox.visibility = if (enabled) View.VISIBLE else View.GONE
             autoClearValueBadge.text = "当前：${formatAutoClearSec(curSec)}"
-            presetChipRow.removeAllViews()
+            presetGridBox.removeAllViews()
 
+            val chipViews = mutableListOf<TextView>()
             for ((sec, label) in presets) {
                 val active = curSec == sec
-                val chip = TextView(this@MainActivity).apply {
+                chipViews.add(TextView(this@MainActivity).apply {
                     text = label
                     textSize = 12.5f
+                    gravity = Gravity.CENTER
+                    maxLines = 1
                     setTextColor(if (active) Color.WHITE else Color.parseColor("#CBD5E1"))
                     setTypeface(typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
-                    setPadding(dp(12), dp(7), dp(12), dp(7))
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
                     background = clickableBg(
                         if (active) Color.parseColor("#0284C7") else Color.parseColor("#1E293B"),
                         Color.parseColor("#0369A1"),
                         if (active) Color.parseColor("#7DD3FC") else Color.parseColor("#334155"),
-                        16
+                        14
                     )
                     setOnClickListener {
                         Prefs.setAutoClearSearchSeconds(this@MainActivity, sec)
                         renderAutoClearUi()
                         Toast.makeText(this@MainActivity, "已设置收起 $label 后自动清空", Toast.LENGTH_SHORT).show()
                     }
-                }
-                presetChipRow.addView(chip, LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { rightMargin = dp(7) })
+                })
             }
 
             val isCustomActive = curSec !in presetValues
-            val customChip = TextView(this@MainActivity).apply {
-                text = if (isCustomActive) "自定义(${curSec}秒)" else "自定义…"
+            chipViews.add(TextView(this@MainActivity).apply {
+                text = if (isCustomActive) "自定义 ${curSec}s" else "自定义"
                 textSize = 12.5f
+                gravity = Gravity.CENTER
+                maxLines = 1
                 setTextColor(if (isCustomActive) Color.WHITE else Color.parseColor("#7DD3FC"))
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
-                setPadding(dp(12), dp(7), dp(12), dp(7))
+                setPadding(dp(8), dp(8), dp(8), dp(8))
                 background = clickableBg(
                     if (isCustomActive) Color.parseColor("#0F766E") else Color.parseColor("#172554"),
                     Color.parseColor("#1D4ED8"),
                     if (isCustomActive) Color.parseColor("#5EEAD4") else Color.parseColor("#38BDF8"),
-                    16
+                    14
                 )
                 setOnClickListener { openCustomAutoClearDialog() }
+            })
+
+            // Clean 3x2 equal-width grid so every chip (including custom seconds) fits 100% with zero edge clipping
+            for (rowIdx in 0 until 2) {
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                for (colIdx in 0 until 3) {
+                    val idx = rowIdx * 3 + colIdx
+                    val v = chipViews[idx]
+                    row.addView(v, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        if (colIdx < 2) rightMargin = dp(8)
+                    })
+                }
+                presetGridBox.addView(row, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (rowIdx == 0) bottomMargin = dp(8)
+                })
             }
-            presetChipRow.addView(customChip, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-            ))
         }
 
         val (autoClearSwitchRow, _) = UiKit.createSwitchRow(
@@ -698,12 +715,7 @@ class MainActivity : AppCompatActivity() {
         durHdr.addView(autoClearValueBadge)
         autoClearTimeoutBox.addView(durHdr)
 
-        val presetScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(presetChipRow)
-        }
-        autoClearTimeoutBox.addView(presetScroll, LinearLayout.LayoutParams(
+        autoClearTimeoutBox.addView(presetGridBox, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         autoClearTimeoutBox.addView(TextView(this).apply {
