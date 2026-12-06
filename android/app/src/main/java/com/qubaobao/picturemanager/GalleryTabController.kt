@@ -1,21 +1,17 @@
 package com.qubaobao.picturemanager
 
 import android.content.Context
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.ImageDecoder
-import android.graphics.Matrix
 import android.graphics.Outline
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
-import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -24,8 +20,6 @@ import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.Button
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -33,7 +27,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import android.widget.VideoView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.GridLayoutManager
@@ -42,7 +35,6 @@ import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import java.util.Locale
 import java.util.concurrent.Executors
-import kotlin.math.abs
 
 class GalleryTabController(
     private val activity: AppCompatActivity,
@@ -88,11 +80,14 @@ class GalleryTabController(
     // Layer 3: Full-Screen Immersive Viewer
     private lateinit var viewerLayer: FrameLayout
     private lateinit var viewerPager: RecyclerView
+    private lateinit var viewerTopOverlay: LinearLayout
+    private lateinit var viewerBottomOverlay: LinearLayout
     private lateinit var viewerTitleTv: TextView
     private lateinit var viewerMetaTv: TextView
     private lateinit var viewerDeleteBtn: TextView
     private lateinit var viewerAdapter: ViewerPagerAdapter
     private val viewerSnapHelper = PagerSnapHelper()
+    private var viewerChromeVisible: Boolean = true
 
     // State
     private var libraries: List<LibraryInfo> = emptyList()
@@ -140,6 +135,61 @@ class GalleryTabController(
     private fun hideKeyboard(view: View) {
         val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
+    fun isViewerVisible(): Boolean = ::viewerLayer.isInitialized && viewerLayer.visibility == View.VISIBLE
+
+    fun clearSearchFocusAndHideKeyboard() {
+        if (::globalSearchInput.isInitialized) globalSearchInput.clearFocus()
+        if (::browserSearchInput.isInitialized) browserSearchInput.clearFocus()
+        val focusAnchor: View = when {
+            isViewerVisible() -> viewerLayer
+            ::browserLayer.isInitialized && browserLayer.visibility == View.VISIBLE -> browserLayer
+            ::albumsLayer.isInitialized -> albumsLayer
+            else -> rootView
+        }
+        focusAnchor.requestFocus()
+        hideKeyboard(focusAnchor)
+    }
+
+    fun pauseActiveVideo() {
+        if (!::viewerPager.isInitialized) return
+        for (i in 0 until viewerPager.childCount) {
+            val vh = viewerPager.getChildViewHolder(viewerPager.getChildAt(i)) as? ViewerPagerAdapter.VVH
+            vh?.video?.pausePlayback()
+        }
+    }
+
+    private fun stopAllVisibleVideos() {
+        if (!::viewerPager.isInitialized) return
+        for (i in 0 until viewerPager.childCount) {
+            val vh = viewerPager.getChildViewHolder(viewerPager.getChildAt(i)) as? ViewerPagerAdapter.VVH
+            vh?.video?.stopAndReset()
+        }
+    }
+
+    private fun pauseOtherVideos(activePos: Int) {
+        if (!::viewerPager.isInitialized) return
+        for (i in 0 until viewerPager.childCount) {
+            val child = viewerPager.getChildAt(i)
+            val vh = viewerPager.getChildViewHolder(child) as? ViewerPagerAdapter.VVH ?: continue
+            if (vh.bindingAdapterPosition != activePos) {
+                vh.video.pausePlayback()
+            }
+        }
+    }
+
+    private fun setBackgroundSearchFocusable(enabled: Boolean) {
+        if (::globalSearchInput.isInitialized) {
+            if (!enabled) globalSearchInput.clearFocus()
+            globalSearchInput.isFocusable = enabled
+            globalSearchInput.isFocusableInTouchMode = enabled
+        }
+        if (::browserSearchInput.isInitialized) {
+            if (!enabled) browserSearchInput.clearFocus()
+            browserSearchInput.isFocusable = enabled
+            browserSearchInput.isFocusableInTouchMode = enabled
+        }
     }
 
     private fun makePill(label: String, bgHex: String, textHex: String = "#FFFFFF", strokeHex: String? = null, onClick: () -> Unit): TextView {
@@ -242,6 +292,8 @@ class GalleryTabController(
         albumsLayer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0A0E14"))
+            isFocusable = true
+            isFocusableInTouchMode = true
         }
 
         // Top Header
@@ -601,6 +653,8 @@ class GalleryTabController(
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#0A0E14"))
             visibility = View.GONE
+            isFocusable = true
+            isFocusableInTouchMode = true
         }
 
         // Top Navigation Header
@@ -947,6 +1001,7 @@ class GalleryTabController(
 
         albumsLayer.visibility = View.GONE
         browserLayer.visibility = View.VISIBLE
+        clearSearchFocusAndHideKeyboard()
         loadPhotos(reset = true)
     }
 
@@ -966,14 +1021,15 @@ class GalleryTabController(
 
         albumsLayer.visibility = View.GONE
         browserLayer.visibility = View.VISIBLE
+        clearSearchFocusAndHideKeyboard()
         loadPhotos(reset = true)
     }
 
     private fun closeBrowser() {
-        hideKeyboard(browserSearchInput)
         exitMultiSelect()
         browserLayer.visibility = View.GONE
         albumsLayer.visibility = View.VISIBLE
+        clearSearchFocusAndHideKeyboard()
         refreshLibraries(silent = true)
     }
 
@@ -1247,6 +1303,8 @@ class GalleryTabController(
         viewerLayer = FrameLayout(activity).apply {
             setBackgroundColor(Color.BLACK)
             visibility = View.GONE
+            isFocusable = true
+            isFocusableInTouchMode = true
         }
 
         viewerAdapter = ViewerPagerAdapter()
@@ -1261,6 +1319,7 @@ class GalleryTabController(
                         val pos = if (snapView != null) lm.getPosition(snapView) else lm.findFirstVisibleItemPosition()
                         if (pos in photoItems.indices) {
                             viewerPosition = pos
+                            pauseOtherVideos(pos)
                             updateViewerOverlay()
                         }
                     }
@@ -1273,7 +1332,7 @@ class GalleryTabController(
         ))
 
         // Top Overlay Bar
-        val topOverlay = LinearLayout(activity).apply {
+        viewerTopOverlay = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.parseColor("#CC070B12"))
@@ -1295,15 +1354,15 @@ class GalleryTabController(
             ellipsize = TextUtils.TruncateAt.END
         }
         val infoBtn = makePill("ⓘ 详情", "#1E293B", "#93C5FD", "#334155") { showCurrentItemInfo() }
-        topOverlay.addView(closeBtn)
-        topOverlay.addView(viewerTitleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        topOverlay.addView(infoBtn)
-        viewerLayer.addView(topOverlay, FrameLayout.LayoutParams(
+        viewerTopOverlay.addView(closeBtn)
+        viewerTopOverlay.addView(viewerTitleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        viewerTopOverlay.addView(infoBtn)
+        viewerLayer.addView(viewerTopOverlay, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP
         ))
 
         // Bottom Action Bar
-        val bottomOverlay = LinearLayout(activity).apply {
+        viewerBottomOverlay = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#E60B1120"))
             setPadding(dp(12), dp(8), dp(12), dp(14))
@@ -1315,7 +1374,7 @@ class GalleryTabController(
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(4), 0, dp(4), dp(10))
         }
-        bottomOverlay.addView(viewerMetaTv)
+        viewerBottomOverlay.addView(viewerMetaTv)
 
         val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         val vCopy = makeActionChip("📋 复制", "#0284C7", "#0369A1") {
@@ -1351,15 +1410,40 @@ class GalleryTabController(
         actRow.addView(vMove, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
         actRow.addView(vWeChat, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
         actRow.addView(viewerDeleteBtn, LinearLayout.LayoutParams(0, dp(42), 0.95f))
-        bottomOverlay.addView(actRow)
+        viewerBottomOverlay.addView(actRow)
 
-        viewerLayer.addView(bottomOverlay, FrameLayout.LayoutParams(
+        viewerLayer.addView(viewerBottomOverlay, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM
         ))
 
         rootView.addView(viewerLayer, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
+    }
+
+    private fun applyViewerDismissProgress(progress: Float) {
+        val clamped = progress.coerceIn(0f, 1f)
+        val bgAlpha = ((1f - clamped * 0.85f) * 255f).toInt().coerceIn(25, 255)
+        viewerLayer.setBackgroundColor(Color.argb(bgAlpha, 0, 0, 0))
+        val chromeAlpha = if (viewerChromeVisible) (1f - clamped * 1.4f).coerceIn(0f, 1f) else 0f
+        viewerTopOverlay.alpha = chromeAlpha
+        viewerBottomOverlay.alpha = chromeAlpha
+    }
+
+    private fun toggleViewerChrome() {
+        viewerChromeVisible = !viewerChromeVisible
+        val targetAlpha = if (viewerChromeVisible) 1f else 0f
+        val targetVis = if (viewerChromeVisible) View.VISIBLE else View.GONE
+        if (viewerChromeVisible) {
+            viewerTopOverlay.visibility = View.VISIBLE
+            viewerBottomOverlay.visibility = View.VISIBLE
+        }
+        viewerTopOverlay.animate().alpha(targetAlpha).setDuration(160).withEndAction {
+            viewerTopOverlay.visibility = targetVis
+        }.start()
+        viewerBottomOverlay.animate().alpha(targetAlpha).setDuration(160).withEndAction {
+            viewerBottomOverlay.visibility = targetVis
+        }.start()
     }
 
     private fun currentViewerItem(): PictureItem? =
@@ -1369,15 +1453,32 @@ class GalleryTabController(
         if (pos !in photoItems.indices) return
         viewerPosition = pos
         viewerDeleteConfirmUntil = 0L
+        viewerChromeVisible = true
+        viewerLayer.setBackgroundColor(Color.BLACK)
+        viewerTopOverlay.visibility = View.VISIBLE
+        viewerBottomOverlay.visibility = View.VISIBLE
+        viewerTopOverlay.alpha = 1f
+        viewerBottomOverlay.alpha = 1f
+
+        // Lock background search EditTexts non-focusable so returning from other apps NEVER pops up IME!
+        setBackgroundSearchFocusable(false)
+        clearSearchFocusAndHideKeyboard()
+
         viewerAdapter.notifyDataSetChanged()
         viewerPager.scrollToPosition(pos)
         viewerLayer.visibility = View.VISIBLE
+        viewerLayer.requestFocus()
+        hideKeyboard(viewerLayer)
         onImmersiveChanged(true)
         updateViewerOverlay()
     }
 
     private fun closeViewer() {
+        stopAllVisibleVideos()
         viewerLayer.visibility = View.GONE
+        viewerLayer.setBackgroundColor(Color.BLACK)
+        setBackgroundSearchFocusable(true)
+        clearSearchFocusAndHideKeyboard()
         onImmersiveChanged(false)
     }
 
@@ -1393,7 +1494,12 @@ class GalleryTabController(
         val sizeStr = item.formatSize().let { if (it.isNotBlank()) " · $it" else "" }
         val libStr = item.libraryName.ifBlank { activeLibrary?.name ?: "图库" }
         val dirStr = item.folder.ifBlank { "未分类" }
-        viewerMetaTv.text = "图库：$libStr · 目录：$dirStr · ${item.ext.uppercase(Locale.US)}$sizeStr（双指缩放 / 双击放大 / 左右切图）"
+        val hintStr = if (item.mediaKind == "video") {
+            "进度条拖动 / 倍速 / 静音 / 下滑退出"
+        } else {
+            "双指缩放 / 双击放大 / 下滑退出 / 左右切图"
+        }
+        viewerMetaTv.text = "图库：$libStr · 目录：$dirStr · ${item.ext.uppercase(Locale.US)}$sizeStr（$hintStr）"
         viewerDeleteBtn.visibility = if (item.canDelete && item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
         viewerDeleteBtn.text = "🗑️ 删除"
         viewerDeleteBtn.background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), 0, 10)
@@ -1439,8 +1545,8 @@ class GalleryTabController(
     private inner class ViewerPagerAdapter : RecyclerView.Adapter<ViewerPagerAdapter.VVH>() {
         inner class VVH(
             val container: FrameLayout,
-            val img: PinchZoomImageView,
-            val video: VideoView,
+            val img: InteractivePhotoView,
+            val video: MediaVideoPlayerView,
             var animDrawable: Drawable? = null,
         ) : RecyclerView.ViewHolder(container)
 
@@ -1450,15 +1556,23 @@ class GalleryTabController(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
-                setBackgroundColor(Color.BLACK)
+                setBackgroundColor(Color.TRANSPARENT)
             }
-            val img = PinchZoomImageView(parent.context)
-            val video = VideoView(parent.context).apply { visibility = View.GONE }
+            val img = InteractivePhotoView(parent.context).apply {
+                onSwipeDownDismiss = { closeViewer() }
+                onDismissDragProgress = { p -> applyViewerDismissProgress(p) }
+                onSingleTap = { toggleViewerChrome() }
+            }
+            val video = MediaVideoPlayerView(parent.context, bottomControlsOffsetDp = 120).apply {
+                visibility = View.GONE
+                onSwipeDownDismiss = { closeViewer() }
+                onDismissDragProgress = { p -> applyViewerDismissProgress(p) }
+            }
             box.addView(img, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             ))
             box.addView(video, FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             ))
             return VVH(box, img, video)
         }
@@ -1471,7 +1585,7 @@ class GalleryTabController(
                 (holder.animDrawable as? AnimatedImageDrawable)?.stop()
             }
             holder.animDrawable = null
-            try { holder.video.stopPlayback() } catch (_: Exception) {}
+            holder.video.stopAndReset()
             holder.video.visibility = View.GONE
             holder.img.resetZoom()
         }
@@ -1483,6 +1597,7 @@ class GalleryTabController(
             val bindTag = "v_${item.id}_${item.libraryId}"
             holder.img.tag = bindTag
             holder.img.resetZoom()
+            holder.video.stopAndReset()
             holder.video.visibility = View.GONE
             holder.img.visibility = View.VISIBLE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -1494,21 +1609,17 @@ class GalleryTabController(
             ApiClient.getCachedBitmap("t_${item.id}")?.let { holder.img.setImageBitmap(it) }
 
             if (item.mediaKind == "video") {
+                holder.img.visibility = View.GONE
+                holder.video.visibility = View.VISIBLE
+                holder.video.showLoading("正在拉取原画视频...")
                 thumbPool.execute {
                     val file = ApiClient.ensureDiskFile(activity, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
-                    if (file != null) {
-                        mainHandler.post {
-                            if (holder.img.tag != bindTag) return@post
-                            holder.img.visibility = View.GONE
-                            holder.video.visibility = View.VISIBLE
-                            holder.video.setVideoURI(Uri.fromFile(file))
-                            holder.video.setOnPreparedListener { mp ->
-                                mp.isLooping = true
-                                holder.video.start()
-                            }
-                            holder.video.setOnClickListener {
-                                if (holder.video.isPlaying) holder.video.pause() else holder.video.start()
-                            }
+                    mainHandler.post {
+                        if (holder.img.tag != bindTag) return@post
+                        if (file != null) {
+                            holder.video.playLocalFile(file)
+                        } else {
+                            holder.video.showLoading("拉取视频失败，请检查网络")
                         }
                     }
                 }
@@ -1702,7 +1813,7 @@ class GalleryTabController(
         }
     }
 
-    // ==================== Equal-Rights Album Settings & Create Dialogs ====================
+    // ==================== Equal-Rights Album Settings & Create Dialogs (Dark SwitchCompat UI) ====================
 
     private fun showCreateLibraryDialog() {
         val url = Prefs.getServerUrl(activity)
@@ -1711,74 +1822,133 @@ class GalleryTabController(
             Toast.makeText(activity, "请先登录邮箱账号", Toast.LENGTH_SHORT).show()
             return
         }
-        val box = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
-        }
-        val nameEt = EditText(activity).apply {
-            hint = "输入图库名称（如：2026新款样品）"
-            isSingleLine = true
-            textSize = 14.5f
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        val useCb = CheckBox(activity).apply { text = "勾选为「使用仓库」（参与悬浮球搜图）"; isChecked = true; textSize = 13.5f }
-        val uploadCb = CheckBox(activity).apply { text = "勾选为「上传仓库」（接收手机同步原图）"; isChecked = true; textSize = 13.5f }
-        val shareCb = CheckBox(activity).apply { text = "允许分享给其他账号"; isChecked = true; textSize = 13.5f }
-        val aiCb = CheckBox(activity).apply { text = "新上传图片由 AI 自动分类打标"; isChecked = true; textSize = 13.5f }
-        box.addView(nameEt)
-        box.addView(useCb)
-        box.addView(uploadCb)
-        box.addView(shareCb)
-        box.addView(aiCb)
 
-        AlertDialog.Builder(activity)
-            .setTitle("➕ 新建独立图库")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("创建") { _, _ ->
-                val name = nameEt.text.toString().trim()
-                if (name.isEmpty()) {
-                    Toast.makeText(activity, "请输入图库名称", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
-                }
-                ioPool.execute {
-                    try {
-                        val updated = ApiClient.createLibrary(
-                            url, tok, name,
-                            enabled = useCb.isChecked,
-                            isUploadTarget = uploadCb.isChecked,
-                            shareable = shareCb.isChecked,
-                            aiAutoClassify = aiCb.isChecked,
-                        )
-                        mainHandler.post {
-                            libraries = updated
-                            renderAlbumsSummary()
-                            albumAdapter.notifyDataSetChanged()
-                            albumsEmptyText.visibility = View.GONE
-                            onDataMutated()
-                            Toast.makeText(activity, "✅ 已新建图库「$name」", Toast.LENGTH_SHORT).show()
-                        }
-                    } catch (e: Exception) {
-                        mainHandler.post { Toast.makeText(activity, "创建失败：${e.message}", Toast.LENGTH_LONG).show() }
+        var useEnabled = true
+        var uploadEnabled = true
+        var shareEnabled = true
+        var aiEnabled = true
+
+        val modal = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, Color.parseColor("#0F1623"), Color.parseColor("#263348"), 18)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        modal.addView(TextView(activity).apply {
+            text = "➕ 新建独立图库"
+            textSize = 17f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        val nameEt = UiKit.createDarkInput(activity, "输入图库名称（如：2026新款样品）")
+        modal.addView(nameEt, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
+            setPadding(dp(12), dp(4), dp(12), dp(4))
+        }
+        val (r1, _) = UiKit.createSwitchRow(activity, "🔍 用作搜图仓库", "参与悬浮球与全局搜图", true, Color.parseColor("#10B981")) { useEnabled = it }
+        val (r2, _) = UiKit.createSwitchRow(activity, "📤 用作上传目标", "接收手机无损同步的原图", true, Color.parseColor("#0EA5E9")) { uploadEnabled = it }
+        val (r3, _) = UiKit.createSwitchRow(activity, "🔓 允许分享给其他账号", "可按账号分享只读或编辑权限", true, Color.parseColor("#8B5CF6")) { shareEnabled = it }
+        val (r4, _) = UiKit.createSwitchRow(activity, "🤖 AI 自动分类打标", "新上传图片自动进入 AI 分类队列", true, Color.parseColor("#14B8A6")) { aiEnabled = it }
+        card.addView(r1)
+        card.addView(UiKit.createHairlineDivider(activity))
+        card.addView(r2)
+        card.addView(UiKit.createHairlineDivider(activity))
+        card.addView(r3)
+        card.addView(UiKit.createHairlineDivider(activity))
+        card.addView(r4)
+        modal.addView(card, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) })
+
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(activity, "取消", "#1E293B", "#334155", "#475569", "#CBD5E1", 12) {
+            dlgRef?.dismiss()
+        }
+        val createBtn = UiKit.createButton(activity, "立即创建", "#0284C7", "#0369A1", "#38BDF8", "#FFFFFF", 12) {
+            val name = nameEt.text.toString().trim()
+            if (name.isEmpty()) {
+                Toast.makeText(activity, "请输入图库名称", Toast.LENGTH_SHORT).show()
+                return@createButton
+            }
+            dlgRef?.dismiss()
+            ioPool.execute {
+                try {
+                    val updated = ApiClient.createLibrary(
+                        url, tok, name,
+                        enabled = useEnabled,
+                        isUploadTarget = uploadEnabled,
+                        shareable = shareEnabled,
+                        aiAutoClassify = aiEnabled,
+                    )
+                    mainHandler.post {
+                        libraries = updated
+                        renderAlbumsSummary()
+                        albumAdapter.notifyDataSetChanged()
+                        albumsEmptyText.visibility = View.GONE
+                        onDataMutated()
+                        Toast.makeText(activity, "✅ 已新建图库「$name」", Toast.LENGTH_SHORT).show()
                     }
+                } catch (e: Exception) {
+                    mainHandler.post { Toast.makeText(activity, "创建失败：${e.message}", Toast.LENGTH_LONG).show() }
                 }
             }
-            .show()
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(10) })
+        btnRow.addView(createBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+        modal.addView(btnRow)
+
+        dlgRef = UiKit.showDarkCardDialog(activity, modal)
     }
 
     private fun showAlbumSettingsDialog(initialLib: LibraryInfo) {
         val url = Prefs.getServerUrl(activity)
         val tok = Prefs.getApiToken(activity)
-        val rootBox = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(10), dp(18), dp(6))
-        }
-        val dlg = AlertDialog.Builder(activity)
-            .setTitle("⚙ ${initialLib.name}")
-            .setView(rootBox)
-            .setPositiveButton("完成", null)
-            .create()
 
+        val modal = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, Color.parseColor("#0F1623"), Color.parseColor("#263348"), 18)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        val hdrRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        val titleTv = TextView(activity).apply {
+            text = "⚙ ${initialLib.name}"
+            textSize = 17f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val closeX = TextView(activity).apply {
+            text = "✕"
+            textSize = 15f
+            setTextColor(Color.parseColor("#94A3B8"))
+            gravity = Gravity.CENTER
+            background = UiKit.clickableBg(activity, Color.parseColor("#1E293B"), Color.parseColor("#334155"), 0, 16)
+        }
+        hdrRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        hdrRow.addView(closeX, LinearLayout.LayoutParams(dp(32), dp(32)))
+        modal.addView(hdrRow)
+
+        val rootBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        modal.addView(rootBox)
+
+        val doneBtn = UiKit.createButton(activity, "完成", "#1E293B", "#334155", "#475569", "#F8FAFC", 12) {}
+        modal.addView(doneBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        ).apply { topMargin = dp(10) })
+
+        var dlgRef: AlertDialog? = null
         var renderRef: ((LibraryInfo) -> Unit)? = null
 
         fun applyLibsAndRefresh(updated: List<LibraryInfo>, libId: String) {
@@ -1792,38 +1962,12 @@ class GalleryTabController(
                     activeLibrary = fresh
                     browserTitle.text = fresh.name
                 }
-                dlg.setTitle("⚙ ${fresh.name}")
+                titleTv.text = "⚙ ${fresh.name}"
                 renderRef?.invoke(fresh)
             } else {
-                dlg.dismiss()
+                dlgRef?.dismiss()
                 if (activeLibrary?.id == libId) closeBrowser()
             }
-        }
-
-        fun makeSettingRow(label: String, subtitle: String, checked: Boolean, onToggle: (Boolean) -> Unit): LinearLayout {
-            val row = LinearLayout(activity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(4), dp(8), dp(4), dp(8))
-            }
-            val col = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-            col.addView(TextView(activity).apply {
-                text = label
-                textSize = 14f
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-            })
-            col.addView(TextView(activity).apply {
-                text = subtitle
-                textSize = 11.5f
-                setTextColor(Color.parseColor("#64748B"))
-            })
-            val cb = CheckBox(activity).apply {
-                isChecked = checked
-                setOnClickListener { onToggle(isChecked) }
-            }
-            row.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(cb)
-            return row
         }
 
         fun renderSettings(lib: LibraryInfo) {
@@ -1831,69 +1975,97 @@ class GalleryTabController(
             rootBox.addView(TextView(activity).apply {
                 val roleNote = if (lib.isOwner) "自有图库 · ${lib.itemCount} 项" else "共享自 ${lib.ownerEmail}（${if (lib.permission == "write") "可编辑" else "只读"}）· ${lib.itemCount} 项"
                 text = roleNote
-                textSize = 12.5f
-                setTextColor(Color.parseColor("#64748B"))
-                setPadding(dp(4), 0, dp(4), dp(6))
+                textSize = 12f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(dp(2), 0, dp(2), dp(10))
             })
 
+            val switchesCard = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = UiKit.roundedBg(activity, Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+            }
+
+            fun addSwitchSetting(label: String, subtitle: String, checked: Boolean, accentHex: String, onToggle: (Boolean) -> Unit) {
+                if (switchesCard.childCount > 0) {
+                    switchesCard.addView(UiKit.createHairlineDivider(activity))
+                }
+                val (row, _) = UiKit.createSwitchRow(activity, label, subtitle, checked, Color.parseColor(accentHex), onToggle)
+                switchesCard.addView(row)
+            }
+
             // 1. Use (Search) Toggle
-            rootBox.addView(makeSettingRow("🔍 用作搜图仓库", "勾选后悬浮球与全局搜索会包含该图库", lib.enabled) { nextVal ->
+            addSwitchSetting("🔍 用作搜图仓库", "开启后悬浮球与全局搜索会包含该图库", lib.enabled, "#10B981") { nextVal ->
                 ioPool.execute {
                     try {
                         val updated = ApiClient.updateLibrary(url, tok, lib.id, enabled = nextVal)
                         mainHandler.post { applyLibsAndRefresh(updated, lib.id) }
                     } catch (e: Exception) {
-                        mainHandler.post { Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show() }
+                        mainHandler.post {
+                            Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show()
+                            renderRef?.invoke(lib)
+                        }
                     }
                 }
-            })
+            }
 
             // 2. Upload Target Toggle (EQUAL RIGHTS on ALL writable libraries, including legacy!)
             if (lib.canUpload) {
-                rootBox.addView(makeSettingRow("📤 用作上传目标", "勾选后本地无损同步将写入该图库（支持多选）", lib.isUploadTarget) { nextVal ->
+                addSwitchSetting("📤 用作上传目标", "开启后本地无损同步将写入该图库（支持多选）", lib.isUploadTarget, "#0EA5E9") { nextVal ->
                     ioPool.execute {
                         try {
                             val updated = ApiClient.updateLibrary(url, tok, lib.id, isUploadTarget = nextVal)
                             mainHandler.post { applyLibsAndRefresh(updated, lib.id) }
                         } catch (e: Exception) {
-                            mainHandler.post { Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show() }
+                            mainHandler.post {
+                                Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show()
+                                renderRef?.invoke(lib)
+                            }
                         }
                     }
-                })
+                }
             }
 
             // 3. AI Auto-Classify Toggle (EQUAL RIGHTS on ALL writable libraries!)
             if (lib.isOwner || lib.permission == "write") {
-                rootBox.addView(makeSettingRow("🤖 AI 自动分类打标", "新上传到此图库的图片自动进入 AI 分类队列", lib.aiAutoClassify) { nextVal ->
+                addSwitchSetting("🤖 AI 自动分类打标", "新上传到此图库的图片自动进入 AI 分类队列", lib.aiAutoClassify, "#14B8A6") { nextVal ->
                     ioPool.execute {
                         try {
                             val updated = ApiClient.updateLibrary(url, tok, lib.id, aiAutoClassify = nextVal)
                             mainHandler.post { applyLibsAndRefresh(updated, lib.id) }
                         } catch (e: Exception) {
-                            mainHandler.post { Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show() }
+                            mainHandler.post {
+                                Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show()
+                                renderRef?.invoke(lib)
+                            }
                         }
                     }
-                })
+                }
             }
 
             // 4. Shareable Toggle (owner, default ON for ALL libraries!)
             if (lib.isOwner) {
-                rootBox.addView(makeSettingRow("🔓 允许分享给其他账号", "关闭后会立即暂停所有已分享成员的访问", lib.shareable) { nextVal ->
+                addSwitchSetting("🔓 允许分享给其他账号", "关闭后会立即暂停所有已分享成员的访问", lib.shareable, "#8B5CF6") { nextVal ->
                     ioPool.execute {
                         try {
                             val updated = ApiClient.updateLibrary(url, tok, lib.id, shareable = nextVal)
                             mainHandler.post { applyLibsAndRefresh(updated, lib.id) }
                         } catch (e: Exception) {
-                            mainHandler.post { Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show() }
+                            mainHandler.post {
+                                Toast.makeText(activity, "设置失败：${e.message}", Toast.LENGTH_LONG).show()
+                                renderRef?.invoke(lib)
+                            }
                         }
                     }
-                })
+                }
             }
+
+            rootBox.addView(switchesCard)
 
             // Action Buttons Row (Share / Rename / Delete or Leave)
             val btnRow = LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(10), 0, dp(4))
+                setPadding(0, dp(12), 0, 0)
             }
             if (lib.isOwner && lib.shareable) {
                 btnRow.addView(
@@ -1965,32 +2137,56 @@ class GalleryTabController(
 
         renderRef = ::renderSettings
         renderSettings(initialLib)
-        dlg.show()
+        val dlg = UiKit.showDarkCardDialog(activity, modal)
+        dlgRef = dlg
+        closeX.setOnClickListener { dlg.dismiss() }
+        doneBtn.setOnClickListener { dlg.dismiss() }
     }
 
     private fun showShareDialog(url: String, tok: String, lib: LibraryInfo, onUpdated: (List<LibraryInfo>) -> Unit) {
-        val box = LinearLayout(activity).apply {
+        var allowWrite = false
+
+        val modal = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(4))
+            background = UiKit.roundedBg(activity, Color.parseColor("#0F1623"), Color.parseColor("#263348"), 18)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
         }
-        val emailEt = EditText(activity).apply {
-            hint = "输入对方已注册的邮箱地址"
-            isSingleLine = true
-            textSize = 14f
+        modal.addView(TextView(activity).apply {
+            text = "🔗 分享「${lib.name}」"
+            textSize = 17f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        val emailEt = UiKit.createDarkInput(activity, "输入对方已注册的邮箱地址")
+        modal.addView(emailEt, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
+            setPadding(dp(12), dp(2), dp(12), dp(2))
         }
-        val writeCb = CheckBox(activity).apply {
-            text = "允许对方上传、复制/迁移与删除图片（不勾选则只读）"
-            textSize = 13f
-        }
-        box.addView(emailEt)
-        box.addView(writeCb)
+        val (writeRow, _) = UiKit.createSwitchRow(
+            activity,
+            "允许对方上传、迁移与删除",
+            "开启后对方具备编辑权限；关闭则为只读浏览",
+            false,
+            Color.parseColor("#8B5CF6"),
+        ) { allowWrite = it }
+        card.addView(writeRow)
+        modal.addView(card, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
 
         if (lib.shares.isNotEmpty()) {
-            box.addView(TextView(activity).apply {
+            modal.addView(TextView(activity).apply {
                 text = "已分享成员（点击可撤销）："
                 textSize = 12f
-                setTextColor(Color.parseColor("#64748B"))
-                setPadding(0, dp(10), 0, dp(4))
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(dp(2), dp(4), 0, dp(6))
             })
             for (s in lib.shares) {
                 val chip = TextView(activity).apply {
@@ -2013,140 +2209,50 @@ class GalleryTabController(
                         }
                     }
                 }
-                box.addView(chip, LinearLayout.LayoutParams(
+                modal.addView(chip, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(6) })
             }
         }
 
-        AlertDialog.Builder(activity)
-            .setTitle("🔗 分享「${lib.name}」")
-            .setView(box)
-            .setNegativeButton("关闭", null)
-            .setPositiveButton("立即分享") { _, _ ->
-                val targetEmail = emailEt.text.toString().trim()
-                if (targetEmail.isEmpty()) return@setPositiveButton
-                val perm = if (writeCb.isChecked) "write" else "read"
-                ioPool.execute {
-                    try {
-                        val updated = ApiClient.shareLibrary(url, tok, lib.id, targetEmail, perm)
-                        mainHandler.post {
-                            Toast.makeText(activity, "✅ 已分享给 $targetEmail", Toast.LENGTH_SHORT).show()
-                            onUpdated(updated)
-                        }
-                    } catch (e: Exception) {
-                        mainHandler.post { Toast.makeText(activity, "分享失败：${e.message}", Toast.LENGTH_LONG).show() }
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(6), 0, 0)
+        }
+        val closeBtn = UiKit.createButton(activity, "关闭", "#1E293B", "#334155", "#475569", "#CBD5E1", 12) {
+            dlgRef?.dismiss()
+        }
+        val shareBtn = UiKit.createButton(activity, "立即分享", "#7C3AED", "#6D28D9", "#A78BFA", "#FFFFFF", 12) {
+            val targetEmail = emailEt.text.toString().trim()
+            if (targetEmail.isEmpty()) {
+                Toast.makeText(activity, "请输入对方邮箱地址", Toast.LENGTH_SHORT).show()
+                return@createButton
+            }
+            val perm = if (allowWrite) "write" else "read"
+            dlgRef?.dismiss()
+            ioPool.execute {
+                try {
+                    val updated = ApiClient.shareLibrary(url, tok, lib.id, targetEmail, perm)
+                    mainHandler.post {
+                        Toast.makeText(activity, "✅ 已分享给 $targetEmail", Toast.LENGTH_SHORT).show()
+                        onUpdated(updated)
                     }
+                } catch (e: Exception) {
+                    mainHandler.post { Toast.makeText(activity, "分享失败：${e.message}", Toast.LENGTH_LONG).show() }
                 }
             }
-            .show()
+        }
+        btnRow.addView(closeBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(10) })
+        btnRow.addView(shareBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+        modal.addView(btnRow)
+
+        dlgRef = UiKit.showDarkCardDialog(activity, modal)
     }
 
     fun destroy() {
+        stopAllVisibleVideos()
         ioPool.shutdownNow()
         thumbPool.shutdownNow()
-    }
-
-    /**
-     * Smooth pinch-to-zoom + double-tap 2.4x zoom ImageView for Full-Screen Gallery Viewer.
-     * Yields horizontal swipe back to RecyclerView pager cleanly whenever scale <= 1.02f.
-     */
-    private class PinchZoomImageView(ctx: Context) : androidx.appcompat.widget.AppCompatImageView(ctx) {
-        private val imgMatrix = Matrix()
-        private var curScale = 1f
-        private var lastX = 0f
-        private var lastY = 0f
-        private var dragging = false
-        private val scaleDetector: ScaleGestureDetector
-        private val gestureDetector: GestureDetector
-
-        init {
-            scaleType = ScaleType.FIT_CENTER
-            scaleDetector = ScaleGestureDetector(ctx, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                override fun onScale(d: ScaleGestureDetector): Boolean {
-                    val prev = curScale
-                    curScale = (curScale * d.scaleFactor).coerceIn(1f, 4.5f)
-                    if (curScale <= 1.02f) {
-                        resetZoom()
-                    } else {
-                        if (scaleType != ScaleType.MATRIX) initBaseMatrix()
-                        val factor = curScale / prev
-                        imgMatrix.postScale(factor, factor, d.focusX, d.focusY)
-                        imageMatrix = imgMatrix
-                    }
-                    return true
-                }
-            })
-            gestureDetector = GestureDetector(ctx, object : GestureDetector.SimpleOnGestureListener() {
-                override fun onDoubleTap(e: MotionEvent): Boolean {
-                    if (curScale > 1.2f) {
-                        resetZoom()
-                    } else {
-                        initBaseMatrix()
-                        curScale = 2.4f
-                        imgMatrix.postScale(curScale, curScale, e.x, e.y)
-                        imageMatrix = imgMatrix
-                    }
-                    return true
-                }
-            })
-        }
-
-        private fun initBaseMatrix() {
-            val d = drawable ?: return
-            val vw = width.toFloat()
-            val vh = height.toFloat()
-            val dw = d.intrinsicWidth.toFloat()
-            val dh = d.intrinsicHeight.toFloat()
-            if (vw <= 0f || vh <= 0f || dw <= 0f || dh <= 0f) return
-            val scale = minOf(vw / dw, vh / dh)
-            val dx = (vw - dw * scale) / 2f
-            val dy = (vh - dh * scale) / 2f
-            imgMatrix.reset()
-            imgMatrix.postScale(scale, scale)
-            imgMatrix.postTranslate(dx, dy)
-            scaleType = ScaleType.MATRIX
-            imageMatrix = imgMatrix
-        }
-
-        fun resetZoom() {
-            curScale = 1f
-            imgMatrix.reset()
-            scaleType = ScaleType.FIT_CENTER
-            parent?.requestDisallowInterceptTouchEvent(false)
-        }
-
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            gestureDetector.onTouchEvent(event)
-            scaleDetector.onTouchEvent(event)
-            val zoomed = curScale > 1.02f || event.pointerCount >= 2
-            parent?.requestDisallowInterceptTouchEvent(zoomed)
-
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    lastX = event.x
-                    lastY = event.y
-                    dragging = zoomed
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (curScale > 1.02f && !scaleDetector.isInProgress && event.pointerCount == 1) {
-                        val dx = event.x - lastX
-                        val dy = event.y - lastY
-                        if (dragging && (abs(dx) > 0.5f || abs(dy) > 0.5f)) {
-                            imgMatrix.postTranslate(dx, dy)
-                            imageMatrix = imgMatrix
-                        }
-                        lastX = event.x
-                        lastY = event.y
-                        dragging = true
-                    }
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    dragging = false
-                    if (curScale <= 1.02f) parent?.requestDisallowInterceptTouchEvent(false)
-                }
-            }
-            return true
-        }
     }
 }

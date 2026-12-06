@@ -14,8 +14,14 @@ object Prefs {
     private const val KEY_SYNC_FOLDERS = "sync_whitelist_folders"
     private const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
     private const val KEY_WIFI_ONLY_SYNC = "wifi_only_sync"
+    private const val KEY_SYNC_IMAGES = "sync_images_enabled"
+    private const val KEY_SYNC_GIF = "sync_gif_enabled"
+    private const val KEY_SYNC_VIDEO = "sync_video_enabled"
+    private const val KEY_SYNC_IMAGE_FORMATS = "sync_image_formats"
     private const val KEY_GALLERY_GRID_COLS = "gallery_grid_cols"
     private const val SYNC_CACHE_PREFS = "qubaobao_sync_cache"
+
+    val ALL_IMAGE_FORMATS: List<String> = listOf("jpg", "png", "webp", "heic", "bmp", "avif")
 
     fun getServerUrl(ctx: Context): String {
         val raw = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
@@ -138,6 +144,41 @@ object Prefs {
             .edit()
             .putBoolean(KEY_WIFI_ONLY_SYNC, wifiOnly)
             .apply()
+    }
+
+    fun isSyncImagesEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_SYNC_IMAGES, true)
+
+    fun setSyncImagesEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SYNC_IMAGES, enabled).apply()
+    }
+
+    fun isSyncGifEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_SYNC_GIF, true)
+
+    fun setSyncGifEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SYNC_GIF, enabled).apply()
+    }
+
+    fun isSyncVideoEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_SYNC_VIDEO, true)
+
+    fun setSyncVideoEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_SYNC_VIDEO, enabled).apply()
+    }
+
+    fun getSyncImageFormats(ctx: Context): LinkedHashSet<String> {
+        val sp = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        if (!sp.contains(KEY_SYNC_IMAGE_FORMATS)) {
+            return LinkedHashSet(ALL_IMAGE_FORMATS)
+        }
+        val raw = sp.getStringSet(KEY_SYNC_IMAGE_FORMATS, emptySet()).orEmpty()
+        return LinkedHashSet(raw.map { it.lowercase() }.filter { it in ALL_IMAGE_FORMATS })
+    }
+
+    fun setSyncImageFormats(ctx: Context, formats: Collection<String>) {
+        val clean = formats.map { it.lowercase() }.filter { it in ALL_IMAGE_FORMATS }.toSet()
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putStringSet(KEY_SYNC_IMAGE_FORMATS, clean).apply()
     }
 
     fun getGalleryGridColumns(ctx: Context): Int {

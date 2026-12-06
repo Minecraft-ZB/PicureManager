@@ -19,6 +19,7 @@ import android.util.Size
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -33,11 +34,13 @@ data class LocalFolderSummary(
 
     fun badgeText(): String {
         val parts = mutableListOf<String>()
-        if (imageCount > 0) parts.add("${imageCount}图")
-        if (gifCount > 0) parts.add("${gifCount}动图")
-        if (videoCount > 0) parts.add("${videoCount}视频")
-        return parts.joinToString(" / ").ifBlank { "0项" }
+        if (imageCount > 0) parts.add("🖼️ ${imageCount}图")
+        if (gifCount > 0) parts.add("🎞️ ${gifCount}GIF")
+        if (videoCount > 0) parts.add("🎬 ${videoCount}视频")
+        return parts.joinToString(" · ").ifBlank { "0项" }
     }
+
+    fun formatSize(): String = LocalSyncManager.formatBytes(totalBytes)
 }
 
 data class SyncProgress(
@@ -46,7 +49,26 @@ data class SyncProgress(
     val uploadedCount: Int = 0,
     val skippedCount: Int = 0,
     val failedCount: Int = 0,
-)
+    val phase: String = "idle", // idle | scanning | checking | uploading | done | cancelled | error
+    val targetLibName: String = "",
+    val currentFileName: String = "",
+    val totalFiles: Int = 0,
+    val completedFiles: Int = 0,
+    val totalBytes: Long = 0L,
+    val uploadedBytes: Long = 0L,
+    val speedBytesPerSec: Long = 0L,
+    val etaSeconds: Long = 0L,
+) {
+    val pendingFiles: Int get() = (totalFiles - completedFiles).coerceAtLeast(0)
+    val remainingBytes: Long get() = (totalBytes - uploadedBytes).coerceAtLeast(0L)
+    val percent: Int
+        get() = when {
+            !running && phase == "done" -> 100
+            totalBytes > 0L -> ((uploadedBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+            totalFiles > 0 -> ((completedFiles * 100) / totalFiles).coerceIn(0, 100)
+            else -> 0
+        }
+}
 
 private data class LocalMediaEntry(
     val contentUri: Uri,
@@ -77,6 +99,7 @@ object LocalSyncManager {
 
     private val syncExecutor = Executors.newSingleThreadExecutor()
     private val isSyncing = AtomicBoolean(false)
+    private val cancelRequested = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
@@ -85,6 +108,64 @@ object LocalSyncManager {
 
     @Volatile
     var progressListener: ((SyncProgress) -> Unit)? = null
+
+    fun formatBytes(bytes: Long): String {
+        if (bytes <= 0L) return "0B"
+        return when {
+            bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2fGB", bytes / 1073741824.0)
+            bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1fMB", bytes / 1048576.0)
+            bytes >= 1024L -> "${bytes / 1024L}KB"
+            else -> "${bytes}B"
+        }
+    }
+
+    fun formatSpeed(bytesPerSec: Long): String {
+        if (bytesPerSec <= 0L) return "计算中..."
+        return when {
+            bytesPerSec >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / 1048576.0)
+            bytesPerSec >= 1024L -> "${bytesPerSec / 1024L} KB/s"
+            else -> "${bytesPerSec} B/s"
+        }
+    }
+
+    fun cancelSync() {
+        if (isSyncing.get()) {
+            cancelRequested.set(true)
+        }
+    }
+
+    private fun resolveNormalizedImageExt(filename: String, mimeType: String): String {
+        val lowerName = filename.lowercase(Locale.US)
+        val rawExt = lowerName.substringAfterLast('.', "")
+        val mime = mimeType.lowercase(Locale.US).substringBefore(';').trim()
+        return when {
+            rawExt == "jpg" || rawExt == "jpeg" || mime == "image/jpeg" || mime == "image/jpg" -> "jpg"
+            rawExt == "png" || mime == "image/png" -> "png"
+            rawExt == "webp" || mime == "image/webp" -> "webp"
+            rawExt == "heic" || rawExt == "heif" || mime == "image/heic" || mime == "image/heif" -> "heic"
+            rawExt == "bmp" || mime == "image/bmp" -> "bmp"
+            rawExt == "avif" || mime == "image/avif" -> "avif"
+            rawExt == "gif" || mime == "image/gif" -> "gif"
+            else -> rawExt
+        }
+    }
+
+    private fun matchesUserFormatFilter(
+        allowImages: Boolean,
+        allowGif: Boolean,
+        allowVideo: Boolean,
+        allowedImgExts: Set<String>,
+        filename: String,
+        mimeType: String,
+        isVideo: Boolean,
+    ): Boolean {
+        if (isVideo) return allowVideo
+        val ext = resolveNormalizedImageExt(filename, mimeType)
+        if (ext == "gif") return allowGif
+        if (!allowImages) return false
+        if (allowedImgExts.isEmpty()) return false
+        return ext in allowedImgExts
+    }
 
     private var imgObserver: ContentObserver? = null
     private var vidObserver: ContentObserver? = null
@@ -188,9 +269,15 @@ object LocalSyncManager {
 
     private fun queryWhitelistedEntries(ctx: Context, whitelist: Set<String>): List<LocalMediaEntry> {
         if (whitelist.isEmpty() || !hasMediaPermissions(ctx)) return emptyList()
+        val allowImages = Prefs.isSyncImagesEnabled(ctx)
+        val allowGif = Prefs.isSyncGifEnabled(ctx)
+        val allowVideo = Prefs.isSyncVideoEnabled(ctx)
+        val allowedImgExts = Prefs.getSyncImageFormats(ctx)
         val out = mutableListOf<LocalMediaEntry>()
 
         fun queryOne(collection: Uri, isVideo: Boolean) {
+            if (isVideo && !allowVideo) return
+            if (!isVideo && !allowImages && !allowGif) return
             val proj = mutableListOf(
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
@@ -236,6 +323,9 @@ object LocalSyncManager {
                         val uri = ContentUris.withAppendedId(collection, rowId)
                         val name = if (nCol >= 0) c.getString(nCol).orEmpty().ifBlank { "media_$rowId" } else "media_$rowId"
                         val mime = if (mCol >= 0) c.getString(mCol).orEmpty() else ""
+                        if (!matchesUserFormatFilter(allowImages, allowGif, allowVideo, allowedImgExts, name, mime, isVideo)) {
+                            continue
+                        }
                         val dmSec = if (dmCol >= 0) c.getLong(dmCol) else 0L
                         val dtMs = if (dtCol >= 0) c.getLong(dtCol) else dmSec * 1000L
                         val w = if (wCol >= 0) c.getInt(wCol) else 0
@@ -347,20 +437,25 @@ object LocalSyncManager {
             return
         }
         if (!isSyncing.compareAndSet(false, true)) return
+        cancelRequested.set(false)
 
         syncExecutor.execute {
             var uploaded = 0
             var skipped = 0
             var failed = 0
+            var totalBytes = 0L
+            var uploadedBytes = 0L
+            var targetLibName = ""
             try {
                 val url = Prefs.getServerUrl(appCtx)
                 val tok = Prefs.getApiToken(appCtx)
-                emit(SyncProgress(true, "正在连接目标上传仓库..."))
+                emit(SyncProgress(true, "正在连接目标上传图库...", phase = "scanning"))
                 val targetCheck = ApiClient.checkSyncHashes(url, tok, emptyList())
                 val targetLibIds = targetCheck.libraryIds
                 val targetLibKey = targetLibIds.sorted().joinToString(",")
-                val targetLibName = targetCheck.libraryName.ifBlank { "${targetLibIds.size}个仓库" }
-                emit(SyncProgress(true, "正在扫描 ${whitelist.size} 个目录 →「$targetLibName」..."))
+                targetLibName = targetCheck.libraryName.ifBlank { "${targetLibIds.size}个图库" }
+                emit(SyncProgress(true, "正在扫描 ${whitelist.size} 个目录 →「$targetLibName」...", phase = "scanning", targetLibName = targetLibName))
+
                 val entries = queryWhitelistedEntries(appCtx, whitelist)
                 val candidates = mutableListOf<LocalMediaEntry>()
                 for (e in entries) {
@@ -372,23 +467,111 @@ object LocalSyncManager {
                     }
                 }
                 if (candidates.isEmpty()) {
-                    emit(SyncProgress(false, "✅「$targetLibName」已全部同步（跳过 $skipped 项已传原文件）", 0, skipped, 0))
+                    emit(
+                        SyncProgress(
+                            running = false,
+                            message = "✅「$targetLibName」已全部同步（跳过 $skipped 项已传原文件）",
+                            uploadedCount = 0,
+                            skippedCount = skipped,
+                            failedCount = 0,
+                            phase = "done",
+                            targetLibName = targetLibName,
+                        )
+                    )
                     return@execute
+                }
+
+                totalBytes = candidates.sumOf { it.sizeBytes }
+                val totalCount = candidates.size
+                var completed = 0
+                val batchStartMs = System.currentTimeMillis()
+                var netBytesSent = 0L
+                var smoothSpeed = 0L
+                var lastEmitMs = 0L
+
+                fun emitLive(phase: String, curFile: String, force: Boolean = false) {
+                    val now = System.currentTimeMillis()
+                    if (!force && now - lastEmitMs < 250L) return
+                    lastEmitMs = now
+                    val elapsedSec = ((now - batchStartMs) / 1000.0).coerceAtLeast(0.2)
+                    val avgSpeed = if (netBytesSent > 0L) (netBytesSent / elapsedSec).toLong() else 0L
+                    smoothSpeed = if (smoothSpeed == 0L) avgSpeed else ((smoothSpeed * 6 + avgSpeed * 4) / 10)
+                    val remBytes = (totalBytes - uploadedBytes).coerceAtLeast(0L)
+                    val eta = if (smoothSpeed > 1024L && remBytes > 0L) (remBytes / smoothSpeed) else 0L
+                    val msg = when (phase) {
+                        "checking" -> "正在比对去重（剩余 ${totalCount - completed} 个 · ${formatBytes(remBytes)}）..."
+                        else -> "正在无损上传至「$targetLibName」($completed/$totalCount)"
+                    }
+                    emit(
+                        SyncProgress(
+                            running = true,
+                            message = msg,
+                            uploadedCount = uploaded,
+                            skippedCount = skipped,
+                            failedCount = failed,
+                            phase = phase,
+                            targetLibName = targetLibName,
+                            currentFileName = curFile,
+                            totalFiles = totalCount,
+                            completedFiles = completed,
+                            totalBytes = totalBytes,
+                            uploadedBytes = uploadedBytes.coerceAtMost(totalBytes),
+                            speedBytesPerSec = smoothSpeed,
+                            etaSeconds = eta,
+                        )
+                    )
                 }
 
                 // Process in chunks of 40 so dedup & progress stay super responsive
                 val chunkSize = 40
-                var processed = 0
                 for (chunkStart in candidates.indices step chunkSize) {
+                    if (cancelRequested.get()) {
+                        emit(
+                            SyncProgress(
+                                running = false,
+                                message = "⏹ 已手动停止同步（本次已上传 $uploaded 项，跳过 $skipped 项）",
+                                uploadedCount = uploaded,
+                                skippedCount = skipped,
+                                failedCount = failed,
+                                phase = "cancelled",
+                                targetLibName = targetLibName,
+                                totalFiles = totalCount,
+                                completedFiles = completed,
+                                totalBytes = totalBytes,
+                                uploadedBytes = uploadedBytes,
+                            )
+                        )
+                        return@execute
+                    }
                     if (!ignoreWifiGuard && Prefs.isWifiOnlySync(appCtx) && !isOnWifi(appCtx)) {
-                        emit(SyncProgress(false, "已切换移动网络，暂停上传（已传 $uploaded 项）", uploaded, skipped, failed))
+                        emit(
+                            SyncProgress(
+                                running = false,
+                                message = "已切换移动网络，暂停上传（已传 $uploaded 项）",
+                                uploadedCount = uploaded,
+                                skippedCount = skipped,
+                                failedCount = failed,
+                                phase = "cancelled",
+                                targetLibName = targetLibName,
+                                totalFiles = totalCount,
+                                completedFiles = completed,
+                                totalBytes = totalBytes,
+                                uploadedBytes = uploadedBytes,
+                            )
+                        )
                         return@execute
                     }
                     val chunk = candidates.subList(chunkStart, minOf(chunkStart + chunkSize, candidates.size))
+                    emitLive("checking", chunk.firstOrNull()?.filename.orEmpty(), force = true)
                     val hashed = mutableListOf<Pair<LocalMediaEntry, String>>()
                     for (entry in chunk) {
+                        if (cancelRequested.get()) break
                         val sha = computeSha256(appCtx, entry.contentUri)
-                        if (sha != null) hashed.add(Pair(entry, sha)) else failed++
+                        if (sha != null) hashed.add(Pair(entry, sha)) else {
+                            failed++
+                            completed++
+                            uploadedBytes += entry.sizeBytes
+                        }
                     }
                     if (hashed.isEmpty()) continue
 
@@ -399,14 +582,19 @@ object LocalSyncManager {
                     }
 
                     for ((entry, sha) in hashed) {
-                        processed++
+                        if (cancelRequested.get()) break
                         val scopedKey = "$targetLibKey|${entry.cacheKey()}"
                         if (sha.lowercase() in serverExisting) {
                             Prefs.markLocalMediaSynced(appCtx, scopedKey, sha)
                             skipped++
+                            completed++
+                            uploadedBytes += entry.sizeBytes
+                            emitLive("checking", entry.filename, force = false)
                             continue
                         }
-                        emit(SyncProgress(true, "无损上传至「$targetLibName」($processed/${candidates.size})：${entry.filename.take(14)}", uploaded, skipped, failed))
+                        val bytesBeforeFile = uploadedBytes
+                        var writtenForThisFile = 0L
+                        emitLive("uploading", entry.filename, force = true)
                         val res = ApiClient.uploadOriginalStream(
                             ctx = appCtx,
                             serverUrl = url,
@@ -422,7 +610,16 @@ object LocalSyncManager {
                             takenAtMs = entry.dateTakenMs,
                             sizeBytes = entry.sizeBytes,
                             libraryIds = targetLibIds,
+                            onBytesWritten = { delta ->
+                                writtenForThisFile += delta
+                                netBytesSent += delta
+                                uploadedBytes = bytesBeforeFile + writtenForThisFile.coerceAtMost(entry.sizeBytes)
+                                emitLive("uploading", entry.filename, force = false)
+                            },
+                            isCancelled = { cancelRequested.get() },
                         )
+                        completed++
+                        uploadedBytes = bytesBeforeFile + entry.sizeBytes
                         if (res.ok) {
                             Prefs.markLocalMediaSynced(appCtx, scopedKey, sha)
                             if (res.deduplicated) {
@@ -434,25 +631,68 @@ object LocalSyncManager {
                                     ApiClient.uploadThumbBytes(url, tok, res.assetId, thumb, res.libraryIds.ifEmpty { targetLibIds })
                                 }
                             }
+                            emitLive("uploading", entry.filename, force = true)
+                        } else if (cancelRequested.get()) {
+                            break
                         } else {
                             failed++
                             if (res.error.contains("空间") || res.error.contains("401") || res.error.contains("无权") || res.error.contains("尚未勾选")) {
-                                emit(SyncProgress(false, "⚠️ 同步中止：${res.error}", uploaded, skipped, failed))
+                                emit(
+                                    SyncProgress(
+                                        running = false,
+                                        message = "⚠️ 同步中止：${res.error}",
+                                        uploadedCount = uploaded,
+                                        skippedCount = skipped,
+                                        failedCount = failed,
+                                        phase = "error",
+                                        targetLibName = targetLibName,
+                                        totalFiles = totalCount,
+                                        completedFiles = completed,
+                                        totalBytes = totalBytes,
+                                        uploadedBytes = uploadedBytes,
+                                    )
+                                )
                                 return@execute
                             }
                         }
                     }
                 }
 
-                val summary = if (failed == 0) {
-                    "✅「$targetLibName」同步完成：新增 $uploaded 项，跳过重复 $skipped 项"
-                } else {
-                    "「$targetLibName」同步完成：新增 $uploaded 项，跳过 $skipped 项，失败 $failed 项"
+                val summary = when {
+                    cancelRequested.get() -> "⏹ 已停止同步（已传 $uploaded 项，跳过 $skipped 项）"
+                    failed == 0 -> "✅「$targetLibName」无损同步完成：新增 $uploaded 项（${formatBytes(netBytesSent)}），跳过 $skipped 项"
+                    else -> "「$targetLibName」同步完成：新增 $uploaded 项，跳过 $skipped 项，失败 $failed 项"
                 }
-                emit(SyncProgress(false, summary, uploaded, skipped, failed))
+                emit(
+                    SyncProgress(
+                        running = false,
+                        message = summary,
+                        uploadedCount = uploaded,
+                        skippedCount = skipped,
+                        failedCount = failed,
+                        phase = if (cancelRequested.get()) "cancelled" else "done",
+                        targetLibName = targetLibName,
+                        totalFiles = totalCount,
+                        completedFiles = completed,
+                        totalBytes = totalBytes,
+                        uploadedBytes = uploadedBytes.coerceAtMost(totalBytes),
+                        speedBytesPerSec = smoothSpeed,
+                    )
+                )
             } catch (e: Exception) {
-                emit(SyncProgress(false, "❌ 同步异常：${e.message?.take(40)}", uploaded, skipped, failed))
+                emit(
+                    SyncProgress(
+                        running = false,
+                        message = "❌ 同步异常：${e.message?.take(48)}",
+                        uploadedCount = uploaded,
+                        skippedCount = skipped,
+                        failedCount = failed,
+                        phase = "error",
+                        targetLibName = targetLibName,
+                    )
+                )
             } finally {
+                cancelRequested.set(false)
                 isSyncing.set(false)
             }
         }

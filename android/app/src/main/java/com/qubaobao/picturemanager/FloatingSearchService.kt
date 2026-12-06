@@ -2597,7 +2597,16 @@ class FloatingSearchService : Service() {
             setBackgroundColor(Color.BLACK)
             overScrollMode = View.OVER_SCROLL_NEVER
         }
-        val pagerAdapter = PreviewPagerAdapter(previewItems)
+        val pagerAdapter = PreviewPagerAdapter(
+            items = previewItems,
+            onSwipeDownDismiss = { closePreviewModal(immediate = true) },
+            onDismissDragProgress = { p ->
+                val clamped = p.coerceIn(0f, 1f)
+                card.alpha = (1f - clamped * 0.45f).coerceIn(0.35f, 1f)
+                val bgAlpha = ((1f - clamped * 0.78f) * 230f).toInt().coerceIn(24, 230)
+                overlay.setBackgroundColor(Color.argb(bgAlpha, 0, 0, 0))
+            },
+        )
         pagerRv.adapter = pagerAdapter
         snapHelper.attachToRecyclerView(pagerRv)
         card.addView(pagerRv, LinearLayout.LayoutParams(
@@ -2702,9 +2711,9 @@ class FloatingSearchService : Service() {
                 if (item.mediaKind == "video") item.formatDuration() else ""
             ).filter { it.isNotBlank() }.joinToString(" · ")
             val hint = when (item.mediaKind) {
-                "video" -> "(点画面播放原画视频 · 左右滑切换)"
-                "gif" -> "(原画GIF动图 · 左右滑切换)"
-                else -> "(原图无损 · 左右滑切图 · 双击放大)"
+                "video" -> "(支持进度条/倍速/静音 · 下滑退出 · 左右切图)"
+                "gif" -> "(原画GIF动图 · 双指缩放 · 下滑退出)"
+                else -> "(原图无损 · 双指缩放 · 双击放大 · 下滑退出)"
             }
             val metaLine = listOf(item.parts.joinToString("·"), item.color, fmtInfo, hint).filter { it.isNotBlank() }.joinToString("  ")
             descTv.text = "${item.summary}\n$metaLine".trim()
@@ -2785,6 +2794,12 @@ class FloatingSearchService : Service() {
                 val pos = pagerLm.getPosition(snapped)
                 if (pos in previewItems.indices && pos != idx) {
                     idx = pos
+                    for (i in 0 until pagerRv.childCount) {
+                        val vh = pagerRv.getChildViewHolder(pagerRv.getChildAt(i)) as? PreviewPagerAdapter.PVH ?: continue
+                        if (vh.bindingAdapterPosition != pos) {
+                            vh.videoPlayer.pausePlayback()
+                        }
+                    }
                     bindMeta()
                 }
             }
@@ -2992,22 +3007,20 @@ class FloatingSearchService : Service() {
 
     private inner class PreviewPagerAdapter(
         private val items: MutableList<PictureItem>,
+        private val onSwipeDownDismiss: () -> Unit,
+        private val onDismissDragProgress: (Float) -> Unit,
     ) : RecyclerView.Adapter<PreviewPagerAdapter.PVH>() {
 
         inner class PVH(
             val root: FrameLayout,
-            val img: ImageView,
-            val videoView: VideoView,
+            val img: InteractivePhotoView,
+            val videoPlayer: MediaVideoPlayerView,
             val playBtn: TextView,
-            var zoomed: Boolean = false,
             var animDrawable: android.graphics.drawable.Drawable? = null,
         ) : RecyclerView.ViewHolder(root)
 
         private fun resetMediaHolder(holder: PVH) {
-            holder.zoomed = false
-            holder.img.animate().cancel()
-            holder.img.scaleX = 1f
-            holder.img.scaleY = 1f
+            holder.img.resetZoom()
             holder.img.visibility = View.VISIBLE
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val d = holder.animDrawable
@@ -3016,8 +3029,8 @@ class FloatingSearchService : Service() {
                 }
             }
             holder.animDrawable = null
-            try { holder.videoView.stopPlayback() } catch (_: Exception) {}
-            holder.videoView.visibility = View.GONE
+            holder.videoPlayer.stopAndReset()
+            holder.videoPlayer.visibility = View.GONE
             holder.playBtn.visibility = View.GONE
         }
 
@@ -3029,23 +3042,24 @@ class FloatingSearchService : Service() {
                 )
                 setBackgroundColor(Color.BLACK)
             }
-            val iv = ImageView(parent.context).apply {
-                scaleType = ImageView.ScaleType.FIT_CENTER
+            val iv = InteractivePhotoView(parent.context).apply {
                 setBackgroundColor(Color.BLACK)
-                isClickable = true
+                onSwipeDownDismiss = this@PreviewPagerAdapter.onSwipeDownDismiss
+                onDismissDragProgress = this@PreviewPagerAdapter.onDismissDragProgress
             }
             root.addView(iv, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             ))
 
-            val vv = VideoView(parent.context).apply {
+            val videoPlayer = MediaVideoPlayerView(parent.context, bottomControlsOffsetDp = 12).apply {
                 visibility = View.GONE
+                onSwipeDownDismiss = this@PreviewPagerAdapter.onSwipeDownDismiss
+                onDismissDragProgress = this@PreviewPagerAdapter.onDismissDragProgress
             }
-            root.addView(vv, FrameLayout.LayoutParams(
+            root.addView(videoPlayer, FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                Gravity.CENTER
+                ViewGroup.LayoutParams.MATCH_PARENT
             ))
 
             val playBtn = TextView(parent.context).apply {
@@ -3062,33 +3076,7 @@ class FloatingSearchService : Service() {
                 Gravity.CENTER
             ))
 
-            val holder = PVH(root, iv, vv, playBtn)
-            val gd = GestureDetector(parent.context, object : GestureDetector.SimpleOnGestureListener() {
-                override fun onDown(e: MotionEvent): Boolean = true
-                override fun onDoubleTap(e: MotionEvent): Boolean {
-                    if (vv.visibility == View.VISIBLE) return false
-                    holder.zoomed = !holder.zoomed
-                    if (holder.zoomed) {
-                        iv.pivotX = e.x
-                        iv.pivotY = e.y
-                        iv.animate().scaleX(2.2f).scaleY(2.2f).setDuration(180).setInterpolator(DecelerateInterpolator()).start()
-                    } else {
-                        iv.animate().scaleX(1f).scaleY(1f).setDuration(160).setInterpolator(DecelerateInterpolator()).start()
-                    }
-                    return true
-                }
-            })
-            iv.setOnTouchListener { _, ev ->
-                gd.onTouchEvent(ev)
-                false
-            }
-            vv.setOnClickListener {
-                try {
-                    if (vv.isPlaying) vv.pause() else vv.start()
-                } catch (_: Exception) {
-                }
-            }
-            return holder
+            return PVH(root, iv, videoPlayer, playBtn)
         }
 
         override fun onViewRecycled(holder: PVH) {
@@ -3116,7 +3104,10 @@ class FloatingSearchService : Service() {
                 holder.playBtn.text = if (meta.isNotBlank()) "▶ 播放原画视频 ($meta)" else "▶ 播放原画视频"
                 holder.playBtn.visibility = View.VISIBLE
                 holder.playBtn.setOnClickListener {
-                    holder.playBtn.text = "⏳ 正在缓冲原画视频..."
+                    holder.playBtn.visibility = View.GONE
+                    holder.img.visibility = View.GONE
+                    holder.videoPlayer.visibility = View.VISIBLE
+                    holder.videoPlayer.showLoading("正在缓冲原画视频...")
                     netPool.execute {
                         val file = ApiClient.ensureDiskFile(
                             this@FloatingSearchService,
@@ -3128,22 +3119,12 @@ class FloatingSearchService : Service() {
                         mainHandler.post {
                             if (holder.img.tag != bindTag) return@post
                             if (file != null) {
-                                holder.playBtn.visibility = View.GONE
-                                holder.img.visibility = View.GONE
-                                holder.videoView.visibility = View.VISIBLE
-                                holder.videoView.setVideoURI(Uri.fromFile(file))
-                                holder.videoView.setOnPreparedListener { mp ->
-                                    mp.isLooping = true
-                                    holder.videoView.start()
-                                }
-                                holder.videoView.setOnErrorListener { _, _, _ ->
-                                    holder.videoView.visibility = View.GONE
-                                    holder.img.visibility = View.VISIBLE
-                                    holder.playBtn.visibility = View.VISIBLE
-                                    holder.playBtn.text = "⚠️ 该格式暂不支持内嵌播放，可直接点下方转发"
-                                    true
-                                }
+                                holder.videoPlayer.playLocalFile(file)
                             } else {
+                                holder.videoPlayer.stopAndReset()
+                                holder.videoPlayer.visibility = View.GONE
+                                holder.img.visibility = View.VISIBLE
+                                holder.playBtn.visibility = View.VISIBLE
                                 holder.playBtn.text = "❌ 视频加载失败，点此重试"
                             }
                         }

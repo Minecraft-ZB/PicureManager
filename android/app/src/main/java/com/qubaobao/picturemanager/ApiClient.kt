@@ -742,6 +742,8 @@ object ApiClient {
         takenAtMs: Long,
         sizeBytes: Long,
         libraryIds: List<String> = emptyList(),
+        onBytesWritten: ((Long) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null,
     ): UploadResult {
         val conn = URL("$serverUrl/api/sync/upload").openConnection() as HttpURLConnection
         conn.connectTimeout = 12000
@@ -771,9 +773,13 @@ object ApiClient {
                 conn.outputStream.use { out ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
+                        if (isCancelled?.invoke() == true) {
+                            return UploadResult(false, false, "", libraryIds, "已手动取消同步")
+                        }
                         val n = inp.read(buf)
                         if (n <= 0) break
                         out.write(buf, 0, n)
+                        onBytesWritten?.invoke(n.toLong())
                     }
                     out.flush()
                 }
