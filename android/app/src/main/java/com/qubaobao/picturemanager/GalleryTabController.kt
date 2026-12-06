@@ -2200,7 +2200,7 @@ class GalleryTabController(
                 if (switchesCard.childCount > 0) {
                     switchesCard.addView(UiKit.createHairlineDivider(activity))
                 }
-                val (row, _) = UiKit.createSwitchRow(activity, label, subtitle, checked, Color.parseColor(accentHex), onToggle)
+                val (row, _) = UiKit.createSwitchRow(activity, label, subtitle, checked, Color.parseColor(accentHex), onToggle = onToggle)
                 switchesCard.addView(row)
             }
 
