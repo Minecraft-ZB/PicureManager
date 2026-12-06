@@ -217,22 +217,10 @@ export class UsersStore {
         quota_max_bytes: DEFAULT_OWNER_QUOTA_BYTES,
         used_bytes: 0,
         enabled_libraries: {},
-        upload_library_id: '',
+        upload_library_ids: [],
         created_at: new Date().toISOString(),
       };
       this.saveUsers();
-    } else {
-      let dirty = false;
-      const o = this.usersData.users.owner;
-      if (!o.quota_max_bytes) {
-        o.quota_max_bytes = DEFAULT_OWNER_QUOTA_BYTES;
-        dirty = true;
-      }
-      if (!o.enabled_libraries || typeof o.enabled_libraries !== 'object') {
-        o.enabled_libraries = {};
-        dirty = true;
-      }
-      if (dirty) this.saveUsers();
     }
 
     this.sessionsData = readJsonSafe(this.sessionsFile, { sessions: {} });
@@ -267,6 +255,7 @@ export class UsersStore {
         kind: 'legacy_sample',
         owner_id: 'owner',
         shareable: true,
+        ai_auto_classify: true,
         deletable: false,
         shares: {},
         created_at: now,
@@ -279,7 +268,8 @@ export class UsersStore {
         name: '历史私密家庭库',
         kind: 'legacy_private',
         owner_id: 'owner',
-        shareable: false,
+        shareable: true, // All libraries default to shareable=true; owner can toggle anytime
+        ai_auto_classify: true,
         deletable: false,
         shares: {},
         created_at: now,
@@ -287,12 +277,33 @@ export class UsersStore {
       libDirty = true;
     }
 
-    // Ensure every user has at least 1 clean custom personal library and explicit enabled_libraries map
+    // Backfill shareable / ai_auto_classify defaults cleanly across all libraries
+    for (const lib of Object.values(this.librariesData.libraries)) {
+      if (lib.shareable === undefined) {
+        lib.shareable = true;
+        libDirty = true;
+      }
+      if (lib.ai_auto_classify === undefined) {
+        lib.ai_auto_classify = true;
+        libDirty = true;
+      }
+      // Migrate pre-v1.2.1 hardcoded shareable=false on legacy_private if never explicitly toggled by user
+      if (lib.id === LIB_LEGACY_PRIVATE && lib.shareable_user_set !== true && lib.shareable === false) {
+        lib.shareable = true;
+        libDirty = true;
+      }
+    }
+
     for (const user of Object.values(this.usersData.users)) {
+      if (!user.quota_max_bytes) {
+        user.quota_max_bytes = user.role === 'owner' ? DEFAULT_OWNER_QUOTA_BYTES : DEFAULT_USER_QUOTA_BYTES;
+        userDirty = true;
+      }
       if (!user.enabled_libraries || typeof user.enabled_libraries !== 'object') {
         user.enabled_libraries = {};
         userDirty = true;
       }
+
       const ownedCustom = Object.values(this.librariesData.libraries).filter(
         (l) => l.owner_id === user.id && l.kind === 'custom'
       );
@@ -305,6 +316,7 @@ export class UsersStore {
           kind: 'custom',
           owner_id: user.id,
           shareable: true,
+          ai_auto_classify: true,
           deletable: true,
           shares: {},
           created_at: now,
@@ -312,8 +324,6 @@ export class UsersStore {
         this.librariesData.libraries[libId] = defaultLib;
         this.ensureCustomLibDirs(libId);
         libDirty = true;
-
-        // Migrate any pre-v1.2 files under /data/users/<uid>/catalog.json into defaultLib
         this.migrateLegacyUserFolderToLib(user.id, libId);
       }
 
@@ -321,12 +331,25 @@ export class UsersStore {
         user.enabled_libraries[defaultLib.id] = true;
         userDirty = true;
       }
-      if (!user.upload_library_id || !this.librariesData.libraries[user.upload_library_id]) {
-        user.upload_library_id = defaultLib.id;
+
+      // Migrate singular upload_library_id -> multi-select upload_library_ids[]
+      if (!Array.isArray(user.upload_library_ids)) {
+        const initial = [];
+        if (user.upload_library_id && this.librariesData.libraries[user.upload_library_id]) {
+          initial.push(user.upload_library_id);
+        } else {
+          initial.push(defaultLib.id);
+        }
+        user.upload_library_ids = initial;
         userDirty = true;
+      } else {
+        const cleaned = user.upload_library_ids.filter((id) => Boolean(this.librariesData.libraries[id]));
+        if (cleaned.length !== user.upload_library_ids.length) {
+          user.upload_library_ids = cleaned;
+          userDirty = true;
+        }
       }
-      // For owner: legacy catalogs start DISABLED by default on first v1.2 init unless explicitly toggled!
-      // Owner can enable/disable/share them in 1 tap from 「图片仓库管理」 at any time!
+
       if (user.id === 'owner') {
         if (user.enabled_libraries[LIB_LEGACY_SAMPLES] === undefined) {
           user.enabled_libraries[LIB_LEGACY_SAMPLES] = false;
@@ -477,7 +500,8 @@ export class UsersStore {
       return lib.id === LIB_LEGACY_SAMPLES ? 'read' : null;
     }
     if (lib.owner_id === auth.userId) return 'owner';
-    if (!lib.shareable) return null;
+    // If owner switched shareable=false, shared recipients immediately lose access until re-enabled
+    if (lib.shareable === false) return null;
     const share = lib.shares?.[auth.userId];
     if (!share) return null;
     return share.permission === 'write' ? 'write' : 'read';
@@ -498,33 +522,32 @@ export class UsersStore {
     if (!user) return false;
     const map = user.enabled_libraries || {};
     if (map[libId] !== undefined) return Boolean(map[libId]);
-    // Unconfigured legacy libraries default OFF; custom/shared libraries default ON
     if (libId === LIB_LEGACY_SAMPLES || libId === LIB_LEGACY_PRIVATE) return false;
     return true;
   }
 
-  getUserUploadTargetLibId(auth) {
-    if (auth.role === 'staff') return '';
+  /**
+   * Returns all valid writable custom library IDs currently selected as Upload Targets by this user.
+   * Completely independent from enabled_libraries (Search/Use repositories)!
+   */
+  getUserUploadTargetLibIds(auth) {
+    if (auth.role === 'staff') return [];
     const user = this.getUser(auth.userId);
-    if (!user) return '';
-    const cur = user.upload_library_id;
-    if (cur && this.getLibrary(cur)?.kind === 'custom' && this.canUserWriteLibrary(auth, cur)) {
-      return cur;
+    if (!user) return [];
+    const raw = Array.isArray(user.upload_library_ids) ? user.upload_library_ids : [];
+    const valid = [];
+    for (const id of raw) {
+      const lib = this.getLibrary(id);
+      if (lib && lib.kind === 'custom' && this.canUserWriteLibrary(auth, id) && !valid.includes(id)) {
+        valid.push(id);
+      }
     }
-    const fallback = Object.values(this.librariesData.libraries).find(
-      (l) => l.kind === 'custom' && this.canUserWriteLibrary(auth, l.id)
-    );
-    if (fallback) {
-      user.upload_library_id = fallback.id;
-      this.saveUsers();
-      return fallback.id;
-    }
-    return '';
+    return valid;
   }
 
   listAccessibleLibraries(auth, legacyCounts = { sample: 0, private: 0 }) {
     const out = [];
-    const uploadTargetId = this.getUserUploadTargetLibId(auth);
+    const uploadSet = new Set(this.getUserUploadTargetLibIds(auth));
 
     for (const lib of Object.values(this.librariesData.libraries)) {
       const perm = this.getUserLibraryPermission(auth, lib.id);
@@ -552,6 +575,7 @@ export class UsersStore {
           }))
         : [];
 
+      const canBeUploadTarget = lib.kind === 'custom' && (perm === 'owner' || perm === 'write');
       out.push({
         id: lib.id,
         name: lib.name,
@@ -561,25 +585,25 @@ export class UsersStore {
         is_owner: perm === 'owner',
         permission: perm,
         enabled: this.isLibraryEnabledForUser(auth, lib.id),
-        is_upload_target: lib.kind === 'custom' && lib.id === uploadTargetId,
+        is_upload_target: canBeUploadTarget && uploadSet.has(lib.id),
+        can_upload: canBeUploadTarget,
+        ai_auto_classify: lib.ai_auto_classify !== false,
         item_count: itemCount,
         used_bytes: usedBytes,
-        shareable: Boolean(lib.shareable),
+        shareable: lib.shareable !== false,
         deletable: lib.kind === 'custom',
         shares: sharesList,
         created_at: lib.created_at || '',
       });
     }
 
-    // Sort: owned custom first (upload target at very top), then shared, then legacy
     return out.sort((a, b) => {
-      if (a.is_upload_target !== b.is_upload_target) return a.is_upload_target ? -1 : 1;
       const rank = (x) => (x.kind === 'custom' && x.is_owner ? 0 : x.kind === 'custom' ? 1 : x.kind === 'legacy_sample' ? 2 : 3);
       return rank(a) - rank(b) || (b.created_at || '').localeCompare(a.created_at || '');
     });
   }
 
-  createLibrary(auth, { name, enabled = true, setUploadTarget = false }) {
+  createLibrary(auth, { name, enabled = true, isUploadTarget = false, shareable = true, aiAutoClassify = true }) {
     if (auth.role === 'staff') {
       return { ok: false, status: 403, error: '只读口令无法创建图片仓库' };
     }
@@ -600,7 +624,9 @@ export class UsersStore {
       name: cleanName,
       kind: 'custom',
       owner_id: auth.userId,
-      shareable: true,
+      shareable: Boolean(shareable),
+      shareable_user_set: true,
+      ai_auto_classify: Boolean(aiAutoClassify),
       deletable: true,
       shares: {},
       created_at: new Date().toISOString(),
@@ -613,15 +639,24 @@ export class UsersStore {
     if (user) {
       if (!user.enabled_libraries) user.enabled_libraries = {};
       user.enabled_libraries[libId] = Boolean(enabled);
-      if (setUploadTarget || !user.upload_library_id) {
-        user.upload_library_id = libId;
+      if (!Array.isArray(user.upload_library_ids)) user.upload_library_ids = [];
+      if (isUploadTarget && !user.upload_library_ids.includes(libId)) {
+        user.upload_library_ids.push(libId);
       }
       this.saveUsers();
     }
     return { ok: true, status: 201, library: lib };
   }
 
-  updateLibrary(auth, libId, { name, enabled, setUploadTarget }) {
+  /**
+   * Independent per-library controls:
+   *  - enabled (per-user Search/Use toggle — does NOT force upload target!)
+   *  - is_upload_target (per-user multi-select Upload target toggle — does NOT force search enabled!)
+   *  - shareable (owner toggle — default true; controls whether this library can be shared/accessed via shares)
+   *  - ai_auto_classify (owner/write toggle — default true; controls whether new uploads enter AI tagging queue)
+   *  - name (owner rename)
+   */
+  updateLibrary(auth, libId, { name, enabled, isUploadTarget, shareable, aiAutoClassify }) {
     if (auth.role === 'staff') {
       return { ok: false, status: 403, error: '只读口令无法修改仓库设置' };
     }
@@ -634,14 +669,27 @@ export class UsersStore {
     let userDirty = false;
 
     if (name !== undefined) {
-      if (perm !== 'owner') {
-        return { ok: false, status: 403, error: '只有仓库所有者可以修改名称' };
-      }
+      if (perm !== 'owner') return { ok: false, status: 403, error: '只有仓库所有者可以修改名称' };
       const cleanName = String(name).trim().slice(0, 40);
       if (!cleanName) return { ok: false, status: 400, error: '仓库名称不能为空' };
       lib.name = cleanName;
       libDirty = true;
       this.invalidateLibraryCatalog(libId);
+    }
+
+    if (shareable !== undefined) {
+      if (perm !== 'owner') return { ok: false, status: 403, error: '只有仓库所有者可以设置是否允许分享' };
+      lib.shareable = Boolean(shareable);
+      lib.shareable_user_set = true;
+      libDirty = true;
+    }
+
+    if (aiAutoClassify !== undefined) {
+      if (perm !== 'owner' && perm !== 'write') {
+        return { ok: false, status: 403, error: '无权修改该仓库的 AI 分类设置' };
+      }
+      lib.ai_auto_classify = Boolean(aiAutoClassify);
+      libDirty = true;
     }
 
     const user = this.getUser(auth.userId);
@@ -651,12 +699,18 @@ export class UsersStore {
         user.enabled_libraries[libId] = Boolean(enabled);
         userDirty = true;
       }
-      if (setUploadTarget === true) {
-        if (lib.kind !== 'custom' || (perm !== 'owner' && perm !== 'write')) {
-          return { ok: false, status: 400, error: '该仓库不支持设为本地上传目标' };
+      if (isUploadTarget !== undefined) {
+        if (!Array.isArray(user.upload_library_ids)) user.upload_library_ids = [];
+        if (isUploadTarget) {
+          if (lib.kind !== 'custom' || (perm !== 'owner' && perm !== 'write')) {
+            return { ok: false, status: 400, error: '该仓库为只读历史库或无写权限，不能勾选为上传仓库' };
+          }
+          if (!user.upload_library_ids.includes(libId)) {
+            user.upload_library_ids.push(libId);
+          }
+        } else {
+          user.upload_library_ids = user.upload_library_ids.filter((id) => id !== libId);
         }
-        user.upload_library_id = libId;
-        user.enabled_libraries[libId] = true;
         userDirty = true;
       }
     }
@@ -675,24 +729,24 @@ export class UsersStore {
     const perm = this.getUserLibraryPermission(auth, libId);
     if (!perm) return { ok: false, status: 403, error: '无权操作该图片仓库' };
 
-    // Shared recipient: cleanly leave the shared library without deleting owner's files
     if (perm !== 'owner') {
       delete lib.shares[auth.userId];
       this.saveLibraries();
       const user = this.getUser(auth.userId);
       if (user) {
         delete user.enabled_libraries?.[libId];
-        if (user.upload_library_id === libId) user.upload_library_id = '';
+        if (Array.isArray(user.upload_library_ids)) {
+          user.upload_library_ids = user.upload_library_ids.filter((id) => id !== libId);
+        }
         this.saveUsers();
       }
       return { ok: true, status: 200, action: 'left_shared' };
     }
 
     if (lib.kind !== 'custom') {
-      return { ok: false, status: 400, error: '系统历史只读库不支持物理删除，请直接点「停用」即可从搜索隐藏' };
+      return { ok: false, status: 400, error: '系统历史只读库不支持物理删除，请直接取消勾选「使用」即可隐藏' };
     }
 
-    // Owner deleting custom library: remove disk directory + catalog + shares
     const root = this.getCustomLibMediaRoot(libId);
     if (root && fs.existsSync(root)) {
       fs.rmSync(root, { recursive: true, force: true });
@@ -703,7 +757,9 @@ export class UsersStore {
 
     for (const u of Object.values(this.usersData.users)) {
       if (u.enabled_libraries) delete u.enabled_libraries[libId];
-      if (u.upload_library_id === libId) u.upload_library_id = '';
+      if (Array.isArray(u.upload_library_ids)) {
+        u.upload_library_ids = u.upload_library_ids.filter((id) => id !== libId);
+      }
     }
     this.recomputeUserUsedBytes(auth.userId);
     this.saveUsers();
@@ -716,8 +772,8 @@ export class UsersStore {
     if (lib.owner_id !== auth.userId || auth.role === 'staff') {
       return { ok: false, status: 403, error: '只有仓库所有者可以分享该仓库' };
     }
-    if (!lib.shareable || lib.kind === 'legacy_private') {
-      return { ok: false, status: 403, error: '私密家庭库受隐私红线保护，禁止分享给其他账号' };
+    if (lib.shareable === false) {
+      return { ok: false, status: 403, error: '该仓库当前已关闭「允许分享」开关，请先打开后再分享' };
     }
     const targetUser = this.findUserByEmail(email);
     if (!targetUser) {
@@ -736,7 +792,6 @@ export class UsersStore {
     };
     this.saveLibraries();
 
-    // Auto-enable for recipient so they see it immediately (they can still toggle off anytime)
     if (!targetUser.enabled_libraries) targetUser.enabled_libraries = {};
     if (targetUser.enabled_libraries[libId] === undefined) {
       targetUser.enabled_libraries[libId] = true;
@@ -757,7 +812,9 @@ export class UsersStore {
       const targetUser = this.getUser(targetUserId);
       if (targetUser) {
         delete targetUser.enabled_libraries?.[libId];
-        if (targetUser.upload_library_id === libId) targetUser.upload_library_id = '';
+        if (Array.isArray(targetUser.upload_library_ids)) {
+          targetUser.upload_library_ids = targetUser.upload_library_ids.filter((id) => id !== libId);
+        }
         this.saveUsers();
       }
       return { ok: true, status: 200 };
@@ -800,7 +857,6 @@ export class UsersStore {
     atomicWriteJson(catPath, doc);
     this.invalidateLibraryCatalog(libId);
 
-    // Physically delete original file & thumbnail to reclaim SSD immediately!
     const origPath = path.join(root, 'originals', `${removed.id}.${removed.ext || 'jpg'}`);
     const thumbPath = path.join(root, 'thumbs', `${removed.id}.jpg`);
     try { if (fs.existsSync(origPath)) fs.unlinkSync(origPath); } catch {}
@@ -842,36 +898,45 @@ export class UsersStore {
     return Number(u.quota_max_bytes || (u.role === 'owner' ? DEFAULT_OWNER_QUOTA_BYTES : DEFAULT_USER_QUOTA_BYTES));
   }
 
-  resolveWritableTargetLib(auth, requestedLibId = '') {
-    if (requestedLibId) {
-      const lib = this.getLibrary(requestedLibId);
-      if (!lib || lib.kind !== 'custom' || !this.canUserWriteLibrary(auth, requestedLibId)) {
-        return null;
+  /**
+   * Resolves 1..N writable target libraries for multi-target upload.
+   * Accepts an explicit list of requested IDs OR uses the user's configured upload_library_ids.
+   */
+  resolveWritableTargetLibs(auth, requestedIds = []) {
+    const cleanReq = (requestedIds || []).map((s) => String(s || '').trim()).filter(Boolean);
+    const ids = cleanReq.length > 0 ? cleanReq : this.getUserUploadTargetLibIds(auth);
+    const libs = [];
+    for (const id of ids) {
+      const lib = this.getLibrary(id);
+      if (lib && lib.kind === 'custom' && this.canUserWriteLibrary(auth, id) && !libs.some((x) => x.id === id)) {
+        libs.push(lib);
       }
-      return lib;
     }
-    let targetId = this.getUserUploadTargetLibId(auth);
-    if (!targetId) {
-      const created = this.createLibrary(auth, { name: '我的图库', enabled: true, setUploadTarget: true });
-      if (!created.ok) return null;
-      targetId = created.library.id;
-    }
-    return this.getLibrary(targetId);
+    return libs;
   }
 
-  checkExistingHashes(libId, hashes) {
-    const items = this.getCustomLibItems(libId);
-    const knownSha = new Set();
-    const knownId = new Set();
-    for (const it of items) {
-      if (it.sha256) knownSha.add(String(it.sha256).toLowerCase());
-      if (it.id) knownId.add(String(it.id).toLowerCase());
-    }
+  /**
+   * For multi-target upload deduplication:
+   * A hash is treated as already synced ONLY when it already exists in ALL target libraries!
+   * (If a hash is in lib A but not yet in newly checked lib B, uploading populates lib B without re-adding to lib A.)
+   */
+  checkExistingHashesAcrossLibs(libIds, hashes) {
+    if (!libIds.length || !hashes.length) return [];
+    const perLibSets = libIds.map((libId) => {
+      const items = this.getCustomLibItems(libId);
+      const set = new Set();
+      for (const it of items) {
+        if (it.sha256) set.add(String(it.sha256).toLowerCase());
+        if (it.id) set.add(String(it.id).toLowerCase());
+      }
+      return set;
+    });
     const existing = [];
-    for (const raw of hashes || []) {
+    for (const raw of hashes) {
       const h = String(raw || '').trim().toLowerCase();
       if (!/^[0-9a-f]{16,64}$/.test(h)) continue;
-      if (knownSha.has(h) || knownId.has(h.slice(0, 16))) {
+      const prefix = h.slice(0, 16);
+      if (perLibSets.every((s) => s.has(h) || s.has(prefix))) {
         existing.push(h);
       }
     }
@@ -894,6 +959,7 @@ export class UsersStore {
       };
     }
 
+    const wantAi = lib.ai_auto_classify !== false;
     const row = {
       id: assetMeta.id,
       sha256: assetMeta.sha256,
@@ -919,7 +985,7 @@ export class UsersStore {
       summary: assetMeta.summary || `${assetMeta.folder || '本地同步'} · ${assetMeta.orig_name || assetMeta.id}`,
       aliases: assetMeta.aliases || [],
       has_thumb: Boolean(assetMeta.has_thumb),
-      tag_status: 'pending',
+      tag_status: wantAi ? 'pending' : 'disabled',
       uploaded_by: uploaderUserId,
       uploaded_at: new Date().toISOString(),
     };
@@ -930,22 +996,25 @@ export class UsersStore {
     this.recomputeUserUsedBytes(lib.owner_id);
     this.saveUsers();
 
-    try {
-      const queueEntry = JSON.stringify({
-        library_id: lib.id,
-        owner_id: lib.owner_id,
-        user_id: uploaderUserId,
-        id: row.id,
-        ext: row.ext,
-        mime: row.mime,
-        media_kind: row.media_kind,
-        folder: row.folder,
-        orig_name: row.orig_name,
-        queued_at: row.uploaded_at,
-      });
-      fs.appendFileSync(this.taggingQueueFile, `${queueEntry}\n`, 'utf8');
-    } catch (err) {
-      console.warn('[users_store] failed to append tagging queue:', err.message);
+    // Only enqueue into AI tagging queue when this library has ai_auto_classify enabled!
+    if (wantAi) {
+      try {
+        const queueEntry = JSON.stringify({
+          library_id: lib.id,
+          owner_id: lib.owner_id,
+          user_id: uploaderUserId,
+          id: row.id,
+          ext: row.ext,
+          mime: row.mime,
+          media_kind: row.media_kind,
+          folder: row.folder,
+          orig_name: row.orig_name,
+          queued_at: row.uploaded_at,
+        });
+        fs.appendFileSync(this.taggingQueueFile, `${queueEntry}\n`, 'utf8');
+      } catch (err) {
+        console.warn('[users_store] failed to append tagging queue:', err.message);
+      }
     }
 
     return {
@@ -1073,7 +1142,7 @@ export class UsersStore {
       quota_max_bytes: DEFAULT_USER_QUOTA_BYTES,
       used_bytes: 0,
       enabled_libraries: { [libId]: true },
-      upload_library_id: libId,
+      upload_library_ids: [libId],
       created_at: now,
     };
     this.usersData.users[userId] = user;
@@ -1084,6 +1153,7 @@ export class UsersStore {
       kind: 'custom',
       owner_id: userId,
       shareable: true,
+      ai_auto_classify: true,
       deletable: true,
       shares: {},
       created_at: now,
@@ -1166,7 +1236,7 @@ export class UsersStore {
       quota_max_items: u.quota_max_items || 10000,
       quota_max_bytes: u.quota_max_bytes || (u.role === 'owner' ? DEFAULT_OWNER_QUOTA_BYTES : DEFAULT_USER_QUOTA_BYTES),
       used_bytes: u.used_bytes || 0,
-      upload_library_id: u.upload_library_id || '',
+      upload_library_ids: Array.isArray(u.upload_library_ids) ? u.upload_library_ids : [],
     };
   }
 }

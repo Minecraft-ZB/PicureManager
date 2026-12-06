@@ -96,6 +96,7 @@ data class StatsResponse(
     val quotaMaxBytes: Long = 0L,
     val enabledLibraryCount: Int = 0,
     val totalLibraryCount: Int = 0,
+    val uploadLibraryCount: Int = 0,
     val uploadLibraryId: String = "",
     val uploadLibraryName: String = "",
 )
@@ -112,6 +113,7 @@ data class UserProfile(
     val quotaMaxItems: Int,
     val enabledLibraryCount: Int = 0,
     val totalLibraryCount: Int = 0,
+    val uploadLibraryCount: Int = 0,
     val uploadLibraryId: String = "",
     val uploadLibraryName: String = "",
     val usedBytes: Long = 0L,
@@ -153,6 +155,8 @@ data class LibraryInfo(
     val permission: String, // owner | write | read
     val enabled: Boolean,
     val isUploadTarget: Boolean,
+    val canUpload: Boolean,
+    val aiAutoClassify: Boolean,
     val itemCount: Int,
     val usedBytes: Long,
     val shareable: Boolean,
@@ -161,7 +165,7 @@ data class LibraryInfo(
 )
 
 data class HashCheckResult(
-    val libraryId: String,
+    val libraryIds: List<String>,
     val libraryName: String,
     val existing: Set<String>,
 )
@@ -170,7 +174,7 @@ data class UploadResult(
     val ok: Boolean,
     val deduplicated: Boolean,
     val assetId: String,
-    val libraryId: String = "",
+    val libraryIds: List<String> = emptyList(),
     val error: String = "",
 )
 
@@ -241,6 +245,7 @@ object ApiClient {
             quotaMaxItems = u.optInt("quota_max_items", 10000),
             enabledLibraryCount = u.optInt("enabled_library_count", 0),
             totalLibraryCount = u.optInt("total_library_count", 0),
+            uploadLibraryCount = u.optInt("upload_library_count", 0),
             uploadLibraryId = u.optString("upload_library_id", ""),
             uploadLibraryName = u.optString("upload_library_name", ""),
             usedBytes = u.optLong("used_bytes", 0L),
@@ -279,9 +284,11 @@ object ApiClient {
                     permission = o.optString("permission", "read"),
                     enabled = o.optBoolean("enabled", false),
                     isUploadTarget = o.optBoolean("is_upload_target", false),
+                    canUpload = o.optBoolean("can_upload", o.optString("kind", "custom") == "custom"),
+                    aiAutoClassify = o.optBoolean("ai_auto_classify", true),
                     itemCount = o.optInt("item_count", 0),
                     usedBytes = o.optLong("used_bytes", 0L),
-                    shareable = o.optBoolean("shareable", false),
+                    shareable = o.optBoolean("shareable", true),
                     deletable = o.optBoolean("deletable", false),
                     shares = shares,
                 )
@@ -298,11 +305,21 @@ object ApiClient {
         return parseLibraryList(j.optJSONArray("libraries"))
     }
 
-    fun createLibrary(serverUrl: String, token: String, name: String, setUploadTarget: Boolean = false): List<LibraryInfo> {
+    fun createLibrary(
+        serverUrl: String,
+        token: String,
+        name: String,
+        enabled: Boolean = true,
+        isUploadTarget: Boolean = false,
+        shareable: Boolean = true,
+        aiAutoClassify: Boolean = true,
+    ): List<LibraryInfo> {
         val payload = JSONObject()
             .put("name", name.trim())
-            .put("enabled", true)
-            .put("set_upload_target", setUploadTarget)
+            .put("enabled", enabled)
+            .put("is_upload_target", isUploadTarget)
+            .put("shareable", shareable)
+            .put("ai_auto_classify", aiAutoClassify)
         val (code, j) = postJson("$serverUrl/api/libraries", token, payload)
         if (code !in 200..299 || !j.optBoolean("ok", false)) {
             throw IllegalStateException(j.optString("error").ifBlank { "新建仓库失败（HTTP $code）" })
@@ -316,12 +333,16 @@ object ApiClient {
         libId: String,
         name: String? = null,
         enabled: Boolean? = null,
-        setUploadTarget: Boolean? = null,
+        isUploadTarget: Boolean? = null,
+        shareable: Boolean? = null,
+        aiAutoClassify: Boolean? = null,
     ): List<LibraryInfo> {
         val payload = JSONObject()
         if (name != null) payload.put("name", name.trim())
         if (enabled != null) payload.put("enabled", enabled)
-        if (setUploadTarget != null) payload.put("set_upload_target", setUploadTarget)
+        if (isUploadTarget != null) payload.put("is_upload_target", isUploadTarget)
+        if (shareable != null) payload.put("shareable", shareable)
+        if (aiAutoClassify != null) payload.put("ai_auto_classify", aiAutoClassify)
         val (code, j) = jsonRequest("PATCH", "$serverUrl/api/libraries/$libId", token, payload)
         if (code !in 200..299 || !j.optBoolean("ok", false)) {
             throw IllegalStateException(j.optString("error").ifBlank { "更新仓库失败（HTTP $code）" })
@@ -400,6 +421,7 @@ object ApiClient {
                 quotaMaxBytes = j.optLong("quota_max_bytes", 0L),
                 enabledLibraryCount = j.optInt("enabled_library_count", 0),
                 totalLibraryCount = j.optInt("total_library_count", 0),
+                uploadLibraryCount = j.optInt("upload_library_count", 0),
                 uploadLibraryId = j.optString("upload_library_id", ""),
                 uploadLibraryName = j.optString("upload_library_name", ""),
             )
@@ -506,11 +528,15 @@ object ApiClient {
         )
     }
 
-    fun checkSyncHashes(serverUrl: String, token: String, hashes: List<String>, libraryId: String = ""): HashCheckResult {
+    fun checkSyncHashes(serverUrl: String, token: String, hashes: List<String>, libraryIds: List<String> = emptyList()): HashCheckResult {
         val arr = JSONArray()
         for (h in hashes) arr.put(h)
         val body = JSONObject().put("hashes", arr)
-        if (libraryId.isNotBlank()) body.put("library_id", libraryId)
+        if (libraryIds.isNotEmpty()) {
+            val lArr = JSONArray()
+            for (id in libraryIds) lArr.put(id)
+            body.put("library_ids", lArr)
+        }
         val (code, j) = postJson("$serverUrl/api/sync/check-hashes", token, body)
         if (code !in 200..299 || !j.optBoolean("ok", false)) {
             throw IllegalStateException(j.optString("error").ifBlank { "查重失败（HTTP $code）" })
@@ -520,8 +546,15 @@ object ApiClient {
         if (ex != null) {
             for (i in 0 until ex.length()) out.add(ex.optString(i).lowercase())
         }
+        val resIds = mutableListOf<String>()
+        val idArr = j.optJSONArray("library_ids")
+        if (idArr != null) {
+            for (i in 0 until idArr.length()) resIds.add(idArr.optString(i))
+        } else if (j.optString("library_id").isNotBlank()) {
+            resIds.add(j.optString("library_id"))
+        }
         return HashCheckResult(
-            libraryId = j.optString("library_id", libraryId),
+            libraryIds = if (resIds.isNotEmpty()) resIds else libraryIds,
             libraryName = j.optString("library_name", ""),
             existing = out,
         )
@@ -541,7 +574,7 @@ object ApiClient {
         durationMs: Long,
         takenAtMs: Long,
         sizeBytes: Long,
-        libraryId: String = "",
+        libraryIds: List<String> = emptyList(),
     ): UploadResult {
         val conn = URL("$serverUrl/api/sync/upload").openConnection() as HttpURLConnection
         conn.connectTimeout = 12000
@@ -549,7 +582,7 @@ object ApiClient {
         conn.requestMethod = "POST"
         conn.doOutput = true
         conn.setRequestProperty("X-API-Token", token)
-        if (libraryId.isNotBlank()) conn.setRequestProperty("X-Library-Id", libraryId)
+        if (libraryIds.isNotEmpty()) conn.setRequestProperty("X-Library-Ids", libraryIds.joinToString(","))
         conn.setRequestProperty("Content-Type", mimeType.ifBlank { "application/octet-stream" })
         conn.setRequestProperty("X-Mime-Type", mimeType.ifBlank { "application/octet-stream" })
         conn.setRequestProperty("X-File-Sha256", sha256)
@@ -577,7 +610,7 @@ object ApiClient {
                     }
                     out.flush()
                 }
-            } ?: return UploadResult(false, false, "", "", "无法读取本地文件")
+            } ?: return UploadResult(false, false, "", emptyList(), "无法读取本地文件")
 
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
@@ -588,18 +621,23 @@ object ApiClient {
                 JSONObject().put("error", text.take(120))
             }
             if (code in 200..299 && j.optBoolean("ok", false)) {
+                val rIds = mutableListOf<String>()
+                val rArr = j.optJSONArray("library_ids")
+                if (rArr != null) {
+                    for (i in 0 until rArr.length()) rIds.add(rArr.optString(i))
+                }
                 return UploadResult(
                     ok = true,
                     deduplicated = j.optBoolean("deduplicated", false),
                     assetId = j.optString("id"),
-                    libraryId = j.optString("library_id", libraryId),
+                    libraryIds = if (rIds.isNotEmpty()) rIds else libraryIds,
                 )
             }
             return UploadResult(
                 ok = false,
                 deduplicated = false,
                 assetId = "",
-                libraryId = libraryId,
+                libraryIds = libraryIds,
                 error = j.optString("error").ifBlank { "上传失败（HTTP $code）" },
             )
         } finally {
@@ -607,9 +645,9 @@ object ApiClient {
         }
     }
 
-    fun uploadThumbBytes(serverUrl: String, token: String, assetId: String, jpegBytes: ByteArray, libraryId: String = ""): Boolean {
+    fun uploadThumbBytes(serverUrl: String, token: String, assetId: String, jpegBytes: ByteArray, libraryIds: List<String> = emptyList()): Boolean {
         if (assetId.isBlank() || jpegBytes.size < 64) return false
-        val libQuery = if (libraryId.isNotBlank()) "&library_id=${URLEncoder.encode(libraryId, "UTF-8")}" else ""
+        val libQuery = if (libraryIds.isNotEmpty()) "&library_ids=${URLEncoder.encode(libraryIds.joinToString(","), "UTF-8")}" else ""
         val conn = URL("$serverUrl/api/sync/thumb?id=$assetId$libQuery").openConnection() as HttpURLConnection
         conn.connectTimeout = 8000
         conn.readTimeout = 20000

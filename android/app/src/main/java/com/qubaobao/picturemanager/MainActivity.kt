@@ -521,13 +521,17 @@ class MainActivity : AppCompatActivity() {
                     renderAccountCardUi()
                     renderSyncButtonUi()
                     val privNote = if (stats.canAccessPrivate && stats.privateActive > 0) "，私密 ${stats.privateActive} 张" else ""
-                    val uploadNote = if (stats.uploadLibraryName.isNotBlank()) " · 上传→「${stats.uploadLibraryName}」" else ""
+                    val uploadNote = if (stats.uploadLibraryCount > 0) {
+                        " · 上传(${stats.uploadLibraryCount}库)"
+                    } else {
+                        " · 未选上传库"
+                    }
                     val usedNote = if (stats.usedBytes > 0L && stats.quotaMaxBytes > 0L) {
                         val usedMb = String.format(Locale.US, "%.1fMB", stats.usedBytes / 1048576.0)
                         val maxGb = String.format(Locale.US, "%.0fGB", stats.quotaMaxBytes / 1073741824.0)
                         " · $usedMb/$maxGb"
                     } else ""
-                    statusText.text = "✅ 已启 ${stats.enabledLibraryCount}/${stats.totalLibraryCount} 仓库 · ${stats.sampleActive} 张$privNote$uploadNote$usedNote"
+                    statusText.text = "✅ 使用 ${stats.enabledLibraryCount}/${stats.totalLibraryCount} 库（${stats.sampleActive}张$privNote）$uploadNote$usedNote"
                     statusText.setTextColor(Color.parseColor("#10B981"))
                 }
             } catch (e: Exception) {
@@ -892,14 +896,29 @@ class MainActivity : AppCompatActivity() {
             }
             val nameEt = buildDialogInput("输入新仓库名称（如：2026新款样品）")
             nameEt.inputType = InputType.TYPE_CLASS_TEXT
-            val setTargetCb = CheckBox(this).apply {
-                text = "同时设为本地相册默认上传目标"
+            val useCb = CheckBox(this).apply {
+                text = "勾选为「使用仓库」（参与悬浮球搜图）"
+                isChecked = true
+            }
+            val upCb = CheckBox(this).apply {
+                text = "勾选为「上传仓库」（接收手机同步原图）"
+                isChecked = true
+            }
+            val shareCb = CheckBox(this).apply {
+                text = "允许分享给其他账号"
+                isChecked = true
+            }
+            val aiCb = CheckBox(this).apply {
+                text = "新上传图片由 AI 自动分类打标"
                 isChecked = true
             }
             box.addView(nameEt)
-            box.addView(setTargetCb)
+            box.addView(useCb)
+            box.addView(upCb)
+            box.addView(shareCb)
+            box.addView(aiCb)
             AlertDialog.Builder(this)
-                .setTitle("➕ 新建图片仓库")
+                .setTitle("➕ 新建独立图片仓库")
                 .setView(box)
                 .setNegativeButton("取消", null)
                 .setPositiveButton("创建") { _, _ ->
@@ -910,7 +929,15 @@ class MainActivity : AppCompatActivity() {
                     }
                     ioExecutor.execute {
                         try {
-                            val updated = ApiClient.createLibrary(url, tok, n, setTargetCb.isChecked)
+                            val updated = ApiClient.createLibrary(
+                                serverUrl = url,
+                                token = tok,
+                                name = n,
+                                enabled = useCb.isChecked,
+                                isUploadTarget = upCb.isChecked,
+                                shareable = shareCb.isChecked,
+                                aiAutoClassify = aiCb.isChecked,
+                            )
                             runOnUiThread {
                                 Toast.makeText(this, "✅ 已新建仓库「$n」", Toast.LENGTH_SHORT).show()
                                 refreshDialogWith(updated)
@@ -997,79 +1024,107 @@ class MainActivity : AppCompatActivity() {
 
         fun renderLibs(libs: List<LibraryInfo>) {
             listContainer.removeAllViews()
+            listContainer.addView(TextView(this).apply {
+                text = "提示：「使用(搜图)」与「上传目标」相互独立，均可同时勾选多个仓库。"
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(dp(2), 0, dp(2), dp(8))
+            })
+
             for (lib in libs) {
                 val card = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     background = roundedBg(
-                        if (lib.enabled) Color.parseColor("#131D2E") else Color.parseColor("#111622"),
+                        if (lib.enabled || lib.isUploadTarget) Color.parseColor("#131D2E") else Color.parseColor("#111622"),
                         if (lib.enabled) Color.parseColor("#38BDF8") else Color.parseColor("#334155"),
                         10
                     )
                     setPadding(dp(12), dp(10), dp(12), dp(10))
                 }
-                val dot = if (lib.enabled) "🟢" else "⚪"
                 val sizeStr = if (lib.usedBytes > 0L) String.format(Locale.US, " · %.1fMB", lib.usedBytes / 1048576.0) else ""
                 val titleTv = TextView(this).apply {
-                    text = "$dot ${lib.name}（${lib.itemCount}项$sizeStr）"
+                    text = "${lib.name}（${lib.itemCount}项$sizeStr）"
                     textSize = 14f
-                    setTextColor(if (lib.enabled) Color.WHITE else Color.parseColor("#94A3B8"))
+                    setTextColor(Color.WHITE)
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
                 }
                 card.addView(titleTv)
 
                 val tags = mutableListOf<String>()
-                tags.add(if (lib.enabled) "已启用" else "已停用(不参与搜索)")
-                if (lib.isUploadTarget) tags.add("📤当前上传目标")
                 if (!lib.isOwner) tags.add("🤝共享自 ${lib.ownerEmail} (${if (lib.permission == "write") "可编辑" else "只读"})")
                 if (lib.isOwner && lib.shares.isNotEmpty()) tags.add("🔗已分享${lib.shares.size}人")
-                if (lib.kind == "legacy_private") tags.add("🔒私密禁止分享")
-                if (lib.kind == "legacy_sample") tags.add("历史只读库")
-                card.addView(TextView(this).apply {
-                    text = tags.joinToString(" · ")
-                    textSize = 11.5f
-                    setTextColor(Color.parseColor("#94A3B8"))
-                    setPadding(0, dp(3), 0, dp(8))
-                })
+                if (lib.kind != "custom") tags.add("历史只读库")
+                if (tags.isNotEmpty()) {
+                    card.addView(TextView(this).apply {
+                        text = tags.joinToString(" · ")
+                        textSize = 11f
+                        setTextColor(Color.parseColor("#94A3B8"))
+                        setPadding(0, dp(2), 0, dp(4))
+                    })
+                }
 
-                val actRow = LinearLayout(this).apply {
+                // Row 1: Two independent multi-select toggles (Use/Search vs Upload Target)
+                val toggleRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
+                    setPadding(0, dp(6), 0, dp(6))
                 }
-                val lpAct = LinearLayout.LayoutParams(
+                val lpChip = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = dp(6) }
 
-                // Toggle enable / disable
-                actRow.addView(
+                toggleRow.addView(
                     makeMiniBtn(
-                        if (lib.enabled) "停用" else "启用",
-                        if (lib.enabled) "#475569" else "#059669"
+                        if (lib.enabled) "☑ 使用(搜图)" else "☐ 使用(搜图)",
+                        if (lib.enabled) "#059669" else "#334155"
                     ) {
                         ioExecutor.execute {
                             try {
                                 val updated = ApiClient.updateLibrary(url, tok, lib.id, enabled = !lib.enabled)
-                                runOnUiThread {
-                                    Toast.makeText(this, if (!lib.enabled) "✅ 已启用「${lib.name}」" else "已停用「${lib.name}」", Toast.LENGTH_SHORT).show()
-                                    refreshDialogWith(updated)
-                                }
+                                runOnUiThread { refreshDialogWith(updated) }
                             } catch (e: Exception) {
                                 runOnUiThread { Toast.makeText(this, "操作失败：${e.message}", Toast.LENGTH_LONG).show() }
                             }
                         }
                     },
-                    lpAct
+                    lpChip
                 )
 
-                // Set as upload target
-                if (lib.kind == "custom" && (lib.isOwner || lib.permission == "write") && !lib.isUploadTarget) {
-                    actRow.addView(
-                        makeMiniBtn("设为上传库", "#0284C7") {
+                if (lib.canUpload) {
+                    toggleRow.addView(
+                        makeMiniBtn(
+                            if (lib.isUploadTarget) "☑ 上传目标" else "☐ 上传目标",
+                            if (lib.isUploadTarget) "#0284C7" else "#334155"
+                        ) {
                             ioExecutor.execute {
                                 try {
-                                    val updated = ApiClient.updateLibrary(url, tok, lib.id, setUploadTarget = true)
+                                    val updated = ApiClient.updateLibrary(url, tok, lib.id, isUploadTarget = !lib.isUploadTarget)
+                                    runOnUiThread { refreshDialogWith(updated) }
+                                } catch (e: Exception) {
+                                    runOnUiThread { Toast.makeText(this, "操作失败：${e.message}", Toast.LENGTH_LONG).show() }
+                                }
+                            }
+                        },
+                        lpChip
+                    )
+                }
+
+                if (lib.kind == "custom" && (lib.isOwner || lib.permission == "write")) {
+                    toggleRow.addView(
+                        makeMiniBtn(
+                            if (lib.aiAutoClassify) "🤖 AI分类:开" else "🤖 AI分类:关",
+                            if (lib.aiAutoClassify) "#0D9488" else "#475569"
+                        ) {
+                            ioExecutor.execute {
+                                try {
+                                    val updated = ApiClient.updateLibrary(url, tok, lib.id, aiAutoClassify = !lib.aiAutoClassify)
                                     runOnUiThread {
-                                        Toast.makeText(this, "✅ 新同步图将上传到「${lib.name}」", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(
+                                            this,
+                                            if (!lib.aiAutoClassify) "已开启「${lib.name}」AI 自动分类" else "已关闭「${lib.name}」AI 自动分类",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
                                         refreshDialogWith(updated)
                                     }
                                 } catch (e: Exception) {
@@ -1077,16 +1132,45 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
                         },
-                        lpAct
+                        lpChip
                     )
                 }
+                card.addView(toggleRow)
 
-                // Share (owner + shareable)
-                if (lib.isOwner && lib.shareable) {
-                    actRow.addView(makeMiniBtn("🔗 分享", "#7C3AED") { showSharePopup(lib) }, lpAct)
+                // Row 2: Share toggle + Share manager + Delete / Leave
+                val actRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                if (lib.isOwner) {
+                    actRow.addView(
+                        makeMiniBtn(
+                            if (lib.shareable) "🔓 允许分享" else "🔒 禁止分享",
+                            if (lib.shareable) "#1E40AF" else "#475569"
+                        ) {
+                            ioExecutor.execute {
+                                try {
+                                    val updated = ApiClient.updateLibrary(url, tok, lib.id, shareable = !lib.shareable)
+                                    runOnUiThread {
+                                        Toast.makeText(
+                                            this,
+                                            if (!lib.shareable) "已开启「${lib.name}」允许分享" else "已关闭「${lib.name}」分享权限",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        refreshDialogWith(updated)
+                                    }
+                                } catch (e: Exception) {
+                                    runOnUiThread { Toast.makeText(this, "设置失败：${e.message}", Toast.LENGTH_LONG).show() }
+                                }
+                            }
+                        },
+                        lpChip
+                    )
+                    if (lib.shareable) {
+                        actRow.addView(makeMiniBtn("🔗 分享给账号", "#7C3AED") { showSharePopup(lib) }, lpChip)
+                    }
                 }
 
-                // Delete (owned custom) or Leave (shared)
                 if (lib.kind == "custom" || !lib.isOwner) {
                     val delLabel = if (lib.isOwner) "🗑 删除" else "退出共享"
                     actRow.addView(makeMiniBtn(delLabel, "#DC2626") {
@@ -1113,10 +1197,12 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
                             .show()
-                    }, lpAct)
+                    }, lpChip)
                 }
 
-                card.addView(actRow)
+                if (actRow.childCount > 0) {
+                    card.addView(actRow)
+                }
                 listContainer.addView(card, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT

@@ -178,13 +178,109 @@ try {
   assert.equal((await reqJson('/api/search', { token: aliceTok })).json.total, 0);
   assert.equal((await reqJson('/api/search', { token: OWNER_TOK })).json.total, 1);
 
-  // 7. Sharing legacy private library MUST be blocked with 403!
-  const privShare = await reqJson('/api/libraries/lib_legacy_private/shares', {
+  // 7. ALL libraries (including legacy private family library!) default to shareable=true,
+  //    and have an owner-controlled shareable switch!
+  const privLibInfo = libs0.json.libraries.find((l) => l.id === 'lib_legacy_private');
+  assert.equal(privLibInfo.shareable, true);
+  const privShareOk = await reqJson('/api/libraries/lib_legacy_private/shares', {
     method: 'POST',
     token: OWNER_TOK,
     body: { email: 'alice@test.local', permission: 'read' },
   });
-  assert.equal(privShare.status, 403);
+  assert.equal(privShareOk.status, 200);
+  const alicePrivRead = await fetch(`${base}/media/private/thumbs/${legPriv1}.jpg`, {
+    headers: { 'X-API-Token': aliceTok },
+  });
+  assert.equal(alicePrivRead.status, 200);
+
+  // Turning shareable=false blocks access & new shares; turning back true restores it
+  await reqJson('/api/libraries/lib_legacy_private', {
+    method: 'PATCH',
+    token: OWNER_TOK,
+    body: { shareable: false },
+  });
+  const alicePrivWhileOff = await fetch(`${base}/media/private/thumbs/${legPriv1}.jpg`, {
+    headers: { 'X-API-Token': aliceTok },
+  });
+  assert.equal(alicePrivWhileOff.status, 403);
+  const shareWhileOff = await reqJson('/api/libraries/lib_legacy_private/shares', {
+    method: 'POST',
+    token: OWNER_TOK,
+    body: { email: 'alice@test.local', permission: 'read' },
+  });
+  assert.equal(shareWhileOff.status, 403);
+
+  await reqJson('/api/libraries/lib_legacy_private', {
+    method: 'PATCH',
+    token: OWNER_TOK,
+    body: { shareable: true },
+  });
+  await reqJson(`/api/libraries/lib_legacy_private/shares/${aliceUid}`, { method: 'DELETE', token: OWNER_TOK });
+  const alicePrivAfterRevoke = await fetch(`${base}/media/private/thumbs/${legPriv1}.jpg`, {
+    headers: { 'X-API-Token': aliceTok },
+  });
+  assert.equal(alicePrivAfterRevoke.status, 403);
+
+  // 7B. Independent multi-select Search vs multi-select Upload + per-library ai_auto_classify!
+  // Turn OFF upload on existing libs first, then create LibB (AI ON, Search OFF, Upload ON) + LibC (AI OFF, Search OFF, Upload ON)
+  for (const l of (await reqJson('/api/libraries', { token: OWNER_TOK })).json.libraries) {
+    if (l.is_upload_target) {
+      await reqJson(`/api/libraries/${l.id}`, { method: 'PATCH', token: OWNER_TOK, body: { is_upload_target: false } });
+    }
+  }
+  const libB = (await reqJson('/api/libraries', {
+    method: 'POST',
+    token: OWNER_TOK,
+    body: { name: '仓库B_AI开', enabled: false, is_upload_target: true, ai_auto_classify: true },
+  })).json.library;
+  const libC = (await reqJson('/api/libraries', {
+    method: 'POST',
+    token: OWNER_TOK,
+    body: { name: '仓库C_AI关', enabled: false, is_upload_target: true, ai_auto_classify: false },
+  })).json.library;
+  assert.equal(libB.enabled, false);
+  assert.equal(libB.is_upload_target, true);
+  assert.equal(libB.ai_auto_classify, true);
+  assert.equal(libC.enabled, false);
+  assert.equal(libC.is_upload_target, true);
+  assert.equal(libC.ai_auto_classify, false);
+
+  const qPath = path.join(usersDir, 'tagging_queue.jsonl');
+  const qLinesBefore = fs.existsSync(qPath) ? fs.readFileSync(qPath, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+
+  // Upload 1 file ONCE -> fans out into BOTH LibB and LibC without forcing search enabled!
+  const dualBuf = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47]), crypto.randomBytes(1024)]);
+  const dualSha = sha256Hex(dualBuf);
+  const upDual = await fetch(`${base}/api/sync/upload`, {
+    method: 'POST',
+    headers: {
+      'X-API-Token': OWNER_TOK,
+      'X-File-Sha256': dualSha,
+      'X-Folder': encodeURIComponent('双库测试'),
+      'X-Filename': encodeURIComponent('dual.png'),
+      'X-Mime-Type': 'image/png',
+    },
+    body: dualBuf,
+  });
+  assert.equal(upDual.status, 201);
+  const dualJson = await upDual.json();
+  assert.deepEqual(dualJson.library_ids.sort(), [libB.id, libC.id].sort());
+  const itemB = dualJson.items.find((x) => x.library_id === libB.id);
+  const itemC = dualJson.items.find((x) => x.library_id === libC.id);
+  assert.equal(itemB.tag_status, 'pending');
+  assert.equal(itemC.tag_status, 'disabled');
+
+  // Verify tagging queue increased by EXACTLY 1 (LibB queued, LibC skipped!)
+  const qLinesAfter = fs.readFileSync(qPath, 'utf8').trim().split('\n').filter(Boolean).length;
+  assert.equal(qLinesAfter - qLinesBefore, 1);
+
+  // Delete from LibB -> LibC copy remains 100% intact and downloadable!
+  await reqJson(`/api/libraries/${libB.id}/items/${dualJson.id}`, { method: 'DELETE', token: OWNER_TOK });
+  const cDownload = await fetch(`${base}${itemC.original_url}`, { headers: { 'X-API-Token': OWNER_TOK } });
+  assert.equal(cDownload.status, 200);
+  assert.equal(sha256Hex(Buffer.from(await cDownload.arrayBuffer())), dualSha);
+  await reqJson(`/api/libraries/${libB.id}`, { method: 'DELETE', token: OWNER_TOK });
+  await reqJson(`/api/libraries/${libC.id}`, { method: 'DELETE', token: OWNER_TOK });
 
   // 8. Sharing legacy samples works & revoking immediately cuts access!
   const legShare = await reqJson('/api/libraries/lib_legacy_samples/shares', {

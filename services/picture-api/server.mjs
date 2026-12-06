@@ -254,6 +254,16 @@ function resolveAuth(req, urlObj) {
  * Gathers all visible items across the user's currently ENABLED accessible libraries
  * (strictly respecting library isolation, per-user enable/disable toggles, and deleted tombstones).
  */
+function linkOrCopyFile(srcPath, dstPath) {
+  if (fs.existsSync(dstPath)) return;
+  fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+  try {
+    fs.linkSync(srcPath, dstPath);
+  } catch {
+    fs.copyFileSync(srcPath, dstPath);
+  }
+}
+
 function getEnabledItemsForAuth(auth, filterLibId = '') {
   const libs = usersStore.listAccessibleLibraries(auth, getActiveLegacyCounts());
   const out = [];
@@ -269,7 +279,7 @@ function getEnabledItemsForAuth(auth, filterLibId = '') {
         }
       }
     } else if (lib.kind === 'legacy_private') {
-      if (auth.isOwner && auth.canAccessPrivate) {
+      if (auth.canAccessPrivate && usersStore.canUserReadLibrary(auth, LIB_LEGACY_PRIVATE)) {
         for (const it of state.privateItems) {
           if (!usersStore.isLegacyItemDeleted(it.id)) {
             out.push(it);
@@ -677,7 +687,7 @@ export function createAppServer() {
         const legacy = getActiveLegacyCounts();
         const libs = usersStore.listAccessibleLibraries(auth, legacy);
         const enabledItems = getEnabledItemsForAuth(auth);
-        const uploadTarget = libs.find((l) => l.is_upload_target);
+        const uploadTargets = libs.filter((l) => l.is_upload_target);
         const usedBytes = usersStore.getUserUsedBytes(auth.userId);
         return sendJson(res, 200, {
           user_id: auth.userId,
@@ -691,8 +701,11 @@ export function createAppServer() {
           total_items: enabledItems.length,
           enabled_library_count: libs.filter((l) => l.enabled).length,
           total_library_count: libs.length,
-          upload_library_id: uploadTarget?.id || '',
-          upload_library_name: uploadTarget?.name || '',
+          upload_library_count: uploadTargets.length,
+          upload_library_ids: uploadTargets.map((l) => l.id),
+          upload_library_names: uploadTargets.map((l) => l.name),
+          upload_library_id: uploadTargets[0]?.id || '',
+          upload_library_name: uploadTargets.map((l) => l.name).join('、'),
           used_bytes: usedBytes,
           quota_max_bytes: auth.quotaMaxBytes,
           quota_max_items: auth.quotaMaxItems,
@@ -747,7 +760,9 @@ export function createAppServer() {
         const resCreate = usersStore.createLibrary(auth, {
           name: body.name,
           enabled: body.enabled !== false,
-          setUploadTarget: Boolean(body.set_upload_target),
+          isUploadTarget: body.is_upload_target !== undefined ? Boolean(body.is_upload_target) : Boolean(body.set_upload_target),
+          shareable: body.shareable !== false,
+          aiAutoClassify: body.ai_auto_classify !== false,
         });
         if (!resCreate.ok) return sendJson(res, resCreate.status, { ok: false, error: resCreate.error });
         const libs = usersStore.listAccessibleLibraries(auth, getActiveLegacyCounts());
@@ -815,10 +830,17 @@ export function createAppServer() {
       const mLibOne = pathname.match(/^\/api\/libraries\/(lib_[a-z0-9_]+)$/i);
       if (mLibOne && req.method === 'PATCH') {
         const body = JSON.parse((await readBody(req)) || '{}');
+        const uploadFlag = body.is_upload_target !== undefined
+          ? Boolean(body.is_upload_target)
+          : body.set_upload_target !== undefined
+            ? Boolean(body.set_upload_target)
+            : undefined;
         const resUpd = usersStore.updateLibrary(auth, mLibOne[1], {
           name: body.name,
           enabled: body.enabled,
-          setUploadTarget: body.set_upload_target,
+          isUploadTarget: uploadFlag,
+          shareable: body.shareable,
+          aiAutoClassify: body.ai_auto_classify,
         });
         if (!resUpd.ok) return sendJson(res, resUpd.status, { ok: false, error: resUpd.error });
         const libs = usersStore.listAccessibleLibraries(auth, getActiveLegacyCounts());
@@ -835,25 +857,33 @@ export function createAppServer() {
         return sendJson(res, 200, { ok: true, action: resDel.action, libraries: libs });
       }
 
-      // ==================== Lossless Multi-Format Sync Endpoints ====================
+      // ==================== Lossless Multi-Format Multi-Target Sync Endpoints ====================
 
       if (pathname === '/api/sync/check-hashes' && req.method === 'POST') {
         if (auth.role === 'staff') {
           return sendJson(res, 403, { ok: false, error: '只读口令不支持上传同步' });
         }
         const body = JSON.parse((await readBody(req, 256 * 1024)) || '{}');
-        const targetLib = usersStore.resolveWritableTargetLib(auth, String(body.library_id || '').trim());
-        if (!targetLib) {
-          return sendJson(res, 400, { ok: false, error: '未找到可用的目标图片仓库，请先在仓库管理中新建或选择' });
+        const reqIds = Array.isArray(body.library_ids)
+          ? body.library_ids
+          : body.library_id
+            ? [body.library_id]
+            : [];
+        const targetLibs = usersStore.resolveWritableTargetLibs(auth, reqIds);
+        if (targetLibs.length === 0) {
+          return sendJson(res, 400, { ok: false, error: '尚未勾选「上传仓库」，请先在图片仓库管理中勾选至少 1 个上传仓库' });
         }
         const hashes = Array.isArray(body.hashes) ? body.hashes.slice(0, 500) : [];
-        const existing = usersStore.checkExistingHashes(targetLib.id, hashes);
-        const ownerQuota = usersStore.getUserQuotaBytes(targetLib.owner_id);
-        const ownerUsed = usersStore.getUserUsedBytes(targetLib.owner_id);
+        const targetIds = targetLibs.map((l) => l.id);
+        const existing = usersStore.checkExistingHashesAcrossLibs(targetIds, hashes);
+        const ownerQuota = usersStore.getUserQuotaBytes(auth.userId);
+        const ownerUsed = usersStore.getUserUsedBytes(auth.userId);
         return sendJson(res, 200, {
           ok: true,
-          library_id: targetLib.id,
-          library_name: targetLib.name,
+          library_ids: targetIds,
+          library_names: targetLibs.map((l) => l.name),
+          library_id: targetIds[0],
+          library_name: targetLibs.map((l) => l.name).join('、'),
           existing,
           used_bytes: ownerUsed,
           quota_max_bytes: ownerQuota,
@@ -865,10 +895,17 @@ export function createAppServer() {
         if (auth.role === 'staff') {
           return sendJson(res, 403, { ok: false, error: '只读口令不支持上传同步' });
         }
-        const reqLibId = String(req.headers['x-library-id'] || urlObj.searchParams.get('library_id') || '').trim();
-        const targetLib = usersStore.resolveWritableTargetLib(auth, reqLibId);
-        if (!targetLib) {
-          return sendJson(res, 403, { ok: false, error: '无权上传到目标图片仓库，请先在仓库管理中选择可写仓库' });
+        const rawIdsHdr = String(
+          req.headers['x-library-ids'] ||
+            req.headers['x-library-id'] ||
+            urlObj.searchParams.get('library_ids') ||
+            urlObj.searchParams.get('library_id') ||
+            ''
+        ).trim();
+        const reqIds = rawIdsHdr ? rawIdsHdr.split(',').map((s) => s.trim()).filter(Boolean) : [];
+        const targetLibs = usersStore.resolveWritableTargetLibs(auth, reqIds);
+        if (targetLibs.length === 0) {
+          return sendJson(res, 403, { ok: false, error: '尚未勾选可写的「上传仓库」，请先在仓库管理中勾选' });
         }
 
         const origName = safeDecodeHeader(req.headers['x-filename']) || 'upload.jpg';
@@ -885,8 +922,9 @@ export function createAppServer() {
           return sendJson(res, 415, { ok: false, error: `不支持的媒体格式：${origName}` });
         }
 
-        const ownerUsed = usersStore.getUserUsedBytes(targetLib.owner_id);
-        const ownerQuota = usersStore.getUserQuotaBytes(targetLib.owner_id);
+        const primaryLib = targetLibs[0];
+        const ownerUsed = usersStore.getUserUsedBytes(primaryLib.owner_id);
+        const ownerQuota = usersStore.getUserQuotaBytes(primaryLib.owner_id);
         const remainingQuota = ownerQuota - ownerUsed;
         if (remainingQuota <= 0) {
           return sendJson(res, 413, { ok: false, error: '仓库所属账号存储空间已满' });
@@ -899,8 +937,8 @@ export function createAppServer() {
           return sendJson(res, 413, { ok: false, error: '剩余存储空间不足以容纳此文件' });
         }
 
-        const libDir = usersStore.ensureCustomLibDirs(targetLib.id);
-        const tmpPath = path.join(libDir, 'originals', `.tmp_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
+        const primaryDir = usersStore.ensureCustomLibDirs(primaryLib.id);
+        const tmpPath = path.join(primaryDir, 'originals', `.tmp_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
 
         let streamed;
         try {
@@ -922,18 +960,18 @@ export function createAppServer() {
         }
 
         const assetId = streamed.sha256.slice(0, 16);
-        const finalOrigPath = path.join(libDir, 'originals', `${assetId}.${fmt.ext}`);
-        if (fs.existsSync(finalOrigPath)) {
+        const primaryOrigPath = path.join(primaryDir, 'originals', `${assetId}.${fmt.ext}`);
+        if (fs.existsSync(primaryOrigPath)) {
           try { fs.unlinkSync(tmpPath); } catch {}
         } else {
-          fs.renameSync(tmpPath, finalOrigPath);
+          fs.renameSync(tmpPath, primaryOrigPath);
         }
 
         const capDate = takenAtMs > 946684800000
           ? new Date(takenAtMs).toISOString().slice(0, 10)
           : new Date().toISOString().slice(0, 10);
 
-        const resUpsert = usersStore.upsertUploadedAsset(targetLib, auth.userId, {
+        const assetPayload = {
           id: assetId,
           sha256: streamed.sha256,
           folder,
@@ -946,16 +984,34 @@ export function createAppServer() {
           w: width,
           h: height,
           cap: capDate,
-        });
+        };
 
-        return sendJson(res, resUpsert.deduplicated ? 200 : 201, {
+        // Fan out to ALL selected upload target libraries via zero-extra-bandwidth hardlink/copy
+        let allDedup = true;
+        const resultItems = [];
+        for (let i = 0; i < targetLibs.length; i++) {
+          const lib = targetLibs[i];
+          if (i > 0) {
+            const libDir = usersStore.ensureCustomLibDirs(lib.id);
+            const dstOrigPath = path.join(libDir, 'originals', `${assetId}.${fmt.ext}`);
+            linkOrCopyFile(primaryOrigPath, dstOrigPath);
+          }
+          const resUpsert = usersStore.upsertUploadedAsset(lib, auth.userId, assetPayload);
+          if (!resUpsert.deduplicated) allDedup = false;
+          resultItems.push(formatApiItem(auth, resUpsert.item));
+        }
+
+        const targetIds = targetLibs.map((l) => l.id);
+        return sendJson(res, allDedup ? 200 : 201, {
           ok: true,
-          deduplicated: resUpsert.deduplicated,
+          deduplicated: allDedup,
           id: assetId,
-          library_id: targetLib.id,
+          library_id: targetIds[0],
+          library_ids: targetIds,
           sha256: streamed.sha256,
-          thumb_upload_url: `/api/sync/thumb?id=${assetId}&library_id=${targetLib.id}`,
-          item: formatApiItem(auth, resUpsert.item),
+          thumb_upload_url: `/api/sync/thumb?id=${assetId}&library_ids=${targetIds.join(',')}`,
+          item: resultItems[0],
+          items: resultItems,
         });
       }
 
@@ -967,22 +1023,40 @@ export function createAppServer() {
         if (!/^[0-9a-f]{16}$/.test(assetId)) {
           return sendJson(res, 400, { ok: false, error: 'Invalid asset id' });
         }
-        const reqLibId = String(urlObj.searchParams.get('library_id') || req.headers['x-library-id'] || '').trim();
-        const targetLib = usersStore.resolveWritableTargetLib(auth, reqLibId);
-        if (!targetLib) {
+        const rawIds = String(
+          urlObj.searchParams.get('library_ids') ||
+            urlObj.searchParams.get('library_id') ||
+            req.headers['x-library-ids'] ||
+            req.headers['x-library-id'] ||
+            ''
+        ).trim();
+        const reqIds = rawIds ? rawIds.split(',').map((s) => s.trim()).filter(Boolean) : [];
+        const targetLibs = usersStore.resolveWritableTargetLibs(auth, reqIds);
+        if (targetLibs.length === 0) {
           return sendJson(res, 403, { ok: false, error: 'Invalid or read-only target library' });
         }
-        const libDir = usersStore.ensureCustomLibDirs(targetLib.id);
-        const tmpThumb = path.join(libDir, 'thumbs', `.tmp_${assetId}_${Date.now()}`);
+        const primaryDir = usersStore.ensureCustomLibDirs(targetLibs[0].id);
+        const tmpThumb = path.join(primaryDir, 'thumbs', `.tmp_${assetId}_${Date.now()}`);
         try {
           const streamed = await streamRequestToTempFile(req, tmpThumb, MAX_THUMB_BYTES);
           if (streamed.bytes < 64) {
             try { fs.unlinkSync(tmpThumb); } catch {}
             return sendJson(res, 400, { ok: false, error: 'Thumbnail too small' });
           }
-          fs.renameSync(tmpThumb, path.join(libDir, 'thumbs', `${assetId}.jpg`));
-          usersStore.markAssetHasThumb(targetLib.id, assetId);
-          return sendJson(res, 200, { ok: true, id: assetId, library_id: targetLib.id, bytes: streamed.bytes });
+          const primaryThumb = path.join(primaryDir, 'thumbs', `${assetId}.jpg`);
+          fs.renameSync(tmpThumb, primaryThumb);
+          usersStore.markAssetHasThumb(targetLibs[0].id, assetId);
+          for (let i = 1; i < targetLibs.length; i++) {
+            const libDir = usersStore.ensureCustomLibDirs(targetLibs[i].id);
+            linkOrCopyFile(primaryThumb, path.join(libDir, 'thumbs', `${assetId}.jpg`));
+            usersStore.markAssetHasThumb(targetLibs[i].id, assetId);
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            id: assetId,
+            library_ids: targetLibs.map((l) => l.id),
+            bytes: streamed.bytes,
+          });
         } catch (err) {
           return sendJson(res, 400, { ok: false, error: `缩略图上传失败：${err.message}` });
         }
@@ -1024,7 +1098,7 @@ export function createAppServer() {
           ? enabledItems.filter((i) => i.scope === 'private_family').length
           : 0;
         const folderInfo = listFoldersForItems(enabledItems, canAccessPrivate ? 'all' : 'sample');
-        const uploadTarget = libs.find((l) => l.is_upload_target);
+        const uploadTargets = libs.filter((l) => l.is_upload_target);
         const usedBytes = usersStore.getUserUsedBytes(auth.userId);
         return sendJson(res, 200, {
           loaded_at: state.loadedAt,
@@ -1041,8 +1115,11 @@ export function createAppServer() {
           folder_count: folderInfo.folders.length,
           enabled_library_count: libs.filter((l) => l.enabled).length,
           total_library_count: libs.length,
-          upload_library_id: uploadTarget?.id || '',
-          upload_library_name: uploadTarget?.name || '',
+          upload_library_count: uploadTargets.length,
+          upload_library_ids: uploadTargets.map((l) => l.id),
+          upload_library_names: uploadTargets.map((l) => l.name),
+          upload_library_id: uploadTargets[0]?.id || '',
+          upload_library_name: uploadTargets.map((l) => l.name).join('、'),
           used_bytes: usedBytes,
           quota_max_bytes: auth.quotaMaxBytes,
           quota_max_items: auth.quotaMaxItems,
@@ -1203,10 +1280,10 @@ export function createAppServer() {
         return serveMediaFile(req, res, SAMPLES_ROOT, mSample[1], mSample[2]);
       }
 
-      // Legacy private family media: STRICTLY locked to owner ONLY (never shareable!)
+      // Legacy private family media: follows owner's shareable toggle & explicit shares cleanly
       const mPrivate = pathname.match(/^\/media\/private\/(thumbs|previews)\/([0-9a-f]{16}\.jpg)$/i);
       if (mPrivate && (req.method === 'GET' || req.method === 'HEAD')) {
-        if (!auth.isOwner || !canAccessPrivate) {
+        if (!canAccessPrivate || !usersStore.canUserReadLibrary(auth, LIB_LEGACY_PRIVATE)) {
           return sendJson(res, 403, { error: 'Private media forbidden' });
         }
         return serveMediaFile(req, res, PRIVATE_ROOT, mPrivate[1], mPrivate[2]);

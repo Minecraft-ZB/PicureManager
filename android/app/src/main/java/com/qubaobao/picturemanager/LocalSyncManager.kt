@@ -355,15 +355,16 @@ object LocalSyncManager {
             try {
                 val url = Prefs.getServerUrl(appCtx)
                 val tok = Prefs.getApiToken(appCtx)
-                emit(SyncProgress(true, "正在连接目标图片仓库..."))
+                emit(SyncProgress(true, "正在连接目标上传仓库..."))
                 val targetCheck = ApiClient.checkSyncHashes(url, tok, emptyList())
-                val targetLibId = targetCheck.libraryId
-                val targetLibName = targetCheck.libraryName.ifBlank { "当前仓库" }
+                val targetLibIds = targetCheck.libraryIds
+                val targetLibKey = targetLibIds.sorted().joinToString(",")
+                val targetLibName = targetCheck.libraryName.ifBlank { "${targetLibIds.size}个仓库" }
                 emit(SyncProgress(true, "正在扫描 ${whitelist.size} 个目录 →「$targetLibName」..."))
                 val entries = queryWhitelistedEntries(appCtx, whitelist)
                 val candidates = mutableListOf<LocalMediaEntry>()
                 for (e in entries) {
-                    val scopedKey = "$targetLibId|${e.cacheKey()}"
+                    val scopedKey = "$targetLibKey|${e.cacheKey()}"
                     if (Prefs.isLocalMediaSynced(appCtx, scopedKey)) {
                         skipped++
                     } else {
@@ -392,14 +393,14 @@ object LocalSyncManager {
                     if (hashed.isEmpty()) continue
 
                     val serverExisting = try {
-                        ApiClient.checkSyncHashes(url, tok, hashed.map { it.second }, targetLibId).existing
+                        ApiClient.checkSyncHashes(url, tok, hashed.map { it.second }, targetLibIds).existing
                     } catch (_: Exception) {
                         emptySet()
                     }
 
                     for ((entry, sha) in hashed) {
                         processed++
-                        val scopedKey = "$targetLibId|${entry.cacheKey()}"
+                        val scopedKey = "$targetLibKey|${entry.cacheKey()}"
                         if (sha.lowercase() in serverExisting) {
                             Prefs.markLocalMediaSynced(appCtx, scopedKey, sha)
                             skipped++
@@ -420,7 +421,7 @@ object LocalSyncManager {
                             durationMs = entry.durationMs,
                             takenAtMs = entry.dateTakenMs,
                             sizeBytes = entry.sizeBytes,
-                            libraryId = targetLibId,
+                            libraryIds = targetLibIds,
                         )
                         if (res.ok) {
                             Prefs.markLocalMediaSynced(appCtx, scopedKey, sha)
@@ -430,12 +431,12 @@ object LocalSyncManager {
                                 uploaded++
                                 val thumb = generateThumbnailJpeg(appCtx, entry)
                                 if (thumb != null && res.assetId.isNotBlank()) {
-                                    ApiClient.uploadThumbBytes(url, tok, res.assetId, thumb, res.libraryId.ifBlank { targetLibId })
+                                    ApiClient.uploadThumbBytes(url, tok, res.assetId, thumb, res.libraryIds.ifEmpty { targetLibIds })
                                 }
                             }
                         } else {
                             failed++
-                            if (res.error.contains("空间") || res.error.contains("401") || res.error.contains("无权")) {
+                            if (res.error.contains("空间") || res.error.contains("401") || res.error.contains("无权") || res.error.contains("尚未勾选")) {
                                 emit(SyncProgress(false, "⚠️ 同步中止：${res.error}", uploaded, skipped, failed))
                                 return@execute
                             }
