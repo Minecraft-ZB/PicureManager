@@ -118,16 +118,24 @@ def to_legacy_sample_record(asset_id: str, res_obj: dict) -> dict:
     ocr = (res_obj.get("ocr_text") or "").strip()
     if ocr and ocr not in aliases and len(ocr) <= 40:
         aliases.append(ocr)
+    cat = (res_obj.get("category") or "car_mod_sample").strip()
+    brand = (res_obj.get("brand") or "").strip()
+    model = (res_obj.get("model") or "").strip()
+    kit = (res_obj.get("kit") or "").strip()
+    standalone = bool(res_obj.get("standalone", False))
+    # Auto-promote car parts/accessories tagged as product_or_part into car_mod_sample so gcp_ingest_postgres activates them
+    if cat == "product_or_part" and (brand or model or kit or standalone):
+        cat = "car_mod_sample"
     return {
         "asset_id": asset_id,
-        "media_category": res_obj.get("category") or "car_mod_sample",
-        "brand": res_obj.get("brand") or "",
-        "model": res_obj.get("model") or "",
+        "media_category": cat,
+        "brand": brand,
+        "model": model,
         "generation_or_year": res_obj.get("year") or "",
-        "kit_or_style": res_obj.get("kit") or "",
+        "kit_or_style": kit,
         "part_or_view": res_obj.get("parts") or [],
         "color": res_obj.get("color") or "",
-        "is_standalone_part": bool(res_obj.get("standalone", False)),
+        "is_standalone_part": standalone,
         "search_aliases": aliases[:16],
         "summary_zh": res_obj.get("summary") or "",
         "confidence": res_obj.get("confidence") or "medium",
