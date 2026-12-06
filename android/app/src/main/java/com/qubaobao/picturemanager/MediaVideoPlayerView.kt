@@ -99,6 +99,7 @@ class MediaVideoPlayerView(
     }
 
     init {
+        tag = "qbb_video_player"
         setBackgroundColor(Color.BLACK)
 
         videoView = VideoView(ctx)

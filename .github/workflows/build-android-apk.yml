@@ -88,7 +88,14 @@ jobs:
 
       - name: Build Debug APK
         working-directory: android
-        run: gradle assembleDebug --no-daemon --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee /tmp/gradle.log || {
+            grep -E "^e: |FAILURE:|What went wrong|Compilation error|error:" /tmp/gradle.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          }
 
       - name: Rename APK Artifact
         run: |

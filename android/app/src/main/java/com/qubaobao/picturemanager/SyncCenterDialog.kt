@@ -481,10 +481,11 @@ object SyncCenterDialog {
 
         // ==================== Reactive Album List Rendering ====================
         // Sort initially so already-selected albums appear right at the top
-        val sortedFolders = folders.sortedWith(
-            compareByDescending<LocalFolderSummary> { draftFolders.contains(it.name) }
-                .thenByDescending { it.totalCount }
-        )
+        val sortedFolders = folders.sortedWith(Comparator { a, b ->
+            val aSel = if (draftFolders.contains(a.name)) 1 else 0
+            val bSel = if (draftFolders.contains(b.name)) 1 else 0
+            if (aSel != bSel) bSel.compareTo(aSel) else b.totalCount.compareTo(a.totalCount)
+        })
 
         fun estimateFolderMatchingCount(f: LocalFolderSummary): Int {
             var total = 0
@@ -602,7 +603,7 @@ object SyncCenterDialog {
                 row.setOnClickListener {
                     if (draftFolders.contains(f.name)) draftFolders.remove(f.name)
                     else draftFolders.add(f.name)
-                    renderAlbumList()
+                    refreshSummariesRef?.invoke()
                 }
                 albumListContainer.addView(row, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -610,7 +611,7 @@ object SyncCenterDialog {
             }
         }
 
-        refreshSummariesRef = ::renderAlbumList
+        refreshSummariesRef = { renderAlbumList() }
 
         albumSearchEt.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}

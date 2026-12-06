@@ -2795,9 +2795,9 @@ class FloatingSearchService : Service() {
                 if (pos in previewItems.indices && pos != idx) {
                     idx = pos
                     for (i in 0 until pagerRv.childCount) {
-                        val vh = pagerRv.getChildViewHolder(pagerRv.getChildAt(i)) as? PreviewPagerAdapter.PVH ?: continue
-                        if (vh.bindingAdapterPosition != pos) {
-                            vh.videoPlayer.pausePlayback()
+                        val child = pagerRv.getChildAt(i) ?: continue
+                        if (pagerRv.getChildAdapterPosition(child) != pos) {
+                            child.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")?.pausePlayback()
                         }
                     }
                     bindMeta()

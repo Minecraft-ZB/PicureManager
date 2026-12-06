@@ -155,26 +155,26 @@ class GalleryTabController(
     fun pauseActiveVideo() {
         if (!::viewerPager.isInitialized) return
         for (i in 0 until viewerPager.childCount) {
-            val vh = viewerPager.getChildViewHolder(viewerPager.getChildAt(i)) as? ViewerPagerAdapter.VVH
-            vh?.video?.pausePlayback()
+            val v = viewerPager.getChildAt(i)?.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")
+            v?.pausePlayback()
         }
     }
 
     private fun stopAllVisibleVideos() {
         if (!::viewerPager.isInitialized) return
         for (i in 0 until viewerPager.childCount) {
-            val vh = viewerPager.getChildViewHolder(viewerPager.getChildAt(i)) as? ViewerPagerAdapter.VVH
-            vh?.video?.stopAndReset()
+            val v = viewerPager.getChildAt(i)?.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")
+            v?.stopAndReset()
         }
     }
 
     private fun pauseOtherVideos(activePos: Int) {
         if (!::viewerPager.isInitialized) return
         for (i in 0 until viewerPager.childCount) {
-            val child = viewerPager.getChildAt(i)
-            val vh = viewerPager.getChildViewHolder(child) as? ViewerPagerAdapter.VVH ?: continue
-            if (vh.bindingAdapterPosition != activePos) {
-                vh.video.pausePlayback()
+            val child = viewerPager.getChildAt(i) ?: continue
+            val pos = viewerPager.getChildAdapterPosition(child)
+            if (pos != activePos) {
+                child.findViewWithTag<MediaVideoPlayerView>("qbb_video_player")?.pausePlayback()
             }
         }
     }
