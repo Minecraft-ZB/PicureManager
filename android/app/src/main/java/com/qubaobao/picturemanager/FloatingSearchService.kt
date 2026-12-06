@@ -3364,9 +3364,10 @@ class FloatingSearchService : Service() {
             netPool.execute {
                 var latest: List<QuickTagItem>? = null
                 for (t in tokens) latest = ApiClient.addQuickTag(url, tok, t) ?: latest
+                val finalLatest = latest
                 mainHandler.post {
-                    if (latest != null && tagEditorContainer === overlay) {
-                        quickTags = latest
+                    if (finalLatest != null && tagEditorContainer === overlay) {
+                        quickTags = finalLatest
                         renderChips()
                         Toast.makeText(this, "⭐ 已存为常用快捷标签", Toast.LENGTH_SHORT).show()
                     }

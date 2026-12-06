@@ -360,8 +360,8 @@ object WeChatSender {
 
     /**
      * Channel C (100% Zero-Compression Original File Forward via WeChat ShareImgUI application/octet-stream):
-     * WeChat's external ShareImgUI compresses image/* unconditionally, but forwards application/octet-stream
-     * byte-for-byte intact as a lossless file attachment (no quality loss, no resize!).
+     * WeChat's external ShareImgUI compresses image MIME types unconditionally, but forwards
+     * application/octet-stream byte-for-byte intact as a lossless file attachment (no quality loss, no resize!).
      */
     fun shareMediaAsFileToWeChat(
         ctx: Context,
