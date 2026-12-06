@@ -136,6 +136,8 @@ export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
   const mediaKind = row.media_kind || (row.ext === 'gif' ? 'gif' : VIDEO_EXTS.has(row.ext) ? 'video' : 'image');
   const origBase = row.orig_name ? path.basename(row.orig_name, path.extname(row.orig_name)) : '';
   const extraAliases = [];
+  if (row.folder) extraAliases.push(row.folder);
+  if (row.ocr_text) extraAliases.push(row.ocr_text);
   if (origBase) extraAliases.push(origBase);
   if (row.ext) extraAliases.push(row.ext);
   if (mediaKind === 'gif') extraAliases.push('gif', '动图', '表情', '动态图');
@@ -198,6 +200,14 @@ export class UsersStore {
       : envRetention > 0
         ? envRetention
         : DEFAULT_TRASH_RETENTION_MS;
+
+    const envLease = Number(process.env.PM_TAG_LEASE_MS || 0);
+    this.tagLeaseMs = Number(opts.tagLeaseMs || 0) > 0
+      ? Number(opts.tagLeaseMs)
+      : envLease > 0
+        ? envLease
+        : 10 * 60 * 1000;
+    this.videoThumbGraceMs = Number(opts.videoThumbGraceMs ?? 15 * 1000);
 
     this.usersData = { users: {} };
     this.sessionsData = { sessions: {} };
@@ -1647,6 +1657,298 @@ export class UsersStore {
     atomicWriteJson(catPath, doc);
     this.invalidateLibraryCatalog(libId);
     return true;
+  }
+
+  // ==================== Pluggable Async AI Tagging Queue ====================
+
+  getTaggingStats(nowMs = Date.now()) {
+    let pending = 0;
+    let processing = 0;
+    let done = 0;
+    let failed = 0;
+    let disabled = 0;
+    let recentTaggedAt = '';
+
+    for (const lib of Object.values(this.librariesData.libraries || {})) {
+      const catPath = this.getCustomLibCatalogPath(lib.id);
+      if (!catPath || !fs.existsSync(catPath)) continue;
+      const doc = readJsonSafe(catPath, { items: [] });
+      const aiOn = lib.ai_auto_classify !== false;
+      for (const row of doc.items || []) {
+        const st = String(row.tag_status || 'done');
+        if (st === 'done') {
+          done++;
+          if (row.tagged_at && row.tagged_at > recentTaggedAt) recentTaggedAt = row.tagged_at;
+        } else if (st === 'failed') {
+          failed++;
+        } else if (st === 'disabled' || !aiOn) {
+          disabled++;
+        } else if (st === 'processing') {
+          const claimedMs = Date.parse(row.tag_claimed_at || '') || 0;
+          if (nowMs - claimedMs >= this.tagLeaseMs && (row.tag_attempts || 0) < 3) {
+            pending++;
+          } else {
+            processing++;
+          }
+        } else {
+          pending++;
+        }
+      }
+    }
+    return {
+      pending,
+      processing,
+      done,
+      failed,
+      disabled,
+      recent_tagged_at: recentTaggedAt,
+    };
+  }
+
+  claimPendingTaggingItems(limit = 10, workerId = 'worker', opts = {}) {
+    const maxItems = Math.max(1, Math.min(30, Number(limit) || 10));
+    const nowMs = Number(opts.nowMs || Date.now());
+    const nowIso = new Date(nowMs).toISOString();
+    const skipGrace = Boolean(opts.skipThumbGrace);
+    const candidates = [];
+
+    for (const lib of Object.values(this.librariesData.libraries || {})) {
+      if (lib.ai_auto_classify === false) continue;
+      const catPath = this.getCustomLibCatalogPath(lib.id);
+      if (!catPath || !fs.existsSync(catPath)) continue;
+      const doc = readJsonSafe(catPath, { version: 3, library_id: lib.id, items: [] });
+      for (const row of doc.items || []) {
+        const st = String(row.tag_status || 'done');
+        const attempts = Number(row.tag_attempts || 0);
+        if (attempts >= 3) continue;
+        let eligible = false;
+        if (st === 'pending') {
+          eligible = true;
+        } else if (st === 'processing') {
+          const claimedMs = Date.parse(row.tag_claimed_at || '') || 0;
+          if (nowMs - claimedMs >= this.tagLeaseMs) eligible = true;
+        }
+        if (!eligible) continue;
+
+        // Give newly uploaded videos a brief grace window so Android finishes uploading thumbs/<id>.jpg
+        if (!skipGrace && row.media_kind === 'video' && !row.has_thumb) {
+          const upMs = Date.parse(row.uploaded_at || '') || 0;
+          if (upMs > 0 && nowMs - upMs < this.videoThumbGraceMs) continue;
+        }
+        candidates.push({
+          lib,
+          catPath,
+          row,
+          sortKey: row.uploaded_at || '',
+        });
+      }
+    }
+
+    candidates.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
+    const picked = candidates.slice(0, maxItems);
+    if (picked.length === 0) return [];
+
+    // Group mutations by library so each catalog.json is written atomically once
+    const byLib = new Map();
+    for (const c of picked) {
+      if (!byLib.has(c.lib.id)) byLib.set(c.lib.id, []);
+      byLib.get(c.lib.id).push(c);
+    }
+
+    const claimed = [];
+    for (const [libId, entries] of byLib.entries()) {
+      const catPath = entries[0].catPath;
+      const lib = entries[0].lib;
+      const doc = readJsonSafe(catPath, { version: 3, library_id: libId, items: [] });
+      const wantedIds = new Set(entries.map((e) => e.row.id));
+      let touched = false;
+      for (const row of doc.items || []) {
+        if (!wantedIds.has(row.id)) continue;
+        row.tag_status = 'processing';
+        row.tag_claimed_at = nowIso;
+        row.tag_worker = String(workerId || 'worker').slice(0, 64);
+        row.tag_attempts = Number(row.tag_attempts || 0) + 1;
+        touched = true;
+        claimed.push({
+          library_id: libId,
+          library_name: lib.name,
+          owner_id: lib.owner_id,
+          scope: row.scope || (lib.kind === 'legacy_private' ? 'private_family' : 'sample'),
+          id: row.id,
+          ext: row.ext || 'jpg',
+          mime: row.mime || EXT_MIME_MAP[row.ext || 'jpg'] || 'image/jpeg',
+          media_kind: row.media_kind || 'image',
+          folder: row.folder || '',
+          orig_name: row.orig_name || '',
+          size_bytes: Number(row.size_bytes || 0),
+          duration_ms: Number(row.duration_ms || 0),
+          has_thumb: Boolean(row.has_thumb),
+          uploaded_at: row.uploaded_at || '',
+          media_url: `/api/tagging/media/${libId}/${row.id}?variant=auto`,
+          thumb_url: `/api/tagging/media/${libId}/${row.id}?variant=thumb`,
+          original_url: `/api/tagging/media/${libId}/${row.id}?variant=original`,
+        });
+      }
+      if (touched) {
+        atomicWriteJson(catPath, doc);
+        this.invalidateLibraryCatalog(libId);
+      }
+    }
+    return claimed;
+  }
+
+  applyTaggingResults(results = [], defaultModel = '') {
+    if (!Array.isArray(results) || results.length === 0) {
+      return { applied: 0, failed: 0, missing: 0 };
+    }
+    const cleanField = (v, maxLen = 40) => {
+      const s = String(v || '').trim().slice(0, maxLen);
+      if (!s || /^(未知|无|none|null|n\/a|unknown)$/i.test(s)) return '';
+      return s;
+    };
+    const normConf = (v) => {
+      if (typeof v === 'number' && Number.isFinite(v)) return Math.max(0, Math.min(1, v));
+      const s = String(v || '').toLowerCase().trim();
+      if (s === 'high') return 0.92;
+      if (s === 'medium') return 0.72;
+      if (s === 'low') return 0.45;
+      return 0.75;
+    };
+    const catAliasesMap = {
+      car_mod_sample: ['汽车改装', '改装样品'],
+      meme_or_sticker: ['表情包', '梗图', '斗图'],
+      anime_or_illustration: ['二次元', '动漫', '插画'],
+      product_or_part: ['配件', '零件', '实物'],
+      chat_screenshot: ['截图', '聊天记录'],
+      document_or_receipt: ['文档', '单据', '截图'],
+      portrait_or_life: ['人像', '生活照'],
+      scene_or_pet: ['风景', '日常'],
+    };
+
+    const byLib = new Map();
+    for (const r of results) {
+      if (!r || !r.library_id || !r.id) continue;
+      const lid = String(r.library_id).trim();
+      if (!byLib.has(lid)) byLib.set(lid, []);
+      byLib.get(lid).push(r);
+    }
+
+    const nowIso = new Date().toISOString();
+    let applied = 0;
+    let failed = 0;
+    let missing = 0;
+    const finalizedKeys = new Set();
+
+    for (const [libId, batch] of byLib.entries()) {
+      const catPath = this.getCustomLibCatalogPath(libId);
+      if (!catPath || !fs.existsSync(catPath)) {
+        missing += batch.length;
+        continue;
+      }
+      const doc = readJsonSafe(catPath, { version: 3, library_id: libId, items: [] });
+      const rowMap = new Map((doc.items || []).map((it) => [it.id, it]));
+      let touched = false;
+
+      for (const r of batch) {
+        const row = rowMap.get(String(r.id).trim());
+        if (!row) {
+          missing++;
+          continue;
+        }
+        const st = String(r.status || 'done').toLowerCase();
+        if (st === 'failed' || st === 'error') {
+          const attempts = Number(row.tag_attempts || 1);
+          row.tag_status = attempts >= 3 ? 'failed' : 'pending';
+          row.tag_error = String(r.error || 'tagging failed').slice(0, 200);
+          delete row.tag_claimed_at;
+          if (row.tag_status === 'failed') finalizedKeys.add(`${libId}|${row.id}`);
+          failed++;
+          touched = true;
+          continue;
+        }
+
+        const cat = String(r.category || r.media_category || 'other').trim().slice(0, 40);
+        const brand = cleanField(r.brand, 32);
+        const model = cleanField(r.model, 40);
+        const year = cleanField(r.year || r.generation_or_year, 24);
+        const kit = cleanField(r.kit || r.kit_or_style, 40);
+        const color = cleanField(r.color, 24);
+        const rawParts = Array.isArray(r.parts)
+          ? r.parts
+          : Array.isArray(r.part_or_view)
+            ? r.part_or_view
+            : Array.isArray(r.scene_tags)
+              ? r.scene_tags
+              : [];
+        const parts = [...new Set(rawParts.map((x) => cleanField(x, 28)).filter(Boolean))].slice(0, 12);
+        const ocrText = String(r.ocr_text || '').trim().replace(/\s+/g, ' ').slice(0, 240);
+        const summary = String(r.summary || r.summary_zh || '').trim().slice(0, 180);
+
+        const rawAliases = [
+          ...(Array.isArray(r.aliases) ? r.aliases : []),
+          ...(Array.isArray(r.search_aliases) ? r.search_aliases : []),
+          ...(catAliasesMap[cat] || []),
+          ...parts,
+        ];
+        if (ocrText) {
+          rawAliases.push(ocrText);
+          for (const seg of ocrText.split(/[，。！？、,.;:!?/|\\()\s]+/)) {
+            const s = seg.trim();
+            if (s.length >= 2) rawAliases.push(s);
+          }
+        }
+        const aliases = [...new Set(rawAliases.map((x) => String(x || '').trim().slice(0, 48)).filter(Boolean))].slice(0, 36);
+
+        row.cat = cat;
+        row.brand = brand;
+        row.model = model;
+        row.year = year;
+        row.kit = kit;
+        row.parts = parts;
+        row.color = color;
+        row.standalone = Boolean(r.standalone ?? r.is_standalone_part);
+        if (summary) row.summary = summary;
+        if (ocrText) row.ocr_text = ocrText;
+        row.aliases = aliases;
+        row.conf = normConf(r.conf ?? r.confidence);
+        row.tag_status = 'done';
+        row.tagged_at = nowIso;
+        row.tag_model = String(r.model_name || defaultModel || '').slice(0, 64);
+        delete row.tag_claimed_at;
+        delete row.tag_error;
+        finalizedKeys.add(`${libId}|${row.id}`);
+        applied++;
+        touched = true;
+      }
+
+      if (touched) {
+        atomicWriteJson(catPath, doc);
+        this.invalidateLibraryCatalog(libId);
+      }
+    }
+
+    // Compact tagging_queue.jsonl by removing completed/finalized entries
+    if (finalizedKeys.size > 0 && fs.existsSync(this.taggingQueueFile)) {
+      try {
+        const lines = fs.readFileSync(this.taggingQueueFile, 'utf8').split('\n').filter(Boolean);
+        const kept = [];
+        for (const line of lines) {
+          try {
+            const obj = JSON.parse(line);
+            if (!finalizedKeys.has(`${obj.library_id}|${obj.id}`)) kept.push(line);
+          } catch {
+            // drop malformed queue lines cleanly
+          }
+        }
+        const tmpQ = `${this.taggingQueueFile}.tmp_${process.pid}`;
+        fs.writeFileSync(tmpQ, kept.length ? `${kept.join('\n')}\n` : '', 'utf8');
+        fs.renameSync(tmpQ, this.taggingQueueFile);
+      } catch (err) {
+        console.warn('[users_store] failed to compact tagging queue:', err.message);
+      }
+    }
+
+    return { applied, failed, missing };
   }
 
   issueSession(userId, deviceLabel = 'Client') {

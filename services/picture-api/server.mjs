@@ -24,6 +24,11 @@ const { parseQuery, scoreItemAgainstQuery } = fuzzyMod;
 const PORT = Number(process.env.PORT || 8088);
 const API_TOKEN = (process.env.PM_API_TOKEN || '').trim();
 const STAFF_TOKEN = (process.env.PM_STAFF_TOKEN || '').trim();
+const TAGGER_TOKEN = (process.env.PM_TAGGER_TOKEN || '').trim();
+const VISION_API_URL = (process.env.PM_VISION_API_URL || '').trim();
+const VISION_API_KEY = (process.env.PM_VISION_API_KEY || '').trim();
+const VISION_MODEL = (process.env.PM_VISION_MODEL || '').trim();
+const DIRECT_VISION_ENABLED = Boolean(VISION_API_URL && VISION_API_KEY && VISION_MODEL);
 const SAMPLES_ROOT = path.resolve(process.env.SAMPLES_ROOT || '/data/samples');
 const PRIVATE_ROOT = path.resolve(process.env.PRIVATE_ROOT || '/data/private-media');
 const APK_ROOT = path.resolve(process.env.APK_ROOT || '/data/apk');
@@ -201,6 +206,21 @@ function resolveAuth(req, urlObj) {
         quotaMaxItems: owner?.quota_max_items || 100000,
         quotaMaxBytes: usersStore.getUserQuotaBytes('owner'),
         authType: 'legacy_token',
+        rawSessionToken: '',
+      };
+    }
+    if (TAGGER_TOKEN && safeEq(tok, TAGGER_TOKEN)) {
+      return {
+        userId: 'tagger_worker',
+        role: 'tagger',
+        isOwner: false,
+        isTagger: true,
+        canAccessPrivate: false,
+        email: '',
+        displayName: 'AI打标服务',
+        quotaMaxItems: 0,
+        quotaMaxBytes: 0,
+        authType: 'tagger_token',
         rawSessionToken: '',
       };
     }
@@ -413,6 +433,7 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
     color: item.color || '',
     standalone: Boolean(item.standalone),
     summary: item.summary || '',
+    ocr_text: item.ocr_text || '',
     conf: item.conf || 0,
     w: item.w || 0,
     h: item.h || 0,
@@ -549,6 +570,101 @@ function serveValidatedFile(req, res, full, allowedRootDir, cacheControl = 'priv
   fs.createReadStream(resolvedFull).pipe(res);
 }
 
+function resolveTaggingMediaFile(libId, assetId, variant = 'auto') {
+  const root = usersStore.getCustomLibMediaRoot(libId);
+  if (!root) return null;
+  const row = usersStore.getCustomLibItems(libId).find((it) => it.id === assetId);
+  if (!row) return null;
+
+  const thumbPath = path.join(root, 'thumbs', `${assetId}.jpg`);
+  const origPath = path.join(root, 'originals', `${assetId}.${row.ext}`);
+  const hasThumb = fs.existsSync(thumbPath);
+  const hasOrig = fs.existsSync(origPath);
+
+  if (variant === 'thumb') {
+    if (hasThumb) return { filePath: thumbPath, rootDir: root, mime: 'image/jpeg' };
+    if (hasOrig && row.media_kind !== 'video') return { filePath: origPath, rootDir: root, mime: row.mime || 'image/jpeg' };
+    return null;
+  }
+  if (variant === 'original') {
+    if (hasOrig) return { filePath: origPath, rootDir: root, mime: row.mime || 'application/octet-stream' };
+    return null;
+  }
+
+  // auto: crisp original for static images <= 4MB (maximizes OCR/detail accuracy), JPEG thumb for videos/GIFs/large files
+  const supportedDirectImage = row.media_kind === 'image' && ['jpg', 'jpeg', 'png', 'webp'].includes(String(row.ext || '').toLowerCase());
+  if (supportedDirectImage && hasOrig) {
+    try {
+      if (fs.statSync(origPath).size <= 4 * 1024 * 1024) {
+        return { filePath: origPath, rootDir: root, mime: row.mime || 'image/jpeg' };
+      }
+    } catch {}
+  }
+  if (hasThumb) return { filePath: thumbPath, rootDir: root, mime: 'image/jpeg' };
+  if (hasOrig && row.media_kind !== 'video') return { filePath: origPath, rootDir: root, mime: row.mime || 'image/jpeg' };
+  return null;
+}
+
+const DIRECT_VISION_PROMPT = `你是图库智能视觉分类与标签助手。请分析这张图片（若是视频则为视频关键帧）并只输出严格 JSON：
+{
+  "category": "car_mod_sample|meme_or_sticker|anime_or_illustration|product_or_part|chat_screenshot|document_or_receipt|portrait_or_life|scene_or_pet|other",
+  "brand": "若为汽车/改装件填标准中文品牌，否则空串",
+  "model": "若为汽车/改装件填标准中文车型，否则空串",
+  "year": "年代款或底盘代号，无则空串",
+  "kit": "改装套件风格，无则空串",
+  "parts": ["3到6个核心中文标签或车体部位，如 大灯、碳纤维饰条、猫耳女仆、表情包、小猪"],
+  "color": "主色调，无则空串",
+  "standalone": false,
+  "ocr_text": "完整抄录图片里清晰可见的中文或英文文字，无文字填闭空串",
+  "aliases": ["6到12个便于日常中文语音与关键字检索的同义词/短语/台词关键词"],
+  "summary": "15到45字自然简洁的中文画面描述",
+  "confidence": "high|medium|low"
+}`;
+
+async function maybeRunDirectVisionForItem(libId, assetId) {
+  if (!DIRECT_VISION_ENABLED) return;
+  const media = resolveTaggingMediaFile(libId, assetId, 'auto');
+  if (!media) return;
+  try {
+    const claimed = usersStore.claimPendingTaggingItems(1, 'direct-vision-api', { skipThumbGrace: true });
+    const hit = claimed.find((c) => c.library_id === libId && c.id === assetId);
+    if (!hit) return;
+    const b64 = fs.readFileSync(media.filePath).toString('base64');
+    const dataUrl = `data:${media.mime};base64,${b64}`;
+    const resp = await fetch(VISION_API_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${VISION_API_KEY}`,
+      },
+      body: JSON.stringify({
+        model: VISION_MODEL,
+        temperature: 0.1,
+        response_format: { type: 'json_object' },
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: `${DIRECT_VISION_PROMPT}\n目录名：${hit.folder}\n原文件名：${hit.orig_name}` },
+              { type: 'image_url', image_url: { url: dataUrl } },
+            ],
+          },
+        ],
+      }),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    const raw = data?.choices?.[0]?.message?.content || '';
+    const m = raw.match(/\{[\s\S]*\}/);
+    if (!m) throw new Error('Non-JSON vision reply');
+    const parsed = JSON.parse(m[0]);
+    usersStore.applyTaggingResults([{ ...parsed, library_id: libId, id: assetId, status: 'done' }], VISION_MODEL);
+  } catch (err) {
+    console.warn(`[direct-vision] failed for ${libId}/${assetId}:`, err.message);
+    usersStore.applyTaggingResults([{ library_id: libId, id: assetId, status: 'failed', error: err.message }], VISION_MODEL);
+  }
+}
+
 function serveMediaFile(req, res, rootDir, kind, filename) {
   if (kind !== 'thumbs' && kind !== 'previews' && kind !== 'originals') {
     return sendJson(res, 400, { error: 'Invalid media kind' });
@@ -634,7 +750,7 @@ export function createAppServer() {
         const legacy = getActiveLegacyCounts();
         return sendJson(res, 200, {
           status: 'ok',
-          version: 'v2-stage2-libs',
+          version: 'v2-stage3-tagging',
           loaded_at: state.loadedAt,
           sample_active: legacy.sample,
           private_active: legacy.private,
@@ -727,6 +843,11 @@ export function createAppServer() {
         const html = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         return res.end(html);
+      }
+
+      // Least-privilege lock: dedicated PM_TAGGER_TOKEN may ONLY access /api/tagging/*
+      if (auth.role === 'tagger' && !pathname.startsWith('/api/tagging/')) {
+        return sendJson(res, 403, { error: 'Forbidden: tagger token is restricted to /api/tagging/*' });
       }
 
       if (pathname === '/api/auth/me' && req.method === 'GET') {
@@ -1164,6 +1285,13 @@ export function createAppServer() {
         }
 
         const targetIds = targetLibs.map((l) => l.id);
+        if (DIRECT_VISION_ENABLED && fmt.mediaKind !== 'video') {
+          for (const lib of targetLibs) {
+            if (lib.ai_auto_classify !== false) {
+              setImmediate(() => maybeRunDirectVisionForItem(lib.id, assetId));
+            }
+          }
+        }
         return sendJson(res, allDedup ? 200 : 201, {
           ok: true,
           deduplicated: allDedup,
@@ -1213,6 +1341,13 @@ export function createAppServer() {
             linkOrCopyFile(primaryThumb, path.join(libDir, 'thumbs', `${assetId}.jpg`));
             usersStore.markAssetHasThumb(targetLibs[i].id, assetId);
           }
+          if (DIRECT_VISION_ENABLED) {
+            for (const lib of targetLibs) {
+              if (lib.ai_auto_classify !== false) {
+                setImmediate(() => maybeRunDirectVisionForItem(lib.id, assetId));
+              }
+            }
+          }
           return sendJson(res, 200, {
             ok: true,
             id: assetId,
@@ -1223,6 +1358,76 @@ export function createAppServer() {
           return sendJson(res, 400, { ok: false, error: `缩略图上传失败：${err.message}` });
         }
       }
+
+        // ==================== Pluggable Async AI Tagging Worker Endpoints ====================
+
+        if (pathname === '/api/tagging/status' && req.method === 'GET') {
+          if (!auth.isOwner && !auth.isTagger) {
+            return sendJson(res, 403, { error: 'Forbidden: owner or tagger token required' });
+          }
+          const stats = usersStore.getTaggingStats();
+          return sendJson(res, 200, {
+            ok: true,
+            direct_api_configured: DIRECT_VISION_ENABLED,
+            direct_model: DIRECT_VISION_ENABLED ? VISION_MODEL : '',
+            ...stats,
+          });
+        }
+
+        if (pathname === '/api/tagging/claim' && req.method === 'POST') {
+          if (!auth.isOwner && !auth.isTagger) {
+            return sendJson(res, 403, { error: 'Forbidden: owner or tagger token required' });
+          }
+          let body = {};
+          try {
+            const raw = await readBody(req, 16384);
+            if (raw.trim()) body = JSON.parse(raw);
+          } catch {
+            return sendJson(res, 400, { error: 'Invalid JSON body' });
+          }
+          const items = usersStore.claimPendingTaggingItems(body.limit || 10, body.worker_id || 'sg-worker', {
+            skipThumbGrace: Boolean(body.skip_thumb_grace),
+          });
+          return sendJson(res, 200, {
+            ok: true,
+            claimed: items.length,
+            items,
+          });
+        }
+
+        const mTagMedia = pathname.match(
+          /^\/api\/tagging\/media\/(lib_legacy_samples|lib_legacy_private|lib_[0-9a-f]{8,16})\/([0-9a-f]{16,64})$/i
+        );
+        if (mTagMedia && (req.method === 'GET' || req.method === 'HEAD')) {
+          if (!auth.isOwner && !auth.isTagger) {
+            return sendJson(res, 403, { error: 'Forbidden: owner or tagger token required' });
+          }
+          const variant = (urlObj.searchParams.get('variant') || 'auto').trim().toLowerCase();
+          const resolved = resolveTaggingMediaFile(mTagMedia[1], mTagMedia[2], variant);
+          if (!resolved) {
+            return sendJson(res, 404, { error: 'Tagging media not found' });
+          }
+          return serveValidatedFile(req, res, resolved.filePath, resolved.rootDir, 'private, no-store');
+        }
+
+        if (pathname === '/api/tagging/apply' && req.method === 'POST') {
+          if (!auth.isOwner && !auth.isTagger) {
+            return sendJson(res, 403, { error: 'Forbidden: owner or tagger token required' });
+          }
+          let body = {};
+          try {
+            const raw = await readBody(req, 1024 * 1024);
+            body = JSON.parse(raw);
+          } catch {
+            return sendJson(res, 400, { error: 'Invalid JSON body' });
+          }
+          const results = Array.isArray(body.results) ? body.results : [];
+          const summary = usersStore.applyTaggingResults(results, String(body.model || ''));
+          return sendJson(res, 200, {
+            ok: true,
+            ...summary,
+          });
+        }
 
       // ==================== App Update, Stats, Folders, Search ====================
 
