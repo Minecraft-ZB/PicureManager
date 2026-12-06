@@ -52,7 +52,9 @@ jobs:
               ['塞纳改lm', ['sienna', 'lm']],
               ['971topcar', ['panamera', 'topcar']],
               ['轮古', ['wheel']],
-              ['做椅', ['interior']],
+              ['做椅', ['seat']],
+              ['揽运', ['range_rover_sport']],
+              ['大G前杠实拍', ['g_class', 'front_bumper']],
             ];
             for (const [q, expected] of checks) {
               const p = parseQuery(q);
