@@ -217,8 +217,7 @@ class GalleryTabController(
     private fun renderAlbumsSummary() {
         val enabledCnt = libraries.count { it.enabled }
         val uploadCnt = libraries.count { it.isUploadTarget }
-        val totalItems = libraries.sumOf { it.itemCount }
-        albumsSubTitle.text = "共 ${libraries.size} 个图库 · 搜图 $enabledCnt · 上传 $uploadCnt · 合计 ${totalItems} 项"
+        albumsSubTitle.text = "${libraries.size} 个图库 · 搜图 $enabledCnt · 上传 $uploadCnt"
     }
 
     fun handleBackPressed(): Boolean {
@@ -436,6 +435,7 @@ class GalleryTabController(
                 text = "空图库 · 点击进入"
                 textSize = 11.5f
                 setTextColor(Color.parseColor("#64748B"))
+                gravity = Gravity.CENTER
                 setPadding(0, dp(4), 0, 0)
             })
             coverWrap.addView(placeholderBox, FrameLayout.LayoutParams(
