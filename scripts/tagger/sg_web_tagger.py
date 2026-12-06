@@ -29,6 +29,7 @@ Configuration via environment variables or --env-file (never hardcoded):
 """
 import argparse
 import base64
+import contextlib
 import json
 import os
 import re
@@ -40,6 +41,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
@@ -782,6 +788,26 @@ def build_tagging_prompt(tasks: list, profile: str = "universal") -> str:
     )
 
 
+CDP_LOCK_PATH = "/tmp/qbb_gemini_cdp.lock"
+
+
+@contextlib.contextmanager
+def cdp_exclusive_lock(lock_path: str = CDP_LOCK_PATH):
+    """Cross-process exclusive lock so live phone tagging & legacy WeiXin backfill never collide on the Chrome tab."""
+    if fcntl is None:
+        yield
+        return
+    fp = open(lock_path, "a+")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        finally:
+            fp.close()
+
+
 def tag_batch_via_web(
     cdp: GeminiWebCdpSession,
     tasks: list,
@@ -793,23 +819,24 @@ def tag_batch_via_web(
     grid_path = tmp_dir / f"grid_{int(time.time() * 1000)}.jpg"
     compose_batch_grid([Path(t["local_file"]) for t in tasks], grid_path)
 
-    if fresh_chat:
-        cdp.open_fresh_chat(preferred_models=preferred_models)
-    else:
-        p = cdp.probe()
-        if p.get("needs_human"):
-            raise NeedsHumanError(p["needs_human"])
-        if not p.get("loggedIn"):
+    with cdp_exclusive_lock():
+        if fresh_chat:
             cdp.open_fresh_chat(preferred_models=preferred_models)
-        elif preferred_models:
-            cdp.ensure_web_model(preferred_models)
+        else:
+            p = cdp.probe()
+            if p.get("needs_human"):
+                raise NeedsHumanError(p["needs_human"])
+            if not p.get("loggedIn"):
+                cdp.open_fresh_chat(preferred_models=preferred_models)
+            elif preferred_models:
+                cdp.ensure_web_model(preferred_models)
 
-    attach_mode = cdp.attach_image(grid_path)
-    profile = tasks[0].get("tag_profile") or "universal"
-    prompt = build_tagging_prompt(tasks, profile=profile)
-    t0 = time.time()
-    reply = cdp.send_prompt_and_wait(prompt, timeout_sec=turn_timeout)
-    elapsed = round(time.time() - t0, 1)
+        attach_mode = cdp.attach_image(grid_path)
+        profile = tasks[0].get("tag_profile") or "universal"
+        prompt = build_tagging_prompt(tasks, profile=profile)
+        t0 = time.time()
+        reply = cdp.send_prompt_and_wait(prompt, timeout_sec=turn_timeout)
+        elapsed = round(time.time() - t0, 1)
     parsed = extract_items_json(reply, tasks)
     print(
         f"[web-tagger] Gemini Web OK in {elapsed}s (attach={attach_mode}): parsed {len(parsed)}/{len(tasks)} item(s)",
