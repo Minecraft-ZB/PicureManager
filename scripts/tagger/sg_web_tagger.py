@@ -63,44 +63,40 @@ ALLOWED_CATEGORIES = {
 
 PROFILE_HINTS = {
     "car_mod": (
-        "当前图库模板为【豪车改装样品】：请重点准确辨认汽车品牌、具体车型、年代款/底盘代号、"
-        "改装套件名（如 Mansory/巴博斯/TopCar/黑武士/干碳等）、具体改装部位（前杠/中网/机盖/大灯/尾灯/轮毂/卡钳/尾翼/排气/内饰/方向盘等），"
-        "以及是否为未装车拆散配件（standalone）。"
+        "这组照片属于汽车改装相册，请尽量辨认汽车品牌、车型、年代款、改装套件（如 Mansory/巴博斯/TopCar/黑武士/碳纤维等）、"
+        "改装部位（前杠/中网/机盖/大灯/尾灯/轮毂/卡钳/尾翼/排气/内饰等），以及是否为未装车的单独配件。"
     ),
     "meme": (
-        "当前图库模板为【表情包梗图】：请重点完整抄录图片内所有可见台词文字到 ocr_text，"
-        "并在 parts 与 aliases 中写清角色特征、动作、情绪氛围和日常聊天最容易打出来的触发短语。"
+        "这组图片属于表情包与梗图相册，请把图里清晰可见的文字完整抄到 ocr_text，"
+        "并在 parts 与 aliases 里写出角色特征、动作、情绪和常用简称。"
     ),
     "universal": (
-        "当前图库模板为【通用智能识别】：兼顾豪车改装样品、表情包梗图、二次元插画、聊天/账单截图与日常生活照，"
-        "如画面含文字务必完整抄录到 ocr_text。"
+        "请辨认每张图的主要画面（如汽车/配件、表情包/插画、商品、截图、文档或生活风景），"
+        "如果图里有清晰文字请完整抄录到 ocr_text。"
     ),
 }
 
-BASE_PROMPT = """你是一个通用个人云图库与豪车改装行业兼具的视觉识别与搜索打标专家。
-请仔细查看我刚刚上传的图片{grid_desc}，严格按编号为全部 {count} 张子图生成便于微信语音与关键词搜索的精准中文标签。
+BASE_PROMPT = """请帮我识别我上传的图片{grid_desc}，按编号整理成 JSON 方便我检索自己的个人相册。
 
 {profile_hint}
 
-编号与 task_key 对应清单（不可遗漏、不可改写 task_key）：
+编号清单（共 {count} 张）：
 {slot_list}
 
-字段规范：
-- `slot`: 整数编号（1..{count}）
-- `task_key`: 原样抄回清单中对应的 task_key
-- `category`: 仅限 9 选 1：`car_mod_sample` | `meme_or_sticker` | `anime_or_illustration` | `product_or_part` | `chat_screenshot` | `document_or_receipt` | `portrait_or_life` | `scene_or_pet` | `other`
-- `brand` / `model` / `year` / `kit`: 仅汽车或汽车配件填写标准中文名，否则填空串 `""`
-- `standalone`: 拆散未装车汽车配件填 `true`，否则填 `false`
-- `parts`: 3~6 个高区分度中文核心标签（汽车部位或表情包主角/动作/情绪）
-- `color`: 主视觉颜色（如 `黑色`/`白色`/`蓝色`/`紫色`，不明显填 `""`）
-- `ocr_text`: 极其重要！完整准确抄录图中可见的中英文/数字文字，无文字填 `""`
-- `aliases`: 6~12 个用户在微信里最容易顺口搜到的中文短词、口语简称、图中关键短语
-- `summary`: 15~45 字自然中文一句话概括
-- `confidence`: `"high"` | `"medium"` | `"low"`
+每条记录包含这些字段：
+- slot：编号整数（1 到 {count}）
+- task_key：对应上面清单里的编号标识
+- category：从以下分类选一个：car_mod_sample、meme_or_sticker、anime_or_illustration、product_or_part、chat_screenshot、document_or_receipt、portrait_or_life、scene_or_pet、other
+- brand / model / year / kit：画面是汽车或汽车配件时填中文品牌、车型、年份、套件名，否则填 ""
+- standalone：未装车的单独汽车配件填 true，否则填 false
+- parts：3 到 6 个中文关键词（配件部位或画面主体/动作/情绪）
+- color：主色调中文名，不明显填 ""
+- ocr_text：图中清晰可见的全部中英文或数字文字，没有则填 ""
+- aliases：6 到 10 个日常搜图容易用到的中文简称或图内短语
+- summary：15 到 40 字的简洁中文一句话描述
+- confidence："high"、"medium" 或 "low"
 
-严格要求：
-- 只输出一个合法的 ```json 代码块，格式为 {{"items": [ ... ]}}，不要输出任何额外解释文字。
-- `items` 数组长度必须严格等于 {count}。"""
+请直接返回一个 ```json 代码块，顶层结构为 {{"items": [...]}}，包含全部 {count} 条结果。"""
 
 
 class NeedsHumanError(RuntimeError):
@@ -219,13 +215,13 @@ def compose_batch_grid(image_paths: list, out_path: Path) -> Path:
 
     cols = 2
     rows = 1 if n == 2 else 2
-    pad = 16
-    tile = 1000
+    pad = 14
+    tile = 700
     canvas_w = cols * tile + (cols + 1) * pad
     canvas_h = rows * tile + (rows + 1) * pad
     canvas = Image.new("RGB", (canvas_w, canvas_h), (14, 16, 22))
     draw = ImageDraw.Draw(canvas)
-    font = _load_badge_font(56)
+    font = _load_badge_font(42)
 
     for idx, im in enumerate(imgs):
         r = idx // cols
@@ -240,12 +236,12 @@ def compose_batch_grid(image_paths: list, out_path: Path) -> Path:
         canvas.paste(fit, (ox, oy))
 
         label = f"#{idx + 1}"
-        bx0, by0 = x0 + 14, y0 + 14
-        bx1, by1 = bx0 + 112, by0 + 74
-        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=14, fill=(220, 38, 38), outline=(255, 255, 255), width=4)
-        draw.text((bx0 + 20, by0 + 8), label, fill=(255, 255, 255), font=font)
+        bx0, by0 = x0 + 10, y0 + 10
+        bx1, by1 = bx0 + 86, by0 + 58
+        draw.rounded_rectangle([bx0, by0, bx1, by1], radius=12, fill=(220, 38, 38), outline=(255, 255, 255), width=3)
+        draw.text((bx0 + 15, by0 + 6), label, fill=(255, 255, 255), font=font)
 
-    canvas.save(out_path, format="JPEG", quality=88, optimize=True)
+    canvas.save(out_path, format="JPEG", quality=86, optimize=True)
     return out_path
 
 
@@ -491,6 +487,21 @@ class GeminiWebCdpSession:
         p = self.probe()
         raise NeedsHumanError(p.get("needs_human") or f"Gemini fresh chat did not become ready ({p.get('url')})")
 
+    def _wait_upload_settled(self, max_wait_sec: float = 15.0):
+        deadline = time.time() + max_wait_sec
+        time.sleep(2.2)
+        while time.time() < deadline:
+            vis_progs = self.eval_js(
+                r"""(() => {
+                    const progs = Array.from(document.querySelectorAll('[role="progressbar"], mat-progress-spinner, mat-spinner, mat-progress-bar'));
+                    return progs.filter(e => e.offsetParent !== null).length;
+                })()"""
+            )
+            if not vis_progs:
+                time.sleep(0.5)
+                return
+            time.sleep(0.5)
+
     def _has_attachment_preview(self) -> bool:
         js = r"""(() => {
             const sels = [
@@ -542,9 +553,10 @@ class GeminiWebCdpSession:
         }})()"""
         self.eval_js(paste_js)
 
-        for _ in range(10):
-            time.sleep(0.45)
+        for _ in range(12):
+            time.sleep(0.5)
             if self._has_attachment_preview():
+                self._wait_upload_settled()
                 return "paste"
 
         # Method 2: Direct CDP DOM.setFileInputFiles on any existing <input type="file">
