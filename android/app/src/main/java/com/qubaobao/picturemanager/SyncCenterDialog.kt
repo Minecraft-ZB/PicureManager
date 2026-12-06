@@ -134,7 +134,7 @@ object SyncCenterDialog {
         val (autoRow, _) = UiKit.createSwitchRow(
             ctx = ctx,
             title = "新增本地文件自动上传",
-            subtitle = "检测到所选相册有新照片、GIF 或视频后自动无损同步",
+            subtitle = "所选相册有新图、GIF 或视频时自动无损同步",
             checked = autoSyncEnabled,
             accentColor = Color.parseColor("#10B981"),
         ) { autoSyncEnabled = it }

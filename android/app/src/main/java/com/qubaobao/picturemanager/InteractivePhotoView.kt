@@ -7,7 +7,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
 import android.view.ViewConfiguration
-import androidx.appcompat.widget.AppCompatImageView
+import android.widget.ImageView
 import kotlin.math.abs
 
 /**
@@ -17,7 +17,7 @@ import kotlin.math.abs
  * - Smooth panning when zoomed, cleanly yielding horizontal swipes to parent pager at 1.0x
  * - Silky downward pull-to-dismiss gesture with real-time scale & backdrop fade feedback
  */
-class InteractivePhotoView(ctx: Context) : AppCompatImageView(ctx) {
+class InteractivePhotoView(ctx: Context) : ImageView(ctx) {
 
     var onSwipeDownDismiss: (() -> Unit)? = null
     var onDismissDragProgress: ((Float) -> Unit)? = null
