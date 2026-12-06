@@ -123,14 +123,22 @@ loadCatalog();
 
 function getActiveLegacyCounts() {
   let sample = 0;
+  const sampleCovers = [];
   for (const it of state.sampleItems) {
-    if (!usersStore.isLegacyItemDeleted(it.id)) sample++;
+    if (!usersStore.isLegacyItemDeleted(it.id)) {
+      sample++;
+      if (sampleCovers.length < 4) sampleCovers.push(`/media/samples/thumbs/${it.id}.jpg`);
+    }
   }
   let priv = 0;
+  const privateCovers = [];
   for (const it of state.privateItems) {
-    if (!usersStore.isLegacyItemDeleted(it.id)) priv++;
+    if (!usersStore.isLegacyItemDeleted(it.id)) {
+      priv++;
+      if (privateCovers.length < 4) privateCovers.push(`/media/private/thumbs/${it.id}.jpg`);
+    }
   }
-  return { sample, private: priv };
+  return { sample, private: priv, sampleCovers, privateCovers };
 }
 
 function parseCookies(req) {
@@ -284,6 +292,17 @@ function findLegacyItemMeta(libId, itemId) {
   return pool.find((it) => String(it.id).toLowerCase() === clean) || null;
 }
 
+function findLegacyItemWithPaths(libId, itemId) {
+  const meta = findLegacyItemMeta(libId, itemId);
+  if (!meta) return null;
+  const root = libId === LIB_LEGACY_PRIVATE ? PRIVATE_ROOT : SAMPLES_ROOT;
+  return {
+    meta,
+    origPath: path.join(root, 'previews', `${meta.id}.jpg`),
+    thumbPath: path.join(root, 'thumbs', `${meta.id}.jpg`),
+  };
+}
+
 function getEnabledItemsForAuth(auth, filterLibId = '') {
   const libs = usersStore.listAccessibleLibraries(auth, getActiveLegacyCounts());
   const out = [];
@@ -292,23 +311,24 @@ function getEnabledItemsForAuth(auth, filterLibId = '') {
     if (filterLibId && lib.id !== filterLibId) continue;
     if (!filterLibId && !lib.enabled) continue;
 
+    // Equal rights: ALL libraries may contain newly uploaded/copied disk items (newest first!)
+    const diskItems = usersStore.getCustomLibItems(lib.id);
+    for (const it of diskItems) out.push(it);
+
     if (lib.kind === 'legacy_sample') {
       for (const it of state.sampleItems) {
         if (!usersStore.isLegacyItemDeleted(it.id)) {
-          out.push(it);
+          out.push(it.library_name === lib.name ? it : { ...it, library_name: lib.name });
         }
       }
     } else if (lib.kind === 'legacy_private') {
       if (auth.canAccessPrivate && usersStore.canUserReadLibrary(auth, LIB_LEGACY_PRIVATE)) {
         for (const it of state.privateItems) {
           if (!usersStore.isLegacyItemDeleted(it.id)) {
-            out.push(it);
+            out.push(it.library_name === lib.name ? it : { ...it, library_name: lib.name });
           }
         }
       }
-    } else {
-      const items = usersStore.getCustomLibItems(lib.id);
-      for (const it of items) out.push(it);
     }
   }
 
@@ -862,6 +882,23 @@ export function createAppServer() {
         });
       }
 
+      // Cross-library lossless Copy / Move: POST /api/items/transfer
+      if (pathname === '/api/items/transfer' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, 256 * 1024)) || '{}');
+        const targetIds = Array.isArray(body.target_library_ids)
+          ? body.target_library_ids
+          : body.target_library_id
+            ? [body.target_library_id]
+            : [];
+        const resTransfer = usersStore.transferItems(auth, {
+          action: body.action === 'move' ? 'move' : 'copy',
+          items: Array.isArray(body.items) ? body.items : [],
+          targetLibraryIds: targetIds,
+          legacyLookup: findLegacyItemWithPaths,
+        });
+        return sendJson(res, resTransfer.status, resTransfer);
+      }
+
       // ==================== 30-Day Recycle Bin (回收站 / 一个月滞留期限) ====================
 
       if (pathname === '/api/trash' && req.method === 'GET') {
@@ -1255,11 +1292,12 @@ export function createAppServer() {
       }
 
       if (pathname === '/api/folders' && req.method === 'GET') {
-        const rawScope = (urlObj.searchParams.get('scope') || 'sample').toLowerCase();
+        const filterLibId = (urlObj.searchParams.get('library_id') || '').trim();
+        const explicitScope = (urlObj.searchParams.get('scope') || '').toLowerCase();
+        const rawScope = explicitScope || (filterLibId ? 'all' : 'sample');
         const scope = !canAccessPrivate
           ? 'sample'
           : ['sample', 'private', 'all'].includes(rawScope) ? rawScope : 'sample';
-        const filterLibId = (urlObj.searchParams.get('library_id') || '').trim();
         const userItems = getEnabledItemsForAuth(auth, filterLibId);
         const info = listFoldersForItems(userItems, scope);
         return sendJson(res, 200, {
@@ -1275,12 +1313,13 @@ export function createAppServer() {
         const q = (urlObj.searchParams.get('q') || '').trim();
         const mode = (urlObj.searchParams.get('mode') || 'query').toLowerCase();
         const isSentenceMode = mode === 'sentence';
-        const rawScope = (urlObj.searchParams.get('scope') || 'sample').toLowerCase();
+        const filterLibId = (urlObj.searchParams.get('library_id') || '').trim();
+        const explicitScope = (urlObj.searchParams.get('scope') || '').toLowerCase();
+        const rawScope = explicitScope || (filterLibId ? 'all' : 'sample');
         const scope = (!canAccessPrivate || isSentenceMode)
           ? 'sample'
           : ['sample', 'private', 'all'].includes(rawScope) ? rawScope : 'sample';
         const standaloneOnly = urlObj.searchParams.get('standalone') === '1';
-        const filterLibId = (urlObj.searchParams.get('library_id') || '').trim();
         const limit = Math.min(120, Math.max(1, Number(urlObj.searchParams.get('limit') || 60)));
         const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0));
 
@@ -1373,7 +1412,7 @@ export function createAppServer() {
       // ==================== Authenticated Media Streaming (Strict Library ACL) ====================
 
       const mLibMedia = pathname.match(
-        /^\/media\/lib\/(lib_[0-9a-f]{8,16})\/(thumbs|originals)\/([0-9a-f]{16,64}\.[a-z0-9]{2,5})$/i
+        /^\/media\/lib\/(lib_legacy_samples|lib_legacy_private|lib_[0-9a-f]{8,16})\/(thumbs|originals)\/([0-9a-f]{16,64}\.[a-z0-9]{2,5})$/i
       );
       if (mLibMedia && (req.method === 'GET' || req.method === 'HEAD')) {
         const libId = mLibMedia[1];

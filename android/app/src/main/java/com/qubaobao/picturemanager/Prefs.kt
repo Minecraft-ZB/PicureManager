@@ -14,6 +14,7 @@ object Prefs {
     private const val KEY_SYNC_FOLDERS = "sync_whitelist_folders"
     private const val KEY_AUTO_SYNC_ENABLED = "auto_sync_enabled"
     private const val KEY_WIFI_ONLY_SYNC = "wifi_only_sync"
+    private const val KEY_GALLERY_GRID_COLS = "gallery_grid_cols"
     private const val SYNC_CACHE_PREFS = "qubaobao_sync_cache"
 
     fun getServerUrl(ctx: Context): String {
@@ -136,6 +137,19 @@ object Prefs {
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
             .edit()
             .putBoolean(KEY_WIFI_ONLY_SYNC, wifiOnly)
+            .apply()
+    }
+
+    fun getGalleryGridColumns(ctx: Context): Int {
+        return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_GALLERY_GRID_COLS, 3)
+            .coerceIn(2, 5)
+    }
+
+    fun setGalleryGridColumns(ctx: Context, cols: Int) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_GALLERY_GRID_COLS, cols.coerceIn(2, 5))
             .apply()
     }
 

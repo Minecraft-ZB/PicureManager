@@ -20,11 +20,13 @@ import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -43,9 +45,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var urlInput: EditText
     private lateinit var tokenInput: EditText
     private lateinit var statusText: TextView
+    private lateinit var homeGalleryCardTitle: TextView
+    private lateinit var homeGalleryCardSub: TextView
     private lateinit var accountSummaryText: TextView
     private lateinit var accountActionRow: LinearLayout
-    private lateinit var libraryMgrBtn: Button
     private lateinit var localSyncBtn: Button
     private lateinit var trashBtn: Button
     private lateinit var syncStatusText: TextView
@@ -59,6 +62,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var toggleServiceBtn: Button
     private lateinit var updateBannerBtn: Button
     private lateinit var checkUpdateBtn: Button
+    private lateinit var homeTabView: ScrollView
+    private lateinit var galleryController: GalleryTabController
+    private lateinit var settingsTabView: ScrollView
+    private lateinit var bottomNavBar: LinearLayout
+    private val navTabViews = mutableListOf<Triple<LinearLayout, View, Pair<TextView, TextView>>>()
+    private var currentTabIndex: Int = 0
     private var currentProfile: UserProfile? = null
     private var pendingUpdateInfo: AppUpdateInfo? = null
     private var isUpdating: Boolean = false
@@ -66,12 +75,28 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.parseColor("#0A0E14")
+        window.navigationBarColor = Color.parseColor("#0F1623")
         buildUi()
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (currentTabIndex == 1 && galleryController.handleBackPressed()) {
+                    return
+                }
+                if (currentTabIndex != 0) {
+                    selectTab(0)
+                    return
+                }
+                isEnabled = false
+                onBackPressedDispatcher.onBackPressed()
+            }
+        })
         refreshPermissionBadges()
         renderAccountCardUi()
         val autoUpdateNow = intent?.getBooleanExtra(EXTRA_AUTO_UPDATE, false) == true
         if (Prefs.isConfigured(this)) {
             refreshAccountProfileAsync()
+            galleryController.refreshLibraries(silent = true)
             checkForUpdates(silent = !autoUpdateNow)
         }
     }
@@ -131,33 +156,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildUi() {
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F17"))
-        }
-        val root = LinearLayout(this).apply {
+        val shell = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(28), dp(20), dp(36))
+            setBackgroundColor(Color.parseColor("#0A0E14"))
         }
 
-        val title = TextView(this).apply {
-            text = "取宝宝找图助手"
-            textSize = 24f
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        val tabContainer = FrameLayout(this)
+
+        // ==================== TAB 0: 🏠 首页（悬浮球 + 权限状态 + 图库速览） ====================
+        homeTabView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0A0E14"))
         }
-        val subtitle = TextView(this).apply {
-            text = "微信贴边悬浮搜图 · 语音/谐音/混输秒找改装样品"
+        val homeRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(22), dp(18), dp(24))
+        }
+
+        homeRoot.addView(TextView(this).apply {
+            text = "取宝宝找图助手"
+            textSize = 23f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        homeRoot.addView(TextView(this).apply {
+            text = "微信贴边悬浮搜图 · 手机相册式图库 · 原图无损同步"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(4), 0, dp(18))
-        }
-        root.addView(title)
-        root.addView(subtitle)
+            setPadding(0, dp(4), 0, dp(16))
+        })
 
-        // Hidden-by-default Auto-Update Banner (appears automatically when server has newer APK)
+        // Auto-Update Banner (hidden unless server has newer APK)
         updateBannerBtn = Button(this).apply {
-            visibility = android.view.View.GONE
-            textSize = 14f
+            visibility = View.GONE
+            textSize = 13.5f
             setTextColor(Color.parseColor("#052E16"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             background = clickableBg(Color.parseColor("#10B981"), Color.parseColor("#059669"), Color.parseColor("#6EE7B7"), 12)
@@ -168,26 +199,165 @@ class MainActivity : AppCompatActivity() {
                 else checkForUpdates(silent = false)
             }
         }
-        root.addView(updateBannerBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
+        homeRoot.addView(updateBannerBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(12) })
 
-        // Card 1: Email Account + Collapsible Server/Token Config
+        // Quick Gallery Summary Card (1-tap jump to 🖼️ 图库 tab)
+        val homeGalleryCard = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = clickableBg(Color.parseColor("#141B26"), Color.parseColor("#1E293B"), Color.parseColor("#263348"), 14)
+            setPadding(dp(16), dp(14), dp(14), dp(14))
+            setOnClickListener { selectTab(1) }
+        }
+        val hgCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        homeGalleryCardTitle = TextView(this).apply {
+            text = "🖼️ 我的云端图库"
+            textSize = 15.5f
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        homeGalleryCardSub = TextView(this).apply {
+            text = if (Prefs.isConfigured(this@MainActivity)) "正在同步图库与上传配置..." else "请先在底部「我的」登录邮箱账号"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(3), 0, 0)
+        }
+        hgCol.addView(homeGalleryCardTitle)
+        hgCol.addView(homeGalleryCardSub)
+        homeGalleryCard.addView(hgCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        homeGalleryCard.addView(TextView(this).apply {
+            text = "进入图库 ›"
+            textSize = 13f
+            setTextColor(Color.parseColor("#38BDF8"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), dp(4), dp(2), dp(4))
+        })
+        homeRoot.addView(homeGalleryCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) })
+
+        // Floating Ball & Permissions Card
+        val permCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+        }
+        permCard.addView(TextView(this).apply {
+            text = "微信贴边悬浮搜图与权限状态"
+            textSize = 15f
+            setTextColor(Color.parseColor("#F1F5F9"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        overlayBtn = Button(this).apply {
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            setOnClickListener {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            }
+        }
+        micBtn = Button(this).apply {
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            setOnClickListener { requestRuntimePermissions() }
+        }
+        watcherBtn = Button(this).apply {
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            setOnClickListener {
+                Toast.makeText(
+                    this@MainActivity,
+                    "请在列表找到「取宝宝找图 · 微信输入框只读感应」并开启；若开关变灰，请到应用详情右上角点“允许受限设置”",
+                    Toast.LENGTH_LONG
+                ).show()
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+        }
+        bgPopupBtn = Button(this).apply {
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            visibility = View.GONE
+            setOnClickListener { openMiuiPermissionSettings() }
+        }
+        keepAliveBtn = Button(this).apply {
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            setOnClickListener { openKeepAliveSettings() }
+        }
+        toggleServiceBtn = Button(this).apply {
+            textSize = 15.5f
+            isAllCaps = false
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setOnClickListener { toggleFloatingService() }
+        }
+
+        val lpBtn = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
+        ).apply { bottomMargin = dp(9) }
+
+        permCard.addView(overlayBtn, lpBtn)
+        permCard.addView(micBtn, lpBtn)
+        permCard.addView(watcherBtn, lpBtn)
+        permCard.addView(bgPopupBtn, lpBtn)
+        permCard.addView(keepAliveBtn, lpBtn)
+        permCard.addView(toggleServiceBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(52)
+        ).apply { topMargin = dp(6) })
+
+        homeRoot.addView(permCard)
+        homeTabView.addView(homeRoot)
+
+        // ==================== TAB 1: 🖼️ 图库（独立手机相册式图库页面） ====================
+        galleryController = GalleryTabController(
+            activity = this,
+            onOpenTrash = { openTrashDialog() },
+            onDataMutated = { refreshAccountProfileAsync() },
+            onImmersiveChanged = { immersive ->
+                bottomNavBar.visibility = if (immersive) View.GONE else View.VISIBLE
+            },
+        )
+        galleryController.rootView.visibility = View.GONE
+
+        // ==================== TAB 2: ⚙️ 我的（邮箱账号、无损同步、30天回收站、服务器与更新） ====================
+        settingsTabView = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0A0E14"))
+            visibility = View.GONE
+        }
+        val settingsRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(22), dp(18), dp(28))
+        }
+        settingsRoot.addView(TextView(this).apply {
+            text = "我的与设置"
+            textSize = 22f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(14))
+        })
+
+        // Account & Server Card
         val cfgCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#131926"), Color.parseColor("#263147"), 14)
-            setPadding(dp(14), dp(14), dp(14), dp(14))
+            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
+            setPadding(dp(16), dp(16), dp(16), dp(16))
         }
         val cfgHdr = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(10))
         }
         cfgHdr.addView(TextView(this).apply {
-            text = "第一步：邮箱账号与独立图库"
-            textSize = 14f
-            setTextColor(Color.parseColor("#E6EDF7"))
+            text = "邮箱账号与云端连接"
+            textSize = 15f
+            setTextColor(Color.parseColor("#F1F5F9"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
@@ -195,7 +365,7 @@ class MainActivity : AppCompatActivity() {
             text = if (Prefs.isConfigured(this@MainActivity)) "⚙ 服务器/口令 ▾" else "⚙ 收起配置 ▴"
             textSize = 12f
             setTextColor(Color.parseColor("#7DD3FC"))
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(10), dp(5), dp(10), dp(5))
             background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#334155"), 8)
             setOnClickListener {
                 val show = serverConfigBox.visibility != View.VISIBLE
@@ -207,246 +377,228 @@ class MainActivity : AppCompatActivity() {
         cfgCard.addView(cfgHdr)
 
         accountSummaryText = TextView(this).apply {
-            textSize = 13f
+            textSize = 13.5f
             setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, 0, 0, dp(8))
+            setPadding(0, 0, 0, dp(10))
         }
         cfgCard.addView(accountSummaryText)
 
-        accountActionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
+        accountActionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         cfgCard.addView(accountActionRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
-
-        val repoSyncRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-        libraryMgrBtn = Button(this).apply {
-            text = "🗂️ 仓库管理"
-            textSize = 12f
-            setPadding(dp(4), 0, dp(4), 0)
-            minWidth = 0
-            minimumWidth = 0
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = clickableBg(Color.parseColor("#4338CA"), Color.parseColor("#3730A3"), Color.parseColor("#818CF8"), 10)
-            setOnClickListener { openLibraryManagerDialog() }
-        }
-        localSyncBtn = Button(this).apply {
-            textSize = 12f
-            setPadding(dp(4), 0, dp(4), 0)
-            minWidth = 0
-            minimumWidth = 0
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = clickableBg(Color.parseColor("#0F766E"), Color.parseColor("#115E59"), Color.parseColor("#2DD4BF"), 10)
-            setOnClickListener { openLocalSyncDialog() }
-        }
-        trashBtn = Button(this).apply {
-            text = "🗑️ 回收站"
-            textSize = 12f
-            setPadding(dp(4), 0, dp(4), 0)
-            minWidth = 0
-            minimumWidth = 0
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = clickableBg(Color.parseColor("#334155"), Color.parseColor("#475569"), Color.parseColor("#64748B"), 10)
-            setOnClickListener { openTrashDialog() }
-        }
-        repoSyncRow.addView(libraryMgrBtn, LinearLayout.LayoutParams(0, dp(42), 1.05f).apply { rightMargin = dp(5) })
-        repoSyncRow.addView(localSyncBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
-        repoSyncRow.addView(trashBtn, LinearLayout.LayoutParams(0, dp(42), 0.95f))
-        cfgCard.addView(repoSyncRow, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(4) })
-
-        syncStatusText = TextView(this).apply {
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#99F6E4"))
-            visibility = View.GONE
-            setPadding(0, dp(2), 0, dp(4))
-        }
-        cfgCard.addView(syncStatusText)
-        renderSyncButtonUi()
 
         serverConfigBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = if (Prefs.isConfigured(this@MainActivity)) View.GONE else View.VISIBLE
             setPadding(0, dp(6), 0, 0)
         }
-
         urlInput = EditText(this).apply {
             hint = "服务地址，例如 http://你的服务器IP"
             setText(Prefs.getServerUrl(this@MainActivity))
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
-            background = roundedBg(Color.parseColor("#0B0F17"), Color.parseColor("#334155"), 10)
+            background = roundedBg(Color.parseColor("#0A0E14"), Color.parseColor("#334155"), 10)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             textSize = 14f
             isSingleLine = true
         }
         tokenInput = EditText(this).apply {
-            hint = "（可选）输入旧版访问口令，或直接点上方邮箱登录"
+            hint = "（可选）旧版访问口令，或直接点上方邮箱登录"
             setText(Prefs.getApiToken(this@MainActivity))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
-            background = roundedBg(Color.parseColor("#0B0F17"), Color.parseColor("#334155"), 10)
+            background = roundedBg(Color.parseColor("#0A0E14"), Color.parseColor("#334155"), 10)
             setPadding(dp(12), dp(10), dp(12), dp(10))
             textSize = 14f
             isSingleLine = true
         }
-
         val lpField = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) }
-
         serverConfigBox.addView(urlInput, lpField)
         serverConfigBox.addView(tokenInput, lpField)
 
         val testBtn = Button(this).apply {
             text = "保存服务地址 / 口令并测试"
+            textSize = 13.5f
+            isAllCaps = false
             setTextColor(Color.parseColor("#082F49"))
             background = clickableBg(Color.parseColor("#38BDF8"), Color.parseColor("#0284C7"), 0, 10)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             setOnClickListener { saveAndTest() }
         }
-        serverConfigBox.addView(testBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(44)
-        ))
+        serverConfigBox.addView(testBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
         cfgCard.addView(serverConfigBox)
 
         statusText = TextView(this).apply {
             text = if (Prefs.isConfigured(this@MainActivity)) "正在同步图库账号状态..." else "先填写服务器地址，再用邮箱登录或输入邀请码注册"
-            textSize = 12f
+            textSize = 12.5f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(0, dp(6), 0, 0)
+            setPadding(0, dp(8), 0, 0)
         }
         cfgCard.addView(statusText)
-
-        root.addView(cfgCard, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
+        settingsRoot.addView(cfgCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(14) })
 
-        // Card 2: Permissions & Launch
-        val permCard = LinearLayout(this).apply {
+        // Local Lossless Sync & 30-Day Trash Card
+        val toolsCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#131926"), Color.parseColor("#263147"), 14)
+            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 14)
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
-        permCard.addView(TextView(this).apply {
-            text = "第二步：一键开启权限并启动微信贴边搜图球"
-            textSize = 14f
-            setTextColor(Color.parseColor("#E6EDF7"))
+        toolsCard.addView(TextView(this).apply {
+            text = "同步与数据安全"
+            textSize = 15f
+            setTextColor(Color.parseColor("#F1F5F9"))
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(0, 0, 0, dp(12))
+            setPadding(0, 0, 0, dp(10))
         })
 
-        overlayBtn = Button(this).apply {
-            textSize = 14f
+        localSyncBtn = Button(this).apply {
+            textSize = 13.5f
+            isAllCaps = false
             setTextColor(Color.WHITE)
-            setOnClickListener {
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:$packageName")
-                )
-                startActivity(intent)
-            }
-        }
-        micBtn = Button(this).apply {
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setOnClickListener { requestRuntimePermissions() }
-        }
-        watcherBtn = Button(this).apply {
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setOnClickListener {
-                Toast.makeText(
-                    this@MainActivity,
-                    "请在列表找到「取宝宝找图 · 微信输入框只读感应」并开启；若开关变灰，请到应用详情右上角点“允许受限设置”",
-                    Toast.LENGTH_LONG
-                ).show()
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-            }
-        }
-        bgPopupBtn = Button(this).apply {
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            visibility = android.view.View.GONE
-            setOnClickListener { openMiuiPermissionSettings() }
-        }
-        keepAliveBtn = Button(this).apply {
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            setOnClickListener { openKeepAliveSettings() }
-        }
-        toggleServiceBtn = Button(this).apply {
-            textSize = 16f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setOnClickListener { toggleFloatingService() }
+            background = clickableBg(Color.parseColor("#0F766E"), Color.parseColor("#115E59"), Color.parseColor("#2DD4BF"), 10)
+            setOnClickListener { openLocalSyncDialog() }
         }
+        toolsCard.addView(localSyncBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
+        ).apply { bottomMargin = dp(8) })
 
-        val lpBtn = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(48)
-        ).apply { bottomMargin = dp(10) }
+        syncStatusText = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#99F6E4"))
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(8))
+        }
+        toolsCard.addView(syncStatusText)
 
-        permCard.addView(overlayBtn, lpBtn)
-        permCard.addView(micBtn, lpBtn)
-        permCard.addView(watcherBtn, lpBtn)
-        permCard.addView(bgPopupBtn, lpBtn)
-        permCard.addView(keepAliveBtn, lpBtn)
-        permCard.addView(toggleServiceBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(54)
-        ).apply { topMargin = dp(6) })
+        trashBtn = Button(this).apply {
+            text = "🗑️ 回收站（保留 30 天）"
+            textSize = 13.5f
+            isAllCaps = false
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 10)
+            setOnClickListener { openTrashDialog() }
+        }
+        toolsCard.addView(trashBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
+        ).apply { bottomMargin = dp(10) })
 
         val curVerName = AppUpdater.getCurrentVersionName(this)
         checkUpdateBtn = Button(this).apply {
             text = "🔄 检查应用内自动更新（当前 v$curVerName）"
             textSize = 13f
+            isAllCaps = false
             setTextColor(Color.parseColor("#E2E8F0"))
             background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 10)
             setOnClickListener { checkForUpdates(silent = false) }
         }
-        permCard.addView(checkUpdateBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(44)
-        ).apply { topMargin = dp(10) })
+        toolsCard.addView(checkUpdateBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)))
+        settingsRoot.addView(toolsCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) })
 
-        root.addView(permCard, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(16) })
-
-        // Quick usage guide
+        // Usage Tips Card
         val tipCard = TextView(this).apply {
             background = roundedBg(Color.parseColor("#111827"), Color.parseColor("#1F2937"), 12)
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            textSize = 12f
+            textSize = 12.5f
             setTextColor(Color.parseColor("#94A3B8"))
             setLineSpacing(dp(4).toFloat(), 1.0f)
             text = """
-使用小贴士（零门槛）：
-1. 微信边聊边出图：开启「3. 微信边打字边出图（只读感应）」后，微信里正常打字、用输入法语音输入、按住说话上滑到「文」转文字、或长按语音条点转文字，上方会自动浮出一排匹配图，完全不用重打一遍！
-2. 顺手收放面板：展开后在任意缩略图顶部往下拉即可直接跟手收起；按住顶部拖动条可上滑拉到全屏、下滑回半屏或关闭；点上方遮罩、侧滑返回手势或「收起 ✕」均零闪回收起。
-3. 大图自由左右滑动：点开高清大图后，直接左右滑动即可 120Hz 跟手切换上一张/下一张，并自动预加载相邻高清图。
-4. 万人联系人免翻找发图：单图或多选 1～9 张点「⚡ 存给当前聊天」会按序存为最新照片并留在当前对话，点微信「+」直接发、完全不用翻联系人列表；点「📤 转发」会跳过微信中间菜单，并自动复制当前聊天对象名称，点搜索粘贴即直达！
-5. 自动更新：打开 App 或展开悬浮面板时会自动静默检测广州服务器新版，有新版本一键高速覆盖升级。
+使用小贴士：
+1. 仿手机相册体验：点击底部「图库」可按相册封面查看所有图库，点进图库后支持双指捏合缩放预览尺寸（2~5 列）、长按多选、跨图库无损复制/移动与 30 天回收站恢复。
+2. 所有图库平权管理：历史样品库、历史家庭库与新建图库功能一致，点封面右上角 ⚙ 均可自由勾选为「搜图」或「上传目标」、开关 AI 分类或分享给其他账号。
+3. 微信零封号发图：在首页开启贴边悬浮搜图球，切到微信边打字/说话边出图，单图或多选存给当前聊天，90 秒自动零残留清理。
             """.trimIndent()
         }
-        root.addView(tipCard)
+        settingsRoot.addView(tipCard)
+        settingsTabView.addView(settingsRoot)
 
-        scroll.addView(root)
-        setContentView(scroll)
+        tabContainer.addView(homeTabView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        tabContainer.addView(galleryController.rootView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        tabContainer.addView(settingsTabView, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        shell.addView(tabContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        // ==================== Bottom Navigation Bar (固定底边栏) ====================
+        bottomNavBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#0F1623"))
+            elevation = dp(8).toFloat()
+        }
+        val dividerLine = View(this).apply { setBackgroundColor(Color.parseColor("#1F2A3C")) }
+        shell.addView(dividerLine, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)))
+
+        val tabSpecs = listOf(
+            Pair("🏠", "首页"),
+            Pair("🖼️", "图库"),
+            Pair("⚙️", "我的"),
+        )
+        navTabViews.clear()
+        tabSpecs.forEachIndexed { idx, (icon, label) ->
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(0, 0, 0, dp(6))
+                setOnClickListener { selectTab(idx) }
+            }
+            val indicator = View(this).apply {
+                background = roundedBg(Color.parseColor("#38BDF8"), 0, 2)
+                visibility = if (idx == 0) View.VISIBLE else View.INVISIBLE
+            }
+            item.addView(indicator, LinearLayout.LayoutParams(dp(28), dp(3)).apply { bottomMargin = dp(5) })
+
+            val iconTv = TextView(this).apply {
+                text = icon
+                textSize = 18f
+                gravity = Gravity.CENTER
+            }
+            val labelTv = TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(1), 0, 0)
+            }
+            item.addView(iconTv)
+            item.addView(labelTv)
+            navTabViews.add(Triple(item, indicator, Pair(iconTv, labelTv)))
+            bottomNavBar.addView(item, LinearLayout.LayoutParams(0, dp(60), 1f))
+        }
+        shell.addView(bottomNavBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60)))
+
+        renderSyncButtonUi()
+        selectTab(0)
+        setContentView(shell)
+    }
+
+    private fun selectTab(idx: Int) {
+        currentTabIndex = idx
+        homeTabView.visibility = if (idx == 0) View.VISIBLE else View.GONE
+        galleryController.rootView.visibility = if (idx == 1) View.VISIBLE else View.GONE
+        settingsTabView.visibility = if (idx == 2) View.VISIBLE else View.GONE
+
+        navTabViews.forEachIndexed { i, (_, indicator, texts) ->
+            val active = i == idx
+            indicator.visibility = if (active) View.VISIBLE else View.INVISIBLE
+            texts.second.setTextColor(Color.parseColor(if (active) "#38BDF8" else "#64748B"))
+            texts.second.setTypeface(null, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+            texts.first.alpha = if (active) 1f else 0.65f
+        }
+        if (idx == 1 && Prefs.isConfigured(this)) {
+            galleryController.refreshLibraries(silent = true)
+        }
     }
 
     private fun ensureServerUrlReady(): String? {
@@ -557,6 +709,14 @@ class MainActivity : AppCompatActivity() {
                     } else ""
                     statusText.text = "✅ 使用 ${stats.enabledLibraryCount}/${stats.totalLibraryCount} 库（${stats.sampleActive}张$privNote）$uploadNote$usedNote"
                     statusText.setTextColor(Color.parseColor("#10B981"))
+                    homeGalleryCardTitle.text = "🖼️ 云端图库（共 ${stats.totalLibraryCount} 个）"
+                    val trashSuffix = if (stats.trashCount > 0) " · 回收站 ${stats.trashCount} 项" else ""
+                    homeGalleryCardSub.text = "搜图 ${stats.enabledLibraryCount} 库 · 上传 ${stats.uploadLibraryCount} 库$trashSuffix"
+                    homeGalleryCardSub.setTextColor(Color.parseColor("#94A3B8"))
+                    galleryController.updateTrashBadge(stats.trashCount)
+                    if (currentTabIndex == 1) {
+                        galleryController.refreshLibraries(silent = true)
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -839,25 +999,23 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderSyncButtonUi() {
         val prof = currentProfile
-        libraryMgrBtn.text = if (prof != null && prof.totalLibraryCount > 0) {
-            "🗂️ 仓库(${prof.enabledLibraryCount}/${prof.totalLibraryCount})"
-        } else {
-            "🗂️ 仓库管理"
-        }
         val wl = Prefs.getSyncFolders(this)
         val autoOn = Prefs.isAutoSyncEnabled(this)
         localSyncBtn.text = if (wl.isEmpty()) {
-            "📤 无损同步"
+            "📤 本地相册无损同步（图 / GIF / 视频）"
         } else {
-            val tag = if (autoOn) "自动" else "手动"
-            "📤 同步(${wl.size}·$tag)"
+            val tag = if (autoOn) "新增自动上传" else "手动同步"
+            "📤 本地无损同步（已选 ${wl.size} 目录 · $tag）"
         }
         val tc = prof?.trashCount ?: 0
-        trashBtn.text = if (tc > 0) "🗑️ 回收站($tc)" else "🗑️ 回收站"
+        trashBtn.text = if (tc > 0) "🗑️ 回收站（$tc 项 · 保留 30 天）" else "🗑️ 回收站（保留 30 天）"
         trashBtn.background = if (tc > 0) {
             clickableBg(Color.parseColor("#9A3412"), Color.parseColor("#7C2D12"), Color.parseColor("#FB923C"), 10)
         } else {
-            clickableBg(Color.parseColor("#334155"), Color.parseColor("#475569"), Color.parseColor("#64748B"), 10)
+            clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 10)
+        }
+        if (::galleryController.isInitialized) {
+            galleryController.updateTrashBadge(tc)
         }
         val lp = LocalSyncManager.lastProgress
         if (lp.running || lp.message != "未同步") {
@@ -1331,6 +1489,7 @@ class MainActivity : AppCompatActivity() {
                     runOnUiThread {
                         renderTrashRef?.invoke(fresh)
                         refreshAccountProfileAsync()
+                        galleryController.refreshLibraries(silent = true)
                     }
                 } catch (e: Exception) {
                     runOnUiThread { Toast.makeText(this, "刷新失败：${e.message}", Toast.LENGTH_SHORT).show() }
@@ -1584,9 +1743,9 @@ class MainActivity : AppCompatActivity() {
             isChecked = Prefs.isWifiOnlySync(this@MainActivity)
             textSize = 13f
         }
-        val uploadTargetName = currentProfile?.uploadLibraryName?.ifBlank { "我的图库" } ?: "当前默认仓库"
+        val uploadTargetName = currentProfile?.uploadLibraryName?.ifBlank { "未勾选（请在图库页勾选）" } ?: "当前上传目标"
         val noteTv = TextView(this).apply {
-            text = "当前上传目标仓库：「$uploadTargetName」（可在「图片仓库管理」切换）。默认 100% 原文件无损上传（支持全格式图片、GIF 动图、视频，单文件 ≤ 100MB）。勾选要同步的本地文件夹："
+            text = "当前上传目标图库：「$uploadTargetName」（可在底部「图库」页任意图库的 ⚙ 设置中多选，历史库与新图库平权）。默认 100% 原文件无损上传（支持全格式图片、GIF、视频，单文件 ≤ 100MB）。勾选要同步的本地文件夹："
             textSize = 12f
             setTextColor(Color.parseColor("#64748B"))
             setPadding(0, dp(6), 0, dp(8))
@@ -1788,7 +1947,7 @@ class MainActivity : AppCompatActivity() {
                 } else "（已连通运行中）"
                 "✅ 3. 微信边打字边出图$recentNote"
             }
-            watcherEnabled -> "⚠️ 3. 微信感应升级后被系统断开 · 点此关了重开即恢复"
+            watcherEnabled -> "⚠️ 3. 微信感应已断开 · 点此重开即恢复"
             else -> "✨ 3. 点此开启「微信边打字边出图」（推荐）"
         }
         watcherBtn.background = clickableBg(
@@ -1970,6 +2129,9 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (::galleryController.isInitialized) {
+            galleryController.destroy()
+        }
         ioExecutor.shutdownNow()
         thumbExecutor.shutdownNow()
     }

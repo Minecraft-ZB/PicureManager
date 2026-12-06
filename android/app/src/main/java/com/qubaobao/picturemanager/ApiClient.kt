@@ -192,6 +192,17 @@ data class LibraryInfo(
     val shareable: Boolean,
     val deletable: Boolean,
     val shares: List<LibraryShareInfo>,
+    val coverUrls: List<String> = emptyList(),
+)
+
+data class TransferResult(
+    val ok: Boolean,
+    val action: String,
+    val transferred: Int,
+    val skipped: Int,
+    val failed: Int,
+    val targetNames: List<String>,
+    val error: String = "",
 )
 
 data class HashCheckResult(
@@ -305,6 +316,14 @@ object ApiClient {
                     )
                 }
             }
+            val cArr = o.optJSONArray("cover_urls")
+            val covers = mutableListOf<String>()
+            if (cArr != null) {
+                for (k in 0 until cArr.length()) {
+                    val u = cArr.optString(k)
+                    if (u.isNotBlank()) covers.add(u)
+                }
+            }
             out.add(
                 LibraryInfo(
                     id = o.optString("id"),
@@ -316,13 +335,14 @@ object ApiClient {
                     permission = o.optString("permission", "read"),
                     enabled = o.optBoolean("enabled", false),
                     isUploadTarget = o.optBoolean("is_upload_target", false),
-                    canUpload = o.optBoolean("can_upload", o.optString("kind", "custom") == "custom"),
+                    canUpload = o.optBoolean("can_upload", o.optBoolean("is_owner", false) || o.optString("permission") == "write"),
                     aiAutoClassify = o.optBoolean("ai_auto_classify", true),
                     itemCount = o.optInt("item_count", 0),
                     usedBytes = o.optLong("used_bytes", 0L),
                     shareable = o.optBoolean("shareable", true),
                     deletable = o.optBoolean("deletable", false),
                     shares = shares,
+                    coverUrls = covers,
                 )
             )
         }
@@ -429,6 +449,47 @@ object ApiClient {
             throw IllegalStateException(err.ifBlank { "批量删除失败（HTTP $code）" })
         }
         return Pair(deleted, err)
+    }
+
+    fun transferItems(
+        serverUrl: String,
+        token: String,
+        action: String,
+        targets: List<Pair<String, String>>,
+        targetLibraryIds: List<String>,
+    ): TransferResult {
+        val itemArr = JSONArray()
+        for ((libId, itemId) in targets) {
+            itemArr.put(JSONObject().put("library_id", libId).put("item_id", itemId))
+        }
+        val libArr = JSONArray()
+        for (id in targetLibraryIds) libArr.put(id)
+        val payload = JSONObject()
+            .put("action", action)
+            .put("items", itemArr)
+            .put("target_library_ids", libArr)
+        val (code, j) = postJson("$serverUrl/api/items/transfer", token, payload)
+        val names = mutableListOf<String>()
+        val nArr = j.optJSONArray("target_library_names")
+        if (nArr != null) {
+            for (i in 0 until nArr.length()) names.add(nArr.optString(i))
+        }
+        val err = j.optString("error", "")
+        val transferred = j.optInt("transferred", 0)
+        val skipped = j.optInt("skipped", 0)
+        val failed = j.optInt("failed", 0)
+        if (code !in 200..299 && transferred == 0) {
+            throw IllegalStateException(err.ifBlank { "操作失败（HTTP $code）" })
+        }
+        return TransferResult(
+            ok = j.optBoolean("ok", transferred > 0),
+            action = j.optString("action", action),
+            transferred = transferred,
+            skipped = skipped,
+            failed = failed,
+            targetNames = names,
+            error = err,
+        )
     }
 
     fun fetchTrash(serverUrl: String, token: String): TrashListResponse {
@@ -772,8 +833,9 @@ object ApiClient {
         }
     }
 
-    fun fetchFolders(serverUrl: String, token: String, scope: String = "sample"): List<FolderItem> {
-        val url = "$serverUrl/api/folders?scope=${URLEncoder.encode(scope, "UTF-8")}"
+    fun fetchFolders(serverUrl: String, token: String, scope: String = "sample", libraryId: String = ""): List<FolderItem> {
+        val libParam = if (libraryId.isNotBlank()) "&library_id=${URLEncoder.encode(libraryId, "UTF-8")}" else ""
+        val url = "$serverUrl/api/folders?scope=${URLEncoder.encode(scope, "UTF-8")}$libParam"
         val conn = openAuthed(url, token)
         try {
             val code = conn.responseCode
@@ -807,6 +869,7 @@ object ApiClient {
         offset: Int = 0,
         mode: String = "query",
         folders: Collection<String> = emptyList(),
+        libraryId: String = "",
     ): SearchResponse {
         val qEnc = URLEncoder.encode(query, "UTF-8")
         val folderParam = if (folders.isNotEmpty()) {
@@ -814,7 +877,12 @@ object ApiClient {
         } else {
             ""
         }
-        val url = "$serverUrl/api/search?q=$qEnc&scope=$scope&mode=$mode&limit=$limit&offset=$offset$folderParam"
+        val libParam = if (libraryId.isNotBlank()) {
+            "&library_id=${URLEncoder.encode(libraryId, "UTF-8")}"
+        } else {
+            ""
+        }
+        val url = "$serverUrl/api/search?q=$qEnc&scope=$scope&mode=$mode&limit=$limit&offset=$offset$folderParam$libParam"
         val conn = openAuthed(url, token)
         try {
             val code = conn.responseCode
