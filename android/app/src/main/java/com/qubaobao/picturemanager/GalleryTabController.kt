@@ -1948,18 +1948,127 @@ class GalleryTabController(
     }
 
     private fun sendItemToWeChat(item: PictureItem) {
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+        card.addView(TextView(activity).apply {
+            text = "发送到微信（选择画质方式）"
+            textSize = 17f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        card.addView(TextView(activity).apply {
+            text = "微信外部直接转发图片会强制压缩；如需发 100% 真原图，推荐使用前两种方式"
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(0, dp(4), 0, dp(12))
+        })
+
+        var dlgRef: AlertDialog? = null
+
+        fun addSendOption(title: String, sub: String, bgHex: String, pressedHex: String, strokeHex: String, onClick: () -> Unit) {
+            val box = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = UiKit.clickableBg(activity, Color.parseColor(bgHex), Color.parseColor(pressedHex), Color.parseColor(strokeHex), 14)
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                UiKit.attachSpringPress(this, 0.97f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    dlgRef?.dismiss()
+                    onClick()
+                }
+            }
+            box.addView(TextView(activity).apply {
+                text = title
+                textSize = 14f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            box.addView(TextView(activity).apply {
+                text = sub
+                textSize = 11.5f
+                setTextColor(Color.parseColor("#CBD5E1"))
+                setPadding(0, dp(3), 0, 0)
+            })
+            card.addView(box, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) })
+        }
+
+        addSendOption(
+            "⚡ 存相册发真原图（推荐 · 图片气泡不压缩）",
+            "无损原图落入相册第一张（90秒自动清空）→ 微信「+ → 相册」勾选「原图」发出",
+            "#065F46", "#047857", "#34D399"
+        ) { performGalleryOriginalSend(item, mode = "gallery_bubble") }
+
+        addSendOption(
+            "📎 以原文件直接转发微信（100% 零压缩）",
+            "直达微信选人界面，原字节无损发送，聊天里显示为高清文件卡片",
+            "#1E3A5F", "#1D4ED8", "#38BDF8"
+        ) { performGalleryOriginalSend(item, mode = "file_forward") }
+
+        addSendOption(
+            "📤 快捷转发图片给微信（微信会自动压缩）",
+            "一键直达微信好友列表，适合快速发预览图",
+            "#1E293B", "#334155", "#475569"
+        ) { performGalleryOriginalSend(item, mode = "image_forward") }
+
+        val cancelBtn = UiKit.createButton(activity, "取消", "#232632", "#2F3342", "#35394A", "#CBD5E1", 12) {
+            dlgRef?.dismiss()
+        }
+        card.addView(cancelBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        ).apply { topMargin = dp(4) })
+
+        dlgRef = UiKit.showDarkCardDialog(activity, card)
+    }
+
+    private fun performGalleryOriginalSend(item: PictureItem, mode: String) {
         val url = Prefs.getServerUrl(activity)
         val tok = Prefs.getApiToken(activity)
-        val pullHint = if (!item.hotPresent) "☁️ 正在从 Google 云盘拉取原图准备发微信..." else "正在拉取原图准备发微信..."
+        val pullHint = if (!item.hotPresent) "☁️ 正在从 Google 云盘拉取 100% 无损原图..." else "正在准备 100% 无损原图..."
         Toast.makeText(activity, pullHint, Toast.LENGTH_SHORT).show()
         ioPool.execute {
             val file = ApiClient.ensureDiskFile(activity, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
-            mainHandler.post {
-                if (file == null) {
-                    Toast.makeText(activity, "拉取原图失败，请检查网络", Toast.LENGTH_SHORT).show()
-                    return@post
+            if (file == null) {
+                mainHandler.post { Toast.makeText(activity, "拉取原图失败，请检查网络", Toast.LENGTH_SHORT).show() }
+                return@execute
+            }
+            if (mode == "gallery_bubble") {
+                WeChatSender.cleanupExpiredTempGallery(activity)
+                val saved = WeChatSender.saveToLatestGallery(
+                    activity, file, item.id,
+                    mimeType = item.mime, ext = item.ext, mediaKind = item.mediaKind
+                )
+                if (saved && item.libraryId.isNotBlank()) {
+                    ApiClient.recordItemsSent(url, tok, listOf(item.libraryId to item.id))
                 }
-                val ok = WeChatSender.shareMediaToWeChat(activity, listOf(file), listOf(item.mime), preferWeChat = true)
+                mainHandler.post {
+                    if (saved) {
+                        if (item.mediaKind != "video") WeChatSender.copyImageUriToClipboard(activity, file)
+                        val appCtx = activity.applicationContext
+                        mainHandler.postDelayed({
+                            ioPool.execute { WeChatSender.cleanupExpiredTempGallery(appCtx) }
+                        }, WeChatSender.TEMP_GALLERY_TTL_MS + 2000L)
+                        Toast.makeText(
+                            activity,
+                            "✅ 已存无损原图到相册首张！打开微信「+ → 相册」勾「原图」发（90秒自动清空）",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        Toast.makeText(activity, "保存相册失败，请检查相册权限", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                return@execute
+            }
+            mainHandler.post {
+                val ok = if (mode == "file_forward") {
+                    WeChatSender.shareMediaAsFileToWeChat(activity, file, preferWeChat = true)
+                } else {
+                    WeChatSender.shareMediaToWeChat(activity, listOf(file), listOf(item.mime), preferWeChat = true)
+                }
                 if (ok) {
                     if (item.libraryId.isNotBlank()) {
                         ioPool.execute { ApiClient.recordItemsSent(url, tok, listOf(item.libraryId to item.id)) }
@@ -2435,10 +2544,24 @@ class GalleryTabController(
 
         val workingUserTags = LinkedHashSet(item.userTags)
         val workingBlocked = LinkedHashSet(item.blockedTags)
+        val bareExtNoise = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif", "mp4", "mov", "mkv", "webm")
         val rawAiTags = LinkedHashSet<String>().apply {
-            for (p in item.parts) if (p.isNotBlank()) add(p.trim())
-            for (a in item.aliases) if (a.isNotBlank()) add(a.trim())
-            for (b in item.blockedTags) if (b.isNotBlank()) add(b.trim())
+            for (v in listOf(item.brand, item.model, item.year, item.kit, item.color)) {
+                val t = v.trim()
+                if (t.isNotBlank() && t != "未知") add(t)
+            }
+            for (p in item.parts) {
+                val t = p.trim()
+                if (t.isNotBlank() && t.lowercase(Locale.US) !in bareExtNoise) add(t)
+            }
+            for (a in item.aliases) {
+                val t = a.trim()
+                if (t.isNotBlank() && t.lowercase(Locale.US) !in bareExtNoise) add(t)
+            }
+            for (b in item.blockedTags) {
+                val t = b.trim()
+                if (t.isNotBlank()) add(t)
+            }
         }
         var quickTags: List<QuickTagItem> = emptyList()
 

@@ -329,6 +329,7 @@ class FloatingSearchService : Service() {
     private var previewContainer: View? = null
     private var previewCardView: View? = null
     private var folderPickerContainer: View? = null
+    private var tagEditorContainer: View? = null
 
     private var searchInput: EditText? = null
     private var clearBtnView: Button? = null
@@ -423,12 +424,14 @@ class FloatingSearchService : Service() {
         sheetHeightAnimator?.cancel()
         sheetHeightAnimator = null
         stopVoiceRecognition()
+        cancelAndRemoveView(tagEditorContainer)
         cancelAndRemoveView(folderPickerContainer)
         cancelAndRemoveView(previewContainer)
         cancelAndRemoveView(stripView)
         cancelAndRemoveView(contactStripView)
         cancelAndRemoveView(panelContainer)
         cancelAndRemoveView(bubbleView)
+        tagEditorContainer = null
         folderPickerContainer = null
         previewContainer = null
         previewCardView = null
@@ -1535,7 +1538,6 @@ class FloatingSearchService : Service() {
             background = roundedBg(Color.parseColor("#1D202A"), Color.parseColor("#35394A"), 12)
             setPadding(dp(13), dp(8), dp(10), dp(8))
             isSingleLine = true
-            setSelectAllOnFocus(true)
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEARCH) {
@@ -1545,73 +1547,15 @@ class FloatingSearchService : Service() {
                 } else false
             }
             addTextChangedListener(object : TextWatcher {
-                private var prevLen = 0
-                private var prevSettled = false
-                private var pendingTrimPrefixEnd = -1
-                private var pendingTrimSuffixFrom = -1
-
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
-                    pendingTrimPrefixEnd = -1
-                    pendingTrimSuffixFrom = -1
-                    if (suppressWatcherOnce) return
-                    val oldStr = s?.toString().orEmpty()
-                    prevLen = oldStr.length
-                    prevSettled = oldStr.trim().length >= 2 &&
-                        (querySettledForVoiceReplace || (System.currentTimeMillis() - lastKeystrokeTimeMs > 1200L))
-                }
-
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    if (suppressWatcherOnce) return
-                    val now = System.currentTimeMillis()
-                    if (before == 0 && count == 1) {
-                        lastKeystrokeTimeMs = now
+                    if (!suppressWatcherOnce) {
+                        lastKeystrokeTimeMs = System.currentTimeMillis()
                         querySettledForVoiceReplace = false
-                        return
                     }
-                    if (prevSettled && before == 0 && count >= 2 && s != null) {
-                        val inserted = s.subSequence(start, (start + count).coerceAtMost(s.length)).toString()
-                        val looksLikePhrase = inserted.any { it.code in 0x4E00..0x9FFF } || inserted.trim().length >= 3
-                        if (looksLikePhrase) {
-                            if (start == prevLen) {
-                                pendingTrimPrefixEnd = start
-                                return
-                            } else if (start == 0) {
-                                pendingTrimSuffixFrom = count
-                                return
-                            }
-                        }
-                    }
-                    lastKeystrokeTimeMs = now
-                    querySettledForVoiceReplace = false
                 }
 
                 override fun afterTextChanged(s: Editable?) {
-                    if (!suppressWatcherOnce && s != null) {
-                        if (pendingTrimPrefixEnd in 1..s.length) {
-                            val cut = pendingTrimPrefixEnd
-                            pendingTrimPrefixEnd = -1
-                            suppressWatcherOnce = true
-                            try {
-                                s.delete(0, cut)
-                            } finally {
-                                suppressWatcherOnce = false
-                            }
-                            lastKeystrokeTimeMs = System.currentTimeMillis()
-                            querySettledForVoiceReplace = false
-                        } else if (pendingTrimSuffixFrom in 1 until s.length) {
-                            val cut = pendingTrimSuffixFrom
-                            pendingTrimSuffixFrom = -1
-                            suppressWatcherOnce = true
-                            try {
-                                s.delete(cut, s.length)
-                            } finally {
-                                suppressWatcherOnce = false
-                            }
-                            lastKeystrokeTimeMs = System.currentTimeMillis()
-                            querySettledForVoiceReplace = false
-                        }
-                    }
-
                     val cur = s?.toString().orEmpty()
                     clearBtn.visibility = if (cur.isEmpty()) View.GONE else View.VISIBLE
                     if (!suppressWatcherOnce) {
@@ -2579,7 +2523,14 @@ class FloatingSearchService : Service() {
 
     // ==================== 5. Fullscreen Swipeable HD Preview (PagerSnapHelper + Zero Flash-Back) ====================
 
+    private fun closeFloatingTagEditor() {
+        val v = tagEditorContainer ?: return
+        tagEditorContainer = null
+        cancelAndRemoveView(v)
+    }
+
     private fun closePreviewModal(immediate: Boolean = false) {
+        closeFloatingTagEditor()
         MediaVideoPlayerView.stopAllGlobal()
         if (isPreviewAnimatingOut && !immediate) return
         val container = previewContainer ?: return
@@ -2653,6 +2604,16 @@ class FloatingSearchService : Service() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        val tagBtn = Button(this).apply {
+            text = "🏷️"
+            textSize = 13f
+            setTextColor(Color.parseColor("#E9D5FF"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = clickableBg(Color.parseColor("#4C1D95"), Color.parseColor("#5B21B6"), Color.parseColor("#A78BFA"), 8)
+        }
         val starBtn = Button(this).apply {
             text = "☆"
             textSize = 13.5f
@@ -2685,9 +2646,10 @@ class FloatingSearchService : Service() {
             background = clickableBg(Color.parseColor("#EA580C"), Color.parseColor("#C2410C"), Color.parseColor("#FB923C"), 8)
             setOnClickListener { closePreviewModal() }
         }
-        headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
-        headerRow.addView(starBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { rightMargin = dp(6) })
-        headerRow.addView(deleteBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { rightMargin = dp(6) })
+        headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(5) })
+        headerRow.addView(tagBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { rightMargin = dp(5) })
+        headerRow.addView(starBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { rightMargin = dp(5) })
+        headerRow.addView(deleteBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { rightMargin = dp(5) })
         headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
         card.addView(headerRow)
 
@@ -2769,21 +2731,38 @@ class FloatingSearchService : Service() {
         val chatShort = shortChatLabel(5)
         val actionRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val bubbleSendBtn = Button(this).apply {
-            text = if (chatShort.isNotBlank()) "⚡ 发给「$chatShort」(+发)" else "⚡ 存给当前聊天(+发)"
-            textSize = 13f
+            text = if (chatShort.isNotBlank()) "⚡ 存原图给「$chatShort」" else "⚡ 存相册发原图"
+            textSize = 12.5f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(6), 0, dp(6), 0)
+            minWidth = 0
+            minimumWidth = 0
             background = clickableBg(Color.parseColor("#07C160"), Color.parseColor("#059669"), Color.parseColor("#4ADE80"), 10)
         }
-        val wxShareBtn = Button(this).apply {
-            text = if (chatShort.isNotBlank()) "📤 转发「$chatShort」" else "📤 转发给微信好友"
-            textSize = 13f
+        val fileShareBtn = Button(this).apply {
+            text = "📎 原文件"
+            textSize = 12.5f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = clickableBg(Color.parseColor("#4F46E5"), Color.parseColor("#4338CA"), Color.parseColor("#818CF8"), 10)
+        }
+        val wxShareBtn = Button(this).apply {
+            text = "📤 快捷转发"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(6), 0, dp(6), 0)
+            minWidth = 0
+            minimumWidth = 0
             background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), Color.parseColor("#7DD3FC"), 10)
         }
-        actionRow.addView(bubbleSendBtn, LinearLayout.LayoutParams(0, dp(50), 1.08f).apply { rightMargin = dp(8) })
-        actionRow.addView(wxShareBtn, LinearLayout.LayoutParams(0, dp(50), 1f))
+        actionRow.addView(bubbleSendBtn, LinearLayout.LayoutParams(0, dp(50), 1.35f).apply { rightMargin = dp(6) })
+        actionRow.addView(fileShareBtn, LinearLayout.LayoutParams(0, dp(50), 0.85f).apply { rightMargin = dp(6) })
+        actionRow.addView(wxShareBtn, LinearLayout.LayoutParams(0, dp(50), 0.9f))
         card.addView(actionRow)
 
         fun prefetchNeighbors(centerPos: Int) {
@@ -2821,6 +2800,7 @@ class FloatingSearchService : Service() {
             if (idx !in previewItems.indices) return
             val item = previewItems[idx]
             delConfirmUntilMs = 0L
+            tagBtn.visibility = if (item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
             starBtn.visibility = if (item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
             bindStarBtn(item.starred)
             deleteBtn.visibility = if (item.canDelete && item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
@@ -2858,6 +2838,22 @@ class FloatingSearchService : Service() {
             prevBtn.alpha = if (idx > 0) 1f else 0.45f
             nextBtn.alpha = if (idx < previewItems.size - 1) 1f else 0.45f
             prefetchNeighbors(idx)
+        }
+
+        tagBtn.setOnClickListener {
+            if (idx !in previewItems.indices) return@setOnClickListener
+            val item = previewItems[idx]
+            if (item.libraryId.isBlank()) return@setOnClickListener
+            UiKit.hapticTick(tagBtn)
+            openFloatingTagEditorOverlay(item) { updated ->
+                val pIdx = previewItems.indexOfFirst { it.id == item.id && it.libraryId == item.libraryId }
+                if (pIdx >= 0) previewItems[pIdx] = updated
+                currentItems = currentItems.map {
+                    if (it.id == item.id && it.libraryId == item.libraryId) updated else it
+                }
+                if (previewContainer === overlay) bindMeta()
+                adapter?.notifyDataSetChanged()
+            }
         }
 
         starBtn.setOnClickListener {
@@ -3022,6 +3018,9 @@ class FloatingSearchService : Service() {
         bubbleSendBtn.setOnClickListener {
             if (idx in previewItems.indices) sendSingleViaGalleryBubble(previewItems[idx])
         }
+        fileShareBtn.setOnClickListener {
+            if (idx in previewItems.indices) shareSingleAsFileToWeChat(previewItems[idx])
+        }
         wxShareBtn.setOnClickListener {
             if (idx in previewItems.indices) shareSingleToWeChat(previewItems[idx])
         }
@@ -3055,6 +3054,413 @@ class FloatingSearchService : Service() {
             .setInterpolator(DecelerateInterpolator())
             .start()
         bindMeta()
+    }
+
+    private fun openFloatingTagEditorOverlay(item: PictureItem, onUpdated: (PictureItem) -> Unit) {
+        if (!isRunning || item.libraryId.isBlank()) return
+        closeFloatingTagEditor()
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        if (url.isBlank() || tok.isBlank()) {
+            Toast.makeText(this, "请先配置服务器登录", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val workingUserTags = LinkedHashSet(item.userTags)
+        val workingBlocked = LinkedHashSet(item.blockedTags)
+        val bareExtNoise = setOf("jpg", "jpeg", "png", "webp", "heic", "heif", "bmp", "gif", "mp4", "mov", "mkv", "webm")
+        val rawAiTags = LinkedHashSet<String>().apply {
+            for (v in listOf(item.brand, item.model, item.year, item.kit, item.color)) {
+                val t = v.trim()
+                if (t.isNotBlank() && t != "未知") add(t)
+            }
+            for (p in item.parts) {
+                val t = p.trim()
+                if (t.isNotBlank() && t.lowercase() !in bareExtNoise) add(t)
+            }
+            for (a in item.aliases) {
+                val t = a.trim()
+                if (t.isNotBlank() && t.lowercase() !in bareExtNoise) add(t)
+            }
+            for (b in item.blockedTags) {
+                val t = b.trim()
+                if (t.isNotBlank()) add(t)
+            }
+        }
+        var quickTags: List<QuickTagItem> = emptyList()
+
+        fun parseTagTokens(raw: String): List<String> =
+            raw.split(',', '，', '、', ';', '；', ' ', '\n', '\t')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+
+        fun buildChip(
+            label: String,
+            bgHex: String,
+            strokeHex: String,
+            textHex: String,
+            strike: Boolean = false,
+            onClick: () -> Unit,
+        ): TextView = TextView(this).apply {
+            text = label
+            textSize = 12f
+            setTextColor(Color.parseColor(textHex))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            if (strike) paintFlags = paintFlags or android.graphics.Paint.STRIKE_THRU_TEXT_FLAG
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundedBg(Color.parseColor(bgHex), Color.parseColor(strokeHex), 14)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                onClick()
+            }
+        }
+
+        fun fillWrappedChips(box: LinearLayout, views: List<View>, emptyText: String) {
+            box.removeAllViews()
+            if (views.isEmpty()) {
+                box.addView(TextView(this).apply {
+                    text = emptyText
+                    textSize = 11.5f
+                    setTextColor(Color.parseColor("#64748B"))
+                    setPadding(dp(2), dp(3), dp(2), dp(3))
+                })
+                return
+            }
+            var row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            var rowChars = 0
+            for (v in views) {
+                val len = ((v as? TextView)?.text?.length ?: 4).coerceAtLeast(3) + 2
+                if (row.childCount > 0 && rowChars + len > 18) {
+                    box.addView(row, LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(6) })
+                    row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    rowChars = 0
+                }
+                row.addView(v, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) })
+                rowChars += len
+            }
+            if (row.childCount > 0) box.addView(row)
+        }
+
+        val overlay = BackAwareFrameLayout(this, edgeSlopDp = 24) { closeFloatingTagEditor() }.apply {
+            setBackgroundColor(Color.parseColor("#CC000000"))
+            setPadding(dp(16), dp(48), dp(16), dp(36))
+            setOnClickListener { closeFloatingTagEditor() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#131926"), Color.parseColor("#A78BFA"), 16)
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            isClickable = true
+        }
+        card.addView(TextView(this).apply {
+            text = "🏷️ 编辑标签（新旧图库通用）"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        card.addView(TextView(this).apply {
+            text = "人工标签搜图权重最高且永不覆盖；轻点下方 AI 标签可屏蔽错词"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(0, dp(3), 0, dp(8))
+        })
+
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        scroll.addView(body)
+
+        body.addView(TextView(this).apply {
+            text = "人工标签（点 × 移除）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(5))
+        })
+        val userBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(userBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        val addRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val tagInput = EditText(this).apply {
+            hint = "输入标签（空格/逗号隔开）"
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            background = roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 10)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            isSingleLine = true
+        }
+        val addBtn = Button(this).apply {
+            text = "+添加"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), 0, dp(10), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = clickableBg(Color.parseColor("#0A84FF"), Color.parseColor("#0070E0"), 0, 10)
+        }
+        val quickSaveBtn = Button(this).apply {
+            text = "⭐常用"
+            textSize = 12f
+            setTextColor(Color.parseColor("#FCD34D"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(9), 0, dp(9), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = clickableBg(Color.parseColor("#232632"), Color.parseColor("#334155"), Color.parseColor("#475569"), 10)
+        }
+        addRow.addView(tagInput, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(5) })
+        addRow.addView(addBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)).apply { rightMargin = dp(5) })
+        addRow.addView(quickSaveBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)))
+        body.addView(addRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        body.addView(TextView(this).apply {
+            text = "⭐ 常用快捷标签（轻点贴标）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#FCD34D"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(5))
+        })
+        val quickBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(quickBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        body.addView(TextView(this).apply {
+            text = "🤖 AI 识别标签（轻点屏蔽错词）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(5))
+        })
+        val aiBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(aiBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        val blkHdr = TextView(this).apply {
+            text = "🚫 已屏蔽错词（轻点恢复）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(5))
+        }
+        val blkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(blkHdr)
+        body.addView(blkBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        body.addView(TextView(this).apply {
+            text = "一句话摘要（可选修改）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, dp(2), 0, dp(5))
+        })
+        val summaryInput = EditText(this).apply {
+            setText(item.summary)
+            hint = "便于搜索的中文描述"
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            background = roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 10)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            isSingleLine = true
+        }
+        body.addView(summaryInput, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+        ).apply { bottomMargin = dp(6) })
+
+        fun renderChips() {
+            fillWrappedChips(
+                userBox,
+                workingUserTags.map { t ->
+                    buildChip("$t ×", "#123055", "#0A84FF", "#E0F2FE") {
+                        workingUserTags.remove(t)
+                        renderChips()
+                    }
+                },
+                "暂无人工标签，输入或点下方快捷胶囊即可添加"
+            )
+            fillWrappedChips(
+                quickBox,
+                quickTags.map { qt ->
+                    val active = workingUserTags.contains(qt.tag)
+                    buildChip(
+                        if (active) "✓ ${qt.tag}" else "+ ${qt.tag}",
+                        if (active) "#164E63" else "#1C212E",
+                        if (active) "#38BDF8" else "#334155",
+                        if (active) "#E0F2FE" else "#CBD5E1"
+                    ) {
+                        if (active) workingUserTags.remove(qt.tag) else workingUserTags.add(qt.tag)
+                        renderChips()
+                    }
+                },
+                "暂无常用快捷标签，填词点「⭐常用」可沉淀"
+            )
+            val activeAi = rawAiTags.filter { !workingBlocked.contains(it) }.take(20)
+            fillWrappedChips(
+                aiBox,
+                activeAi.map { t ->
+                    buildChip(t, "#181C26", "#2C3244", "#CBD5E1") {
+                        workingBlocked.add(t)
+                        renderChips()
+                    }
+                },
+                "暂无 AI 标签"
+            )
+            blkHdr.visibility = if (workingBlocked.isEmpty()) View.GONE else View.VISIBLE
+            blkBox.visibility = if (workingBlocked.isEmpty()) View.GONE else View.VISIBLE
+            fillWrappedChips(
+                blkBox,
+                workingBlocked.map { t ->
+                    buildChip("$t ↺", "#3B151B", "#EF4444", "#FECACA", strike = true) {
+                        workingBlocked.remove(t)
+                        renderChips()
+                    }
+                },
+                ""
+            )
+        }
+
+        addBtn.setOnClickListener {
+            val tokens = parseTagTokens(tagInput.text.toString())
+            if (tokens.isEmpty()) {
+                Toast.makeText(this, "请输入标签词", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            for (t in tokens) {
+                workingUserTags.add(t)
+                workingBlocked.remove(t)
+            }
+            tagInput.setText("")
+            renderChips()
+        }
+        quickSaveBtn.setOnClickListener {
+            val tokens = parseTagTokens(tagInput.text.toString())
+            if (tokens.isEmpty()) {
+                Toast.makeText(this, "请先填写要存为常用的词", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            for (t in tokens) {
+                workingUserTags.add(t)
+                workingBlocked.remove(t)
+            }
+            tagInput.setText("")
+            renderChips()
+            netPool.execute {
+                var latest: List<QuickTagItem>? = null
+                for (t in tokens) latest = ApiClient.addQuickTag(url, tok, t) ?: latest
+                mainHandler.post {
+                    if (latest != null && tagEditorContainer === overlay) {
+                        quickTags = latest
+                        renderChips()
+                        Toast.makeText(this, "⭐ 已存为常用快捷标签", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = Button(this).apply {
+            text = "取消"
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#334155"), Color.parseColor("#475569"), 0, 10)
+            setOnClickListener { closeFloatingTagEditor() }
+        }
+        val saveBtn = Button(this).apply {
+            text = "✅ 保存标签"
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#0A84FF"), Color.parseColor("#0070E0"), Color.parseColor("#60A5FA"), 10)
+            setOnClickListener {
+                for (t in parseTagTokens(tagInput.text.toString())) {
+                    workingUserTags.add(t)
+                    workingBlocked.remove(t)
+                }
+                val nextSummary = summaryInput.text.toString().trim()
+                val uList = workingUserTags.toList()
+                val bList = workingBlocked.toList()
+                isEnabled = false
+                text = "保存中..."
+                netPool.execute {
+                    val res = try {
+                        ApiClient.updateItemTags(url, tok, item.libraryId, item.id, uList, bList, nextSummary)
+                    } catch (e: Exception) {
+                        TagEditResult(ok = false, error = e.message ?: "保存失败")
+                    }
+                    mainHandler.post {
+                        if (res.ok) {
+                            closeFloatingTagEditor()
+                            onUpdated(
+                                item.copy(
+                                    userTags = res.userTags,
+                                    blockedTags = res.blockedTags,
+                                    parts = res.parts,
+                                    aliases = res.aliases,
+                                    summary = res.summary,
+                                )
+                            )
+                            Toast.makeText(this@FloatingSearchService, "✅ 标签已保存", Toast.LENGTH_SHORT).show()
+                        } else {
+                            isEnabled = true
+                            text = "✅ 保存标签"
+                            Toast.makeText(this@FloatingSearchService, res.error.ifBlank { "保存失败" }, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(8) })
+        btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(44), 1.3f))
+
+        card.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ).apply { bottomMargin = dp(10) })
+        card.addView(btnRow)
+        overlay.addView(card, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            overlayType(),
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            windowAnimations = 0
+        }
+        tagEditorContainer = overlay
+        wm.addView(overlay, lp)
+        renderChips()
+
+        netPool.execute {
+            val loaded = ApiClient.listQuickTags(url, tok)
+            mainHandler.post {
+                if (tagEditorContainer === overlay) {
+                    quickTags = loaded
+                    renderChips()
+                }
+            }
+        }
     }
 
     private fun prepareContactPasteHelperIfKnown() {
@@ -3097,11 +3503,33 @@ class FloatingSearchService : Service() {
                     collapsePanel(immediate = true)
                     Toast.makeText(
                         this,
-                        "✅ 已备好$kindLabel$targetNote！点微信「+」气泡直发（90秒后自动清相册·0残留）",
+                        "✅ 已存无损$kindLabel$targetNote！点微信「+ → 相册」勾「原图」发不压缩（90秒自动清空）",
                         Toast.LENGTH_LONG
                     ).show()
                 } else {
                     Toast.makeText(this, "保存失败，请检查网络或相册权限", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    private fun shareSingleAsFileToWeChat(item: PictureItem) {
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        val pullMsg = if (!item.hotPresent) "☁️ 正在从 Google 云盘拉取 100% 无损原文件..." else "正在准备 100% 无损原文件..."
+        Toast.makeText(this, pullMsg, Toast.LENGTH_SHORT).show()
+        netPool.execute {
+            val file = ApiClient.ensureDiskFile(this, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
+            if (file != null && item.libraryId.isNotBlank()) {
+                ApiClient.recordItemsSent(url, tok, listOf(item.libraryId to item.id))
+            }
+            mainHandler.post {
+                if (file != null) {
+                    prepareContactPasteHelperIfKnown()
+                    WeChatSender.shareMediaAsFileToWeChat(this, file, preferWeChat = true)
+                    mainHandler.postDelayed({ collapsePanel(immediate = true) }, 120)
+                } else {
+                    Toast.makeText(this, "原文件下载失败", Toast.LENGTH_SHORT).show()
                 }
             }
         }

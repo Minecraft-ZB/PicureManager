@@ -151,12 +151,22 @@ def make_bridge_handler(remote: str, bridge_token: str):
             sha = m.group(1).lower()
             qs = urllib.parse.parse_qs(parsed.query)
             key = (qs.get("key") or [""])[0].strip().lower()
+            bucket = (qs.get("bucket") or ["blobs"])[0].strip().lower()
             if not SAFE_KEY_RE.match(key) or not key.startswith(f"{sha[:2]}/{sha}."):
                 self.send_error(400, "Invalid key")
                 return
 
+            if bucket == "blobs":
+                target_remote = remote
+                mount_root = os.environ.get("PM_GDRIVE_MOUNT_DIR", "/mnt/gdrive/qubaobao-blobs").strip()
+            elif bucket == "samples":
+                target_remote = os.environ.get("PM_GDRIVE_SAMPLES_REMOTE", "gdrive:qubaobao-samples").strip()
+                mount_root = os.environ.get("PM_GDRIVE_SAMPLES_MOUNT_DIR", "/mnt/gdrive/qubaobao-samples").strip()
+            else:
+                self.send_error(400, "Invalid bucket")
+                return
+
             # Fast-path: if rclone FUSE mount exists and already sees this archived blob, serve directly via seek/read!
-            mount_root = os.environ.get("PM_GDRIVE_MOUNT_DIR", "/mnt/gdrive/qubaobao-blobs").strip()
             mount_file = None
             total_size = 0
             if mount_root:
@@ -170,7 +180,7 @@ def make_bridge_handler(remote: str, bridge_token: str):
                     mount_file = None
 
             if mount_file is None:
-                meta = rclone_stat(remote, key)
+                meta = rclone_stat(target_remote, key)
                 if not meta:
                     self.send_error(404, "Blob not found in Google Drive")
                     return
@@ -233,7 +243,7 @@ def make_bridge_handler(remote: str, bridge_token: str):
                     # Fall through to rclone cat if FUSE hit transient error before writing
                     pass
 
-            target = f"{remote.rstrip('/')}/{key}"
+            target = f"{target_remote.rstrip('/')}/{key}"
             cmd = rclone_base_cmd() + ["cat", "--offset", str(start), "--count", str(length), target]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             try:

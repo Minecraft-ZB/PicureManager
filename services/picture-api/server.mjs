@@ -209,12 +209,19 @@ function matchDynamicSentenceItems(rawQ, scopedItems) {
 }
 
 function buildIndexedLegacyItem(rawRow, libId, libName, tagProfile, prefs = null) {
+  const cleanExt = String(rawRow.ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+  const cleanSha = /^[0-9a-f]{64}$/i.test(String(rawRow.sha256 || '').trim())
+    ? String(rawRow.sha256).trim().toLowerCase()
+    : '';
   const merged = {
     ...rawRow,
     media_origin: 'legacy',
-    ext: 'jpg',
-    mime: 'image/jpeg',
-    media_kind: 'image',
+    sha256: cleanSha,
+    ext: cleanExt,
+    mime: EXT_MIME_MAP[cleanExt] || 'image/jpeg',
+    media_kind: cleanExt === 'gif' ? 'gif' : 'image',
+    size_bytes: Number(rawRow.size_bytes || 0),
+    has_preview: true,
     user_tags: prefs?.user_tags || [],
     blocked_tags: prefs?.blocked_tags || [],
     summary: prefs?.summary_override ? prefs.summary_override : (rawRow.summary || ''),
@@ -729,6 +736,7 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
   let thumbUrl;
   let previewUrl;
   let originalUrl;
+  let legacyOrigHot = true;
   if (item.media_origin === 'lib') {
     thumbUrl = `/media/lib/${libId}/thumbs/${item.id}.jpg`;
     originalUrl = `/media/lib/${libId}/originals/${item.id}.${ext}`;
@@ -739,7 +747,13 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
     const mediaPrefix = isPriv ? '/media/private' : '/media/samples';
     thumbUrl = `${mediaPrefix}/thumbs/${item.id}.jpg`;
     previewUrl = `${mediaPrefix}/previews/${item.id}.jpg`;
-    originalUrl = previewUrl;
+    if (!isPriv && item.sha256 && COLD_BRIDGE_URL) {
+      originalUrl = `/media/samples/originals/${item.id}.${ext}`;
+      const cachedPath = getLegacyOrigCachePath(item.sha256, ext);
+      legacyOrigHot = Boolean(cachedPath && fs.existsSync(cachedPath));
+    } else {
+      originalUrl = previewUrl;
+    }
   }
 
   const blockedTags = Array.isArray(item.blocked_tags) ? item.blocked_tags : [];
@@ -788,8 +802,8 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
     uploaded_at_ms: Number(item.uploaded_at_ms || 0),
     dhash: normalizeDhash(item.dhash),
     has_preview: Boolean(item.has_preview),
-    hot_present: item.hot_present !== false,
-    cold_status: item.cold_status || 'hot_only',
+    hot_present: item.media_origin === 'lib' ? item.hot_present !== false : legacyOrigHot,
+    cold_status: item.media_origin === 'lib' ? (item.cold_status || 'hot_only') : (legacyOrigHot ? 'hot_only' : 'archived'),
     conf: item.conf || 0,
     w: item.w || 0,
     h: item.h || 0,
@@ -1010,6 +1024,127 @@ function hashFileAsync(filePath) {
 
 // Single-flight cold-hydration lock so parallel requests for the same evicted blob share one pull!
 const inflightHydrations = new Map();
+const LEGACY_ORIG_CACHE_DIR = path.join(USERS_ROOT, 'legacy_orig_cache');
+const LEGACY_ORIG_CACHE_MAX_BYTES = Math.max(
+  128 * 1024 * 1024,
+  Number(process.env.PM_LEGACY_ORIG_CACHE_MAX_BYTES || 2 * 1024 * 1024 * 1024)
+);
+
+function getLegacyOrigCachePath(sha256, ext = 'jpg') {
+  const cleanSha = String(sha256 || '').trim().toLowerCase();
+  const cleanExt = String(ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+  if (!/^[0-9a-f]{64}$/.test(cleanSha)) return null;
+  return path.join(LEGACY_ORIG_CACHE_DIR, cleanSha.slice(0, 2), `${cleanSha}.${cleanExt}`);
+}
+
+function pruneLegacyOrigCache(maxBytes = LEGACY_ORIG_CACHE_MAX_BYTES) {
+  if (!fs.existsSync(LEGACY_ORIG_CACHE_DIR)) return 0;
+  const files = [];
+  let total = 0;
+  try {
+    for (const sub of fs.readdirSync(LEGACY_ORIG_CACHE_DIR)) {
+      const subDir = path.join(LEGACY_ORIG_CACHE_DIR, sub);
+      let stDir;
+      try { stDir = fs.statSync(subDir); } catch { continue; }
+      if (!stDir.isDirectory()) continue;
+      for (const name of fs.readdirSync(subDir)) {
+        if (name.endsWith('.tmp')) continue;
+        const fp = path.join(subDir, name);
+        try {
+          const st = fs.statSync(fp);
+          if (st.isFile()) {
+            total += st.size;
+            files.push({ fp, size: st.size, mtimeMs: st.mtimeMs });
+          }
+        } catch {}
+      }
+    }
+  } catch {
+    return 0;
+  }
+  if (total <= maxBytes) return 0;
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  const target = Math.floor(maxBytes * 0.8);
+  let removed = 0;
+  for (const f of files) {
+    if (total <= target) break;
+    try {
+      fs.unlinkSync(f.fp);
+      total -= f.size;
+      removed++;
+    } catch {}
+  }
+  return removed;
+}
+
+async function hydrateLegacySampleOriginal(item) {
+  const sha = String(item?.sha256 || '').trim().toLowerCase();
+  const ext = String(item?.ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+  if (!/^[0-9a-f]{64}$/.test(sha) || !COLD_BRIDGE_URL) return null;
+  const dstPath = getLegacyOrigCachePath(sha, ext);
+  if (!dstPath) return null;
+  if (fs.existsSync(dstPath)) {
+    try {
+      const now = new Date();
+      fs.utimesSync(dstPath, now, now);
+    } catch {}
+    return dstPath;
+  }
+  const lockKey = `legacy:${sha}`;
+  if (inflightHydrations.has(lockKey)) {
+    return inflightHydrations.get(lockKey);
+  }
+  const promise = (async () => {
+    const key = `${sha.slice(0, 2)}/${sha}.${ext}`;
+    const headers = {};
+    if (COLD_BRIDGE_TOKEN) headers['X-API-Token'] = COLD_BRIDGE_TOKEN;
+    let resp;
+    try {
+      resp = await fetch(`${COLD_BRIDGE_URL}/blob/${sha}?key=${encodeURIComponent(key)}&bucket=samples`, {
+        headers,
+        signal: AbortSignal.timeout(30000),
+      });
+    } catch {
+      return null;
+    }
+    if (!resp.ok || !resp.body) return null;
+    fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+    const tmpPath = `${dstPath}.hydrate_${process.pid}_${Date.now()}.tmp`;
+    const out = fs.createWriteStream(tmpPath, { mode: 0o640 });
+    const hash = crypto.createHash('sha256');
+    try {
+      for await (const chunk of resp.body) {
+        const buf = Buffer.from(chunk);
+        hash.update(buf);
+        if (!out.write(buf)) {
+          await new Promise((r) => out.once('drain', r));
+        }
+      }
+      await new Promise((resolve, reject) => out.end((err) => (err ? reject(err) : resolve())));
+      const gotSha = hash.digest('hex');
+      if (gotSha !== sha) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        return null;
+      }
+      fs.renameSync(tmpPath, dstPath);
+      setImmediate(() => {
+        try { pruneLegacyOrigCache(); } catch {}
+      });
+      return dstPath;
+    } catch {
+      try { out.destroy(); } catch {}
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      return null;
+    }
+  })();
+
+  inflightHydrations.set(lockKey, promise);
+  try {
+    return await promise;
+  } finally {
+    inflightHydrations.delete(lockKey);
+  }
+}
 
 async function hydrateColdBlob(blob) {
   if (!COLD_BRIDGE_URL) {
@@ -2994,12 +3129,26 @@ export function createAppServer() {
       }
 
       // Legacy sample media: accessible to owner, staff, OR any user explicitly shared lib_legacy_samples!
-      const mSample = pathname.match(/^\/media\/samples\/(thumbs|previews)\/([0-9a-f]{16}\.jpg)$/i);
+      const mSample = pathname.match(/^\/media\/samples\/(thumbs|previews|originals)\/([0-9a-f]{16}\.[a-z0-9]{2,5})$/i);
       if (mSample && (req.method === 'GET' || req.method === 'HEAD')) {
         if (!usersStore.canUserReadLibrary(auth, LIB_LEGACY_SAMPLES)) {
           return sendJson(res, 403, { error: 'Forbidden: legacy sample library not shared with this account' });
         }
-        return serveMediaFile(req, res, SAMPLES_ROOT, mSample[1], mSample[2]);
+        const sKind = mSample[1].toLowerCase();
+        const sFile = mSample[2];
+        if (sKind === 'originals') {
+          const aid = sFile.replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
+          const legacyMeta = findLegacyItemMeta(LIB_LEGACY_SAMPLES, aid);
+          if (legacyMeta?.sha256) {
+            const hydrated = await hydrateLegacySampleOriginal(legacyMeta);
+            if (hydrated) {
+              return serveValidatedFile(req, res, hydrated, LEGACY_ORIG_CACHE_DIR);
+            }
+          }
+          // Graceful fallback to Guangzhou hot preview while background Drive upload is in progress
+          return serveMediaFile(req, res, SAMPLES_ROOT, 'previews', `${aid}.jpg`);
+        }
+        return serveMediaFile(req, res, SAMPLES_ROOT, sKind, sFile);
       }
 
       // Legacy private family media: follows owner's shareable toggle & explicit shares cleanly

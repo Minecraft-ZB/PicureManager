@@ -358,6 +358,48 @@ object WeChatSender {
         return shareMediaToWeChat(ctx, files, List(files.size) { "image/jpeg" }, preferWeChat)
     }
 
+    /**
+     * Channel C (100% Zero-Compression Original File Forward via WeChat ShareImgUI application/octet-stream):
+     * WeChat's external ShareImgUI compresses image/* unconditionally, but forwards application/octet-stream
+     * byte-for-byte intact as a lossless file attachment (no quality loss, no resize!).
+     */
+    fun shareMediaAsFileToWeChat(
+        ctx: Context,
+        file: File,
+        preferWeChat: Boolean = true,
+    ): Boolean {
+        if (!file.exists() || file.length() <= 0L) return false
+        val authority = "${ctx.packageName}.fileprovider"
+        val uri = FileProvider.getUriForFile(ctx, authority, file)
+        val baseIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/octet-stream"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri("file", uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (preferWeChat && isPackageInstalled(ctx, WECHAT_PKG)) {
+            val directWxIntent = Intent(baseIntent).apply {
+                component = ComponentName(WECHAT_PKG, WECHAT_SHARE_IMG_UI)
+            }
+            try {
+                ctx.startActivity(directWxIntent)
+                return true
+            } catch (_: Exception) {
+            }
+            val pkgWxIntent = Intent(baseIntent).apply { setPackage(WECHAT_PKG) }
+            try {
+                ctx.startActivity(pkgWxIntent)
+                return true
+            } catch (_: Exception) {
+            }
+        }
+        val chooser = Intent.createChooser(baseIntent, "以无损原文件发送").apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(chooser)
+        return true
+    }
+
     fun copyImageUriToClipboard(ctx: Context, file: File): Boolean {
         return try {
             val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
