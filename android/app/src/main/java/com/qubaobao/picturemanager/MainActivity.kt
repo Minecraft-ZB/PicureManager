@@ -20,6 +20,7 @@ import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -38,6 +39,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val thumbExecutor = Executors.newFixedThreadPool(2)
     private lateinit var urlInput: EditText
     private lateinit var tokenInput: EditText
     private lateinit var statusText: TextView
@@ -45,6 +47,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var accountActionRow: LinearLayout
     private lateinit var libraryMgrBtn: Button
     private lateinit var localSyncBtn: Button
+    private lateinit var trashBtn: Button
     private lateinit var syncStatusText: TextView
     private lateinit var serverConfigBox: LinearLayout
     private lateinit var toggleServerCfgBtn: TextView
@@ -85,6 +88,9 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissionBadges()
         renderSyncButtonUi()
+        if (Prefs.isConfigured(this)) {
+            refreshAccountProfileAsync()
+        }
         LocalSyncManager.progressListener = { prog ->
             renderSyncProgress(prog)
             if (!prog.running && prog.uploadedCount > 0) {
@@ -219,22 +225,40 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
         }
         libraryMgrBtn = Button(this).apply {
-            text = "🗂️ 图片仓库管理"
-            textSize = 12.5f
+            text = "🗂️ 仓库管理"
+            textSize = 12f
+            setPadding(dp(4), 0, dp(4), 0)
+            minWidth = 0
+            minimumWidth = 0
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             background = clickableBg(Color.parseColor("#4338CA"), Color.parseColor("#3730A3"), Color.parseColor("#818CF8"), 10)
             setOnClickListener { openLibraryManagerDialog() }
         }
         localSyncBtn = Button(this).apply {
-            textSize = 12.5f
+            textSize = 12f
+            setPadding(dp(4), 0, dp(4), 0)
+            minWidth = 0
+            minimumWidth = 0
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
             background = clickableBg(Color.parseColor("#0F766E"), Color.parseColor("#115E59"), Color.parseColor("#2DD4BF"), 10)
             setOnClickListener { openLocalSyncDialog() }
         }
-        repoSyncRow.addView(libraryMgrBtn, LinearLayout.LayoutParams(0, dp(42), 1.05f).apply { rightMargin = dp(6) })
-        repoSyncRow.addView(localSyncBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
+        trashBtn = Button(this).apply {
+            text = "🗑️ 回收站"
+            textSize = 12f
+            setPadding(dp(4), 0, dp(4), 0)
+            minWidth = 0
+            minimumWidth = 0
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            background = clickableBg(Color.parseColor("#334155"), Color.parseColor("#475569"), Color.parseColor("#64748B"), 10)
+            setOnClickListener { openTrashDialog() }
+        }
+        repoSyncRow.addView(libraryMgrBtn, LinearLayout.LayoutParams(0, dp(42), 1.05f).apply { rightMargin = dp(5) })
+        repoSyncRow.addView(localSyncBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
+        repoSyncRow.addView(trashBtn, LinearLayout.LayoutParams(0, dp(42), 0.95f))
         cfgCard.addView(repoSyncRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
@@ -816,17 +840,24 @@ class MainActivity : AppCompatActivity() {
     private fun renderSyncButtonUi() {
         val prof = currentProfile
         libraryMgrBtn.text = if (prof != null && prof.totalLibraryCount > 0) {
-            "🗂️ 仓库管理 (${prof.enabledLibraryCount}/${prof.totalLibraryCount})"
+            "🗂️ 仓库(${prof.enabledLibraryCount}/${prof.totalLibraryCount})"
         } else {
-            "🗂️ 图片仓库管理"
+            "🗂️ 仓库管理"
         }
         val wl = Prefs.getSyncFolders(this)
         val autoOn = Prefs.isAutoSyncEnabled(this)
         localSyncBtn.text = if (wl.isEmpty()) {
-            "📤 本地无损同步"
+            "📤 无损同步"
         } else {
             val tag = if (autoOn) "自动" else "手动"
-            "📤 同步(${wl.size}目录·$tag)"
+            "📤 同步(${wl.size}·$tag)"
+        }
+        val tc = prof?.trashCount ?: 0
+        trashBtn.text = if (tc > 0) "🗑️ 回收站($tc)" else "🗑️ 回收站"
+        trashBtn.background = if (tc > 0) {
+            clickableBg(Color.parseColor("#9A3412"), Color.parseColor("#7C2D12"), Color.parseColor("#FB923C"), 10)
+        } else {
+            clickableBg(Color.parseColor("#334155"), Color.parseColor("#475569"), Color.parseColor("#64748B"), 10)
         }
         val lp = LocalSyncManager.lastProgress
         if (lp.running || lp.message != "未同步") {
@@ -1235,6 +1266,266 @@ class MainActivity : AppCompatActivity() {
             .setTitle("🗂️ 图片仓库管理")
             .setView(rootBox)
             .setPositiveButton("完成", null)
+            .show()
+    }
+
+    private fun openTrashDialog() {
+        if (!Prefs.isConfigured(this)) {
+            Toast.makeText(this, "请先登录邮箱账号", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        val loading = AlertDialog.Builder(this)
+            .setTitle("🗑️ 正在加载回收站...")
+            .setCancelable(false)
+            .show()
+        ioExecutor.execute {
+            try {
+                val res = ApiClient.fetchTrash(url, tok)
+                runOnUiThread {
+                    loading.dismiss()
+                    showTrashListDialog(url, tok, res)
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    loading.dismiss()
+                    Toast.makeText(this, "加载回收站失败：${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun showTrashListDialog(url: String, tok: String, initialData: TrashListResponse) {
+        val rootBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(6))
+        }
+
+        val infoTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#64748B"))
+            setPadding(0, 0, 0, dp(8))
+        }
+        rootBox.addView(infoTv)
+
+        val topActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        rootBox.addView(topActions)
+
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply { addView(listBox) }
+        rootBox.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            dp(360)
+        ))
+
+        var renderTrashRef: ((TrashListResponse) -> Unit)? = null
+
+        fun reloadTrashFromServer() {
+            ioExecutor.execute {
+                try {
+                    val fresh = ApiClient.fetchTrash(url, tok)
+                    runOnUiThread {
+                        renderTrashRef?.invoke(fresh)
+                        refreshAccountProfileAsync()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread { Toast.makeText(this, "刷新失败：${e.message}", Toast.LENGTH_SHORT).show() }
+                }
+            }
+        }
+
+        fun makeTrashMiniBtn(label: String, bgHex: String, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = clickableBg(Color.parseColor(bgHex), Color.parseColor("#1E293B"), 0, 7)
+                setOnClickListener { onClick() }
+            }
+        }
+
+        fun formatTrashSize(bytes: Long): String {
+            if (bytes <= 0L) return ""
+            return when {
+                bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1fMB", bytes / 1048576.0)
+                bytes >= 1024L -> "${bytes / 1024L}KB"
+                else -> "${bytes}B"
+            }
+        }
+
+        fun renderTrash(data: TrashListResponse) {
+            val totalSizeStr = if (data.totalBytes > 0L) " · 占 ${formatTrashSize(data.totalBytes)}" else ""
+            infoTv.text = "已删除的图片/动图/视频保留 ${data.retentionDays} 天，到期自动清理释放空间（当前 ${data.total} 项$totalSizeStr）。"
+            topActions.removeAllViews()
+            listBox.removeAllViews()
+
+            if (data.items.isEmpty()) {
+                listBox.addView(TextView(this).apply {
+                    text = "✨ 回收站是空的\n\n在悬浮球大图预览或多选底部栏点击「🗑 删除」，文件会先进入这里保留 ${data.retentionDays} 天，随时可恢复。"
+                    textSize = 13f
+                    setTextColor(Color.parseColor("#64748B"))
+                    setPadding(dp(8), dp(24), dp(8), dp(24))
+                    gravity = Gravity.CENTER
+                })
+                return
+            }
+
+            val restoreAllBtn = makeTrashMiniBtn("↩️ 全部恢复 (${data.items.size})", "#059669") {
+                ioExecutor.execute {
+                    try {
+                        val n = ApiClient.restoreAllTrash(url, tok)
+                        ApiClient.clearMemoryCache()
+                        runOnUiThread {
+                            Toast.makeText(this, "✅ 已恢复 $n 项到原仓库", Toast.LENGTH_SHORT).show()
+                            reloadTrashFromServer()
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread { Toast.makeText(this, "恢复失败：${e.message}", Toast.LENGTH_LONG).show() }
+                    }
+                }
+            }
+            val emptyBtn = makeTrashMiniBtn("🧹 清空回收站", "#B91C1C") {
+                AlertDialog.Builder(this)
+                    .setTitle("⚠️ 确认清空回收站")
+                    .setMessage("将立即彻底清理回收站内全部 ${data.items.size} 项文件并释放空间，彻底清理后无法再恢复。")
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("确认清空") { _, _ ->
+                        ioExecutor.execute {
+                            try {
+                                val n = ApiClient.emptyTrash(url, tok)
+                                runOnUiThread {
+                                    Toast.makeText(this, "✅ 已彻底清理 $n 项", Toast.LENGTH_SHORT).show()
+                                    reloadTrashFromServer()
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread { Toast.makeText(this, "清空失败：${e.message}", Toast.LENGTH_LONG).show() }
+                            }
+                        }
+                    }
+                    .show()
+            }
+            topActions.addView(restoreAllBtn, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(8) })
+            topActions.addView(emptyBtn)
+
+            for (item in data.items) {
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = roundedBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), 10)
+                    setPadding(dp(8), dp(8), dp(10), dp(8))
+                }
+
+                val thumbView = ImageView(this).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    background = roundedBg(Color.parseColor("#0F172A"), Color.parseColor("#334155"), 8)
+                }
+                card.addView(thumbView, LinearLayout.LayoutParams(dp(58), dp(58)).apply { rightMargin = dp(10) })
+                if (item.thumbUrl.isNotBlank()) {
+                    val key = "tr_${item.trashId}"
+                    val cached = ApiClient.getCachedBitmap(key)
+                    if (cached != null) {
+                        thumbView.setImageBitmap(cached)
+                    } else {
+                        thumbExecutor.execute {
+                            val bmp = ApiClient.loadBitmap(this, url, tok, item.thumbUrl, key, "trash_thumbs")
+                            if (bmp != null) {
+                                runOnUiThread { thumbView.setImageBitmap(bmp) }
+                            }
+                        }
+                    }
+                }
+
+                val rightCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                val titleLabel = item.origName.ifBlank { item.summary.ifBlank { item.itemId } }
+                val kindTag = when (item.mediaKind) {
+                    "gif" -> "[GIF] "
+                    "video" -> "[视频] "
+                    else -> ""
+                }
+                rightCol.addView(TextView(this).apply {
+                    text = "$kindTag$titleLabel"
+                    textSize = 12.5f
+                    setTextColor(Color.WHITE)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    maxLines = 1
+                })
+                val szStr = formatTrashSize(item.sizeBytes).let { if (it.isNotBlank()) " · $it" else "" }
+                rightCol.addView(TextView(this).apply {
+                    text = "原库：${item.libraryName}$szStr · ⏳ 剩余 ${item.daysLeft} 天"
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#FCD34D"))
+                    setPadding(0, dp(2), 0, dp(6))
+                })
+
+                val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                btnRow.addView(
+                    makeTrashMiniBtn("↩️ 恢复", "#059669") {
+                        ioExecutor.execute {
+                            try {
+                                val targetName = ApiClient.restoreTrashItem(url, tok, item.trashId)
+                                ApiClient.clearMemoryCache()
+                                runOnUiThread {
+                                    Toast.makeText(this, "✅ 已恢复到「$targetName」", Toast.LENGTH_SHORT).show()
+                                    reloadTrashFromServer()
+                                }
+                            } catch (e: Exception) {
+                                runOnUiThread { Toast.makeText(this, "恢复失败：${e.message}", Toast.LENGTH_LONG).show() }
+                            }
+                        }
+                    },
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { rightMargin = dp(8) }
+                )
+                btnRow.addView(
+                    makeTrashMiniBtn("✖ 彻底删除", "#991B1B") {
+                        AlertDialog.Builder(this)
+                            .setTitle("⚠️ 确认彻底删除")
+                            .setMessage("立即彻底清理「$titleLabel」？清理后无法再恢复。")
+                            .setNegativeButton("取消", null)
+                            .setPositiveButton("彻底删除") { _, _ ->
+                                ioExecutor.execute {
+                                    try {
+                                        ApiClient.permanentlyDeleteTrashItem(url, tok, item.trashId)
+                                        runOnUiThread {
+                                            Toast.makeText(this, "✅ 已彻底删除", Toast.LENGTH_SHORT).show()
+                                            reloadTrashFromServer()
+                                        }
+                                    } catch (e: Exception) {
+                                        runOnUiThread { Toast.makeText(this, "删除失败：${e.message}", Toast.LENGTH_LONG).show() }
+                                    }
+                                }
+                            }
+                            .show()
+                    }
+                )
+                rightCol.addView(btnRow)
+
+                card.addView(rightCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                listBox.addView(card, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) })
+            }
+        }
+
+        renderTrashRef = ::renderTrash
+        renderTrash(initialData)
+
+        AlertDialog.Builder(this)
+            .setTitle("🗑️ 回收站（保留 30 天）")
+            .setView(rootBox)
+            .setPositiveButton("关闭", null)
             .show()
     }
 
@@ -1680,5 +1971,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         ioExecutor.shutdownNow()
+        thumbExecutor.shutdownNow()
     }
 }

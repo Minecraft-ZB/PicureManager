@@ -99,6 +99,8 @@ data class StatsResponse(
     val uploadLibraryCount: Int = 0,
     val uploadLibraryId: String = "",
     val uploadLibraryName: String = "",
+    val trashCount: Int = 0,
+    val trashRetentionDays: Int = 30,
 )
 
 data class UserProfile(
@@ -116,8 +118,36 @@ data class UserProfile(
     val uploadLibraryCount: Int = 0,
     val uploadLibraryId: String = "",
     val uploadLibraryName: String = "",
+    val trashCount: Int = 0,
+    val trashRetentionDays: Int = 30,
     val usedBytes: Long = 0L,
     val quotaMaxBytes: Long = 0L,
+)
+
+data class TrashItem(
+    val trashId: String,
+    val itemId: String,
+    val libraryId: String,
+    val libraryName: String,
+    val origName: String,
+    val folder: String,
+    val summary: String,
+    val mediaKind: String,
+    val ext: String,
+    val sizeBytes: Long,
+    val isLegacy: Boolean,
+    val deletedAt: String,
+    val expiresAt: String,
+    val daysLeft: Int,
+    val thumbUrl: String,
+    val origUrl: String,
+)
+
+data class TrashListResponse(
+    val retentionDays: Int,
+    val total: Int,
+    val totalBytes: Long,
+    val items: List<TrashItem>,
 )
 
 data class AuthResult(
@@ -248,6 +278,8 @@ object ApiClient {
             uploadLibraryCount = u.optInt("upload_library_count", 0),
             uploadLibraryId = u.optString("upload_library_id", ""),
             uploadLibraryName = u.optString("upload_library_name", ""),
+            trashCount = u.optInt("trash_count", 0),
+            trashRetentionDays = u.optInt("trash_retention_days", 30),
             usedBytes = u.optLong("used_bytes", 0L),
             quotaMaxBytes = u.optLong("quota_max_bytes", 0L),
         )
@@ -399,6 +431,78 @@ object ApiClient {
         return Pair(deleted, err)
     }
 
+    fun fetchTrash(serverUrl: String, token: String): TrashListResponse {
+        val (code, j) = jsonRequest("GET", "$serverUrl/api/trash", token)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "获取回收站失败（HTTP $code）" })
+        }
+        val out = mutableListOf<TrashItem>()
+        val arr = j.optJSONArray("items")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                out.add(
+                    TrashItem(
+                        trashId = o.optString("trash_id"),
+                        itemId = o.optString("item_id"),
+                        libraryId = o.optString("library_id"),
+                        libraryName = o.optString("library_name", "图库"),
+                        origName = o.optString("orig_name", ""),
+                        folder = o.optString("folder", ""),
+                        summary = o.optString("summary", ""),
+                        mediaKind = o.optString("media_kind", "image"),
+                        ext = o.optString("ext", "jpg"),
+                        sizeBytes = o.optLong("size_bytes", 0L),
+                        isLegacy = o.optBoolean("is_legacy", false),
+                        deletedAt = o.optString("deleted_at", ""),
+                        expiresAt = o.optString("expires_at", ""),
+                        daysLeft = o.optInt("days_left", 30),
+                        thumbUrl = o.optString("thumb_url", ""),
+                        origUrl = o.optString("orig_url", ""),
+                    )
+                )
+            }
+        }
+        return TrashListResponse(
+            retentionDays = j.optInt("retention_days", 30),
+            total = j.optInt("total", out.size),
+            totalBytes = j.optLong("total_bytes", 0L),
+            items = out,
+        )
+    }
+
+    fun restoreTrashItem(serverUrl: String, token: String, trashId: String): String {
+        val (code, j) = postJson("$serverUrl/api/trash/$trashId/restore", token, JSONObject())
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "恢复失败（HTTP $code）" })
+        }
+        return j.optString("restored_library_name", "原仓库")
+    }
+
+    fun restoreAllTrash(serverUrl: String, token: String): Int {
+        val (code, j) = postJson("$serverUrl/api/trash/restore-batch", token, JSONObject().put("all", true))
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "全部恢复失败（HTTP $code）" })
+        }
+        return j.optInt("restored", 0)
+    }
+
+    fun permanentlyDeleteTrashItem(serverUrl: String, token: String, trashId: String): Boolean {
+        val (code, j) = jsonRequest("DELETE", "$serverUrl/api/trash/$trashId", token)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "彻底删除失败（HTTP $code）" })
+        }
+        return true
+    }
+
+    fun emptyTrash(serverUrl: String, token: String): Int {
+        val (code, j) = postJson("$serverUrl/api/trash/empty", token, JSONObject())
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "清空回收站失败（HTTP $code）" })
+        }
+        return j.optInt("purged", 0)
+    }
+
     fun fetchStats(serverUrl: String, token: String): StatsResponse {
         val conn = openAuthed("$serverUrl/api/stats", token)
         try {
@@ -424,6 +528,8 @@ object ApiClient {
                 uploadLibraryCount = j.optInt("upload_library_count", 0),
                 uploadLibraryId = j.optString("upload_library_id", ""),
                 uploadLibraryName = j.optString("upload_library_name", ""),
+                trashCount = j.optInt("trash_count", 0),
+                trashRetentionDays = j.optInt("trash_retention_days", 30),
             )
         } finally {
             conn.disconnect()

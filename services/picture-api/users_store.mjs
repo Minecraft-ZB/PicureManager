@@ -14,11 +14,14 @@ const { buildItemSearchIndex } = fuzzyMod;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 const SAFE_USER_ID_RE = /^(owner|u_[0-9a-f]{8,16})$/;
 const SAFE_LIB_ID_RE = /^(lib_legacy_samples|lib_legacy_private|lib_[0-9a-f]{8,16})$/;
+const SAFE_TRASH_ID_RE = /^tr_[0-9a-f]{12,24}$/;
 
 export const LIB_LEGACY_SAMPLES = 'lib_legacy_samples';
 export const LIB_LEGACY_PRIVATE = 'lib_legacy_private';
 export const DEFAULT_OWNER_QUOTA_BYTES = 22 * 1024 * 1024 * 1024; // 22 GB
 export const DEFAULT_USER_QUOTA_BYTES = 3 * 1024 * 1024 * 1024; // 3 GB
+export const TRASH_RETENTION_DAYS = 30;
+export const DEFAULT_TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
 export const EXT_MIME_MAP = {
   jpg: 'image/jpeg',
@@ -177,21 +180,31 @@ export function indexCatalogRow(row, ownerId, libraryId, libraryName = '') {
 }
 
 export class UsersStore {
-  constructor(usersRoot) {
+  constructor(usersRoot, opts = {}) {
     this.usersRoot = path.resolve(usersRoot);
     this.libsDir = path.join(this.usersRoot, 'libs');
+    this.trashFilesDir = path.join(this.usersRoot, 'trash_files');
     this.usersFile = path.join(this.usersRoot, 'users.json');
     this.sessionsFile = path.join(this.usersRoot, 'sessions.json');
     this.invitesFile = path.join(this.usersRoot, 'invites.json');
     this.librariesFile = path.join(this.usersRoot, 'libraries.json');
     this.legacyDeletedFile = path.join(this.usersRoot, 'legacy_deleted_ids.json');
+    this.trashFile = path.join(this.usersRoot, 'trash.json');
     this.taggingQueueFile = path.join(this.usersRoot, 'tagging_queue.jsonl');
+
+    const envRetention = Number(process.env.PM_TRASH_RETENTION_MS || 0);
+    this.trashRetentionMs = Number(opts.trashRetentionMs || 0) > 0
+      ? Number(opts.trashRetentionMs)
+      : envRetention > 0
+        ? envRetention
+        : DEFAULT_TRASH_RETENTION_MS;
 
     this.usersData = { users: {} };
     this.sessionsData = { sessions: {} };
     this.invitesData = { require_invite: true, invites: {} };
     this.librariesData = { libraries: {} };
     this.legacyDeletedSet = new Set();
+    this.trashData = { version: 1, items: [] };
     // Map<libId, { mtimeMs, items }>
     this.libCatalogCache = new Map();
 
@@ -201,6 +214,7 @@ export class UsersStore {
   init() {
     fs.mkdirSync(this.usersRoot, { recursive: true });
     fs.mkdirSync(this.libsDir, { recursive: true });
+    fs.mkdirSync(this.trashFilesDir, { recursive: true });
 
     this.usersData = readJsonSafe(this.usersFile, { users: {} });
     if (!this.usersData.users || typeof this.usersData.users !== 'object') {
@@ -236,11 +250,18 @@ export class UsersStore {
     const delDoc = readJsonSafe(this.legacyDeletedFile, { deleted: [] });
     this.legacyDeletedSet = new Set(Array.isArray(delDoc.deleted) ? delDoc.deleted : []);
 
+    const trDoc = readJsonSafe(this.trashFile, { version: 1, items: [] });
+    this.trashData = {
+      version: 1,
+      items: Array.isArray(trDoc.items) ? trDoc.items : [],
+    };
+
     this.librariesData = readJsonSafe(this.librariesFile, { libraries: {} });
     if (!this.librariesData.libraries || typeof this.librariesData.libraries !== 'object') {
       this.librariesData.libraries = {};
     }
     this.ensureDefaultLibraries();
+    this.purgeExpiredTrash();
   }
 
   ensureDefaultLibraries() {
@@ -419,6 +440,30 @@ export class UsersStore {
 
   saveLegacyDeleted() {
     atomicWriteJson(this.legacyDeletedFile, { deleted: [...this.legacyDeletedSet] });
+  }
+
+  saveTrash() {
+    atomicWriteJson(this.trashFile, this.trashData);
+  }
+
+  generateTrashId() {
+    let tid = `tr_${crypto.randomBytes(6).toString('hex')}`;
+    while (this.trashData.items.some((t) => t.trash_id === tid)) {
+      tid = `tr_${crypto.randomBytes(6).toString('hex')}`;
+    }
+    return tid;
+  }
+
+  moveFileSafe(srcPath, dstPath) {
+    if (!fs.existsSync(srcPath)) return false;
+    fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+    try {
+      fs.renameSync(srcPath, dstPath);
+    } catch {
+      fs.copyFileSync(srcPath, dstPath);
+      try { fs.unlinkSync(srcPath); } catch {}
+    }
+    return true;
   }
 
   isLegacyItemDeleted(itemId) {
@@ -822,7 +867,13 @@ export class UsersStore {
     return { ok: false, status: 404, error: '未找到该分享记录' };
   }
 
-  deleteItemFromLibrary(auth, libId, itemId) {
+  /**
+   * Soft-deletes an item from a library into the 30-day Recycle Bin (一个月滞留期).
+   * - Immediately disappears from search/folders/library counts.
+   * - Can be restored cleanly within 30 days, or manually permanently deleted anytime.
+   * - After 30 days, purgeExpiredTrash() physically deletes files from disk (or keeps legacy tombstone).
+   */
+  deleteItemFromLibrary(auth, libId, itemId, legacyItemMeta = null, nowMs = Date.now()) {
     const cleanItemId = String(itemId || '').trim().toLowerCase();
     if (!/^[0-9a-f]{16,64}$/.test(cleanItemId)) {
       return { ok: false, status: 400, error: '无效的文件 ID' };
@@ -834,13 +885,68 @@ export class UsersStore {
       return { ok: false, status: 403, error: '无权删除该仓库中的图片（仅所有者或可写协作者可删除）' };
     }
 
+    const deletedAtIso = new Date(nowMs).toISOString();
+    const expiresAtMs = nowMs + this.trashRetentionMs;
+    const expiresAtIso = new Date(expiresAtMs).toISOString();
+
     if (lib.kind === 'legacy_sample' || lib.kind === 'legacy_private') {
       if (perm !== 'owner') {
         return { ok: false, status: 403, error: '仅主管理员可删除历史库条目' };
       }
+      if (this.legacyDeletedSet.has(cleanItemId)) {
+        return { ok: false, status: 404, error: '图片已删除或在回收站中' };
+      }
       this.legacyDeletedSet.add(cleanItemId);
       this.saveLegacyDeleted();
-      return { ok: true, status: 200, mode: 'legacy_hidden' };
+
+      const trashId = this.generateTrashId();
+      const snap = legacyItemMeta
+        ? {
+            id: cleanItemId,
+            folder: legacyItemMeta.folder || '',
+            orig_name: legacyItemMeta.orig_name || `${cleanItemId}.jpg`,
+            summary: legacyItemMeta.summary || legacyItemMeta.folder || cleanItemId,
+            ext: legacyItemMeta.ext || 'jpg',
+            mime: legacyItemMeta.mime || 'image/jpeg',
+            media_kind: legacyItemMeta.media_kind || 'image',
+            size_bytes: Number(legacyItemMeta.size_bytes || 0),
+          }
+        : {
+            id: cleanItemId,
+            folder: '',
+            orig_name: `${cleanItemId}.jpg`,
+            summary: cleanItemId,
+            ext: 'jpg',
+            mime: 'image/jpeg',
+            media_kind: 'image',
+            size_bytes: 0,
+          };
+
+      this.trashData.items.unshift({
+        trash_id: trashId,
+        item_id: cleanItemId,
+        library_id: lib.id,
+        library_name: lib.name,
+        library_owner_id: lib.owner_id,
+        deleted_by: auth.userId,
+        is_legacy: true,
+        legacy_scope: lib.kind === 'legacy_private' ? 'private_family' : 'sample',
+        deleted_at: deletedAtIso,
+        expires_at: expiresAtIso,
+        expires_at_ms: expiresAtMs,
+        orig_filename: '',
+        thumb_filename: '',
+        item: snap,
+      });
+      this.saveTrash();
+      return {
+        ok: true,
+        status: 200,
+        mode: 'moved_to_trash',
+        trash_id: trashId,
+        retention_days: TRASH_RETENTION_DAYS,
+        expires_at: expiresAtIso,
+      };
     }
 
     const catPath = this.getCustomLibCatalogPath(libId);
@@ -857,26 +963,302 @@ export class UsersStore {
     atomicWriteJson(catPath, doc);
     this.invalidateLibraryCatalog(libId);
 
-    const origPath = path.join(root, 'originals', `${removed.id}.${removed.ext || 'jpg'}`);
-    const thumbPath = path.join(root, 'thumbs', `${removed.id}.jpg`);
-    try { if (fs.existsSync(origPath)) fs.unlinkSync(origPath); } catch {}
-    try { if (fs.existsSync(thumbPath)) fs.unlinkSync(thumbPath); } catch {}
+    const trashId = this.generateTrashId();
+    const trashItemDir = path.join(this.trashFilesDir, trashId);
+    fs.mkdirSync(trashItemDir, { recursive: true });
+
+    const ext = removed.ext || 'jpg';
+    const origSrc = path.join(root, 'originals', `${removed.id}.${ext}`);
+    const thumbSrc = path.join(root, 'thumbs', `${removed.id}.jpg`);
+    const origFilename = `orig.${ext}`;
+    const thumbFilename = 'thumb.jpg';
+    const hasMovedOrig = this.moveFileSafe(origSrc, path.join(trashItemDir, origFilename));
+    const hasMovedThumb = this.moveFileSafe(thumbSrc, path.join(trashItemDir, thumbFilename));
+
+    this.trashData.items.unshift({
+      trash_id: trashId,
+      item_id: removed.id,
+      library_id: lib.id,
+      library_name: lib.name,
+      library_owner_id: lib.owner_id,
+      deleted_by: auth.userId,
+      is_legacy: false,
+      legacy_scope: '',
+      deleted_at: deletedAtIso,
+      expires_at: expiresAtIso,
+      expires_at_ms: expiresAtMs,
+      orig_filename: hasMovedOrig ? origFilename : '',
+      thumb_filename: hasMovedThumb ? thumbFilename : '',
+      item: removed,
+    });
+    this.saveTrash();
 
     this.recomputeUserUsedBytes(lib.owner_id);
     this.saveUsers();
-    return { ok: true, status: 200, mode: 'deleted_from_disk', freed_bytes: Number(removed.size_bytes || 0) };
+    return {
+      ok: true,
+      status: 200,
+      mode: 'moved_to_trash',
+      trash_id: trashId,
+      retention_days: TRASH_RETENTION_DAYS,
+      expires_at: expiresAtIso,
+      size_bytes: Number(removed.size_bytes || 0),
+    };
+  }
+
+  canUserAccessTrashEntry(auth, entry) {
+    if (!entry || auth.role === 'staff') return false;
+    if (entry.library_owner_id === auth.userId || entry.deleted_by === auth.userId) return true;
+    if (entry.library_id && this.canUserWriteLibrary(auth, entry.library_id)) return true;
+    return false;
+  }
+
+  getTrashEntry(trashId) {
+    const clean = String(trashId || '').trim();
+    if (!SAFE_TRASH_ID_RE.test(clean)) return null;
+    return this.trashData.items.find((t) => t.trash_id === clean) || null;
+  }
+
+  getTrashItemDir(trashId) {
+    if (!SAFE_TRASH_ID_RE.test(String(trashId || ''))) return null;
+    return path.join(this.trashFilesDir, trashId);
+  }
+
+  purgeExpiredTrash(nowMs = Date.now()) {
+    const keep = [];
+    let purgedCount = 0;
+    const affectedOwners = new Set();
+
+    for (const entry of this.trashData.items) {
+      const exp = Number(entry.expires_at_ms || Date.parse(entry.expires_at || '') || 0);
+      if (exp > 0 && exp <= nowMs) {
+        if (!entry.is_legacy) {
+          const dir = this.getTrashItemDir(entry.trash_id);
+          if (dir && fs.existsSync(dir)) {
+            try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+          }
+          if (entry.library_owner_id) affectedOwners.add(entry.library_owner_id);
+        }
+        // For legacy items, keeping item_id in legacyDeletedSet permanently hides it while source disk stays untouched.
+        purgedCount++;
+      } else {
+        keep.push(entry);
+      }
+    }
+
+    if (purgedCount > 0) {
+      this.trashData.items = keep;
+      this.saveTrash();
+      for (const ownerId of affectedOwners) {
+        this.recomputeUserUsedBytes(ownerId);
+      }
+      if (affectedOwners.size > 0) this.saveUsers();
+    }
+    return { purged_count: purgedCount };
+  }
+
+  listTrash(auth, nowMs = Date.now()) {
+    this.purgeExpiredTrash(nowMs);
+    const items = [];
+    let totalBytes = 0;
+    for (const entry of this.trashData.items) {
+      if (!this.canUserAccessTrashEntry(auth, entry)) continue;
+      const expMs = Number(entry.expires_at_ms || Date.parse(entry.expires_at || '') || (nowMs + this.trashRetentionMs));
+      const msLeft = Math.max(0, expMs - nowMs);
+      const daysLeft = Math.max(1, Math.ceil(msLeft / (24 * 60 * 60 * 1000)));
+      const sz = Number(entry.item?.size_bytes || 0);
+      totalBytes += sz;
+      items.push({
+        trash_id: entry.trash_id,
+        item_id: entry.item_id,
+        library_id: entry.library_id,
+        library_name: entry.library_name || '已删仓库',
+        orig_name: entry.item?.orig_name || `${entry.item_id}.${entry.item?.ext || 'jpg'}`,
+        folder: entry.item?.folder || '',
+        summary: entry.item?.summary || '',
+        media_kind: entry.item?.media_kind || 'image',
+        ext: entry.item?.ext || 'jpg',
+        size_bytes: sz,
+        is_legacy: Boolean(entry.is_legacy),
+        deleted_at: entry.deleted_at || '',
+        expires_at: entry.expires_at || '',
+        days_left: daysLeft,
+        thumb_url: `/api/trash/${entry.trash_id}/thumb`,
+        orig_url: `/api/trash/${entry.trash_id}/original`,
+      });
+    }
+    return {
+      retention_days: TRASH_RETENTION_DAYS,
+      total: items.length,
+      total_bytes: totalBytes,
+      items,
+    };
+  }
+
+  getTrashCountForUser(auth, nowMs = Date.now()) {
+    this.purgeExpiredTrash(nowMs);
+    let count = 0;
+    for (const entry of this.trashData.items) {
+      if (this.canUserAccessTrashEntry(auth, entry)) count++;
+    }
+    return count;
+  }
+
+  restoreTrashItem(auth, trashId, nowMs = Date.now()) {
+    this.purgeExpiredTrash(nowMs);
+    const clean = String(trashId || '').trim();
+    const idx = this.trashData.items.findIndex((t) => t.trash_id === clean);
+    if (idx < 0) return { ok: false, status: 404, error: '回收站中未找到该项目（可能已过期或已清理）' };
+    const entry = this.trashData.items[idx];
+    if (!this.canUserAccessTrashEntry(auth, entry)) {
+      return { ok: false, status: 403, error: '无权恢复该回收站项目' };
+    }
+
+    if (entry.is_legacy) {
+      this.legacyDeletedSet.delete(String(entry.item_id).toLowerCase());
+      this.saveLegacyDeleted();
+      this.trashData.items.splice(idx, 1);
+      this.saveTrash();
+      return {
+        ok: true,
+        status: 200,
+        restored_library_id: entry.library_id,
+        restored_library_name: entry.library_name,
+      };
+    }
+
+    // Resolve destination library (original library if still exists & writable; else owner's first custom library)
+    let targetLib = this.getLibrary(entry.library_id);
+    if (!targetLib || targetLib.kind !== 'custom' || !this.canUserWriteLibrary(auth, targetLib.id)) {
+      targetLib = Object.values(this.librariesData.libraries).find(
+        (l) => l.owner_id === auth.userId && l.kind === 'custom'
+      ) || null;
+      if (!targetLib) {
+        const created = this.createLibrary(auth, { name: '恢复的图库', enabled: true, isUploadTarget: false });
+        if (!created.ok) return { ok: false, status: 500, error: '无法创建用于恢复的目标仓库' };
+        targetLib = created.library;
+      }
+    }
+
+    const libDir = this.ensureCustomLibDirs(targetLib.id);
+    const trashDir = this.getTrashItemDir(entry.trash_id);
+    const row = { ...(entry.item || {}) };
+    const ext = row.ext || 'jpg';
+
+    if (trashDir && entry.orig_filename) {
+      const srcOrig = path.join(trashDir, entry.orig_filename);
+      const dstOrig = path.join(libDir, 'originals', `${row.id}.${ext}`);
+      if (fs.existsSync(srcOrig)) {
+        if (!fs.existsSync(dstOrig)) {
+          this.moveFileSafe(srcOrig, dstOrig);
+        } else {
+          try { fs.unlinkSync(srcOrig); } catch {}
+        }
+      }
+    }
+    if (trashDir && entry.thumb_filename) {
+      const srcThumb = path.join(trashDir, entry.thumb_filename);
+      const dstThumb = path.join(libDir, 'thumbs', `${row.id}.jpg`);
+      if (fs.existsSync(srcThumb)) {
+        if (!fs.existsSync(dstThumb)) {
+          this.moveFileSafe(srcThumb, dstThumb);
+        } else {
+          try { fs.unlinkSync(srcThumb); } catch {}
+        }
+      }
+    }
+    if (trashDir && fs.existsSync(trashDir)) {
+      try { fs.rmSync(trashDir, { recursive: true, force: true }); } catch {}
+    }
+
+    const catPath = this.getCustomLibCatalogPath(targetLib.id);
+    const doc = readJsonSafe(catPath, { version: 3, library_id: targetLib.id, items: [] });
+    if (!Array.isArray(doc.items)) doc.items = [];
+    const existsAlready = doc.items.some(
+      (it) => it.id === row.id || (row.sha256 && it.sha256 === row.sha256)
+    );
+    if (!existsAlready) {
+      doc.items.unshift(row);
+      atomicWriteJson(catPath, doc);
+      this.invalidateLibraryCatalog(targetLib.id);
+    }
+
+    this.trashData.items.splice(idx, 1);
+    this.saveTrash();
+    this.recomputeUserUsedBytes(targetLib.owner_id);
+    this.saveUsers();
+    return {
+      ok: true,
+      status: 200,
+      restored_library_id: targetLib.id,
+      restored_library_name: targetLib.name,
+    };
+  }
+
+  permanentlyDeleteTrashItem(auth, trashId, nowMs = Date.now()) {
+    this.purgeExpiredTrash(nowMs);
+    const clean = String(trashId || '').trim();
+    const idx = this.trashData.items.findIndex((t) => t.trash_id === clean);
+    if (idx < 0) return { ok: false, status: 404, error: '回收站中未找到该项目' };
+    const entry = this.trashData.items[idx];
+    if (!this.canUserAccessTrashEntry(auth, entry)) {
+      return { ok: false, status: 403, error: '无权彻底删除该回收站项目' };
+    }
+
+    if (!entry.is_legacy) {
+      const trashDir = this.getTrashItemDir(entry.trash_id);
+      if (trashDir && fs.existsSync(trashDir)) {
+        try { fs.rmSync(trashDir, { recursive: true, force: true }); } catch {}
+      }
+    }
+    const freedBytes = Number(entry.item?.size_bytes || 0);
+    this.trashData.items.splice(idx, 1);
+    this.saveTrash();
+    if (entry.library_owner_id) {
+      this.recomputeUserUsedBytes(entry.library_owner_id);
+      this.saveUsers();
+    }
+    return { ok: true, status: 200, freed_bytes: freedBytes };
+  }
+
+  emptyTrash(auth, nowMs = Date.now()) {
+    this.purgeExpiredTrash(nowMs);
+    let purged = 0;
+    let freedBytes = 0;
+    const keep = [];
+    const affectedOwners = new Set();
+
+    for (const entry of this.trashData.items) {
+      if (this.canUserAccessTrashEntry(auth, entry)) {
+        if (!entry.is_legacy) {
+          const trashDir = this.getTrashItemDir(entry.trash_id);
+          if (trashDir && fs.existsSync(trashDir)) {
+            try { fs.rmSync(trashDir, { recursive: true, force: true }); } catch {}
+          }
+          if (entry.library_owner_id) affectedOwners.add(entry.library_owner_id);
+        }
+        freedBytes += Number(entry.item?.size_bytes || 0);
+        purged++;
+      } else {
+        keep.push(entry);
+      }
+    }
+
+    if (purged > 0) {
+      this.trashData.items = keep;
+      this.saveTrash();
+      for (const ownerId of affectedOwners) {
+        this.recomputeUserUsedBytes(ownerId);
+      }
+      if (affectedOwners.size > 0) this.saveUsers();
+    }
+    return { ok: true, status: 200, purged, freed_bytes: freedBytes };
   }
 
   recomputeUserUsedBytes(ownerId) {
     const u = this.getUser(ownerId);
     if (!u) return 0;
-    let total = 0;
-    for (const lib of Object.values(this.librariesData.libraries)) {
-      if (lib.owner_id === ownerId && lib.kind === 'custom') {
-        const items = this.getCustomLibItems(lib.id);
-        for (const it of items) total += Number(it.size_bytes || 0);
-      }
-    }
+    const total = this.getUserUsedBytes(ownerId);
     u.used_bytes = total;
     return total;
   }
@@ -887,6 +1269,12 @@ export class UsersStore {
       if (lib.owner_id === userId && lib.kind === 'custom') {
         const items = this.getCustomLibItems(lib.id);
         for (const it of items) total += Number(it.size_bytes || 0);
+      }
+    }
+    // Include custom-library trashed files still occupying SSD during 30-day retention
+    for (const entry of this.trashData.items) {
+      if (!entry.is_legacy && entry.library_owner_id === userId) {
+        total += Number(entry.item?.size_bytes || 0);
       }
     }
     return total;

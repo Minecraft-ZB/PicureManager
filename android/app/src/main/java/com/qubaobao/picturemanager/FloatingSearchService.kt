@@ -1709,7 +1709,7 @@ class FloatingSearchService : Service() {
                     multiDeleteConfirmUntilMs = now + 3500L
                     text = "确认删(${deletable.size})?"
                     background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 10)
-                    Toast.makeText(this@FloatingSearchService, "再次点击「确认删」将永久删除已选 ${deletable.size} 项", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@FloatingSearchService, "再点一次「确认删」移入回收站（保留30天，可随时恢复）", Toast.LENGTH_SHORT).show()
                     mainHandler.postDelayed({
                         if (System.currentTimeMillis() >= multiDeleteConfirmUntilMs) {
                             updateMultiBarUi()
@@ -2269,7 +2269,7 @@ class FloatingSearchService : Service() {
                         updateMultiBarUi()
                         adapter?.notifyDataSetChanged()
                         statusText?.text = "取宝宝找图 · ${currentTotalMatches}张"
-                        Toast.makeText(this, "✅ 已删除 $deletedCount 项", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "✅ 已移入回收站（$deletedCount 项 · 保留30天）", Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(this, "删除失败：$errMsg", Toast.LENGTH_LONG).show()
                     }
@@ -2730,7 +2730,7 @@ class FloatingSearchService : Service() {
                 delConfirmUntilMs = now + 3500L
                 deleteBtn.text = "确认删除?"
                 deleteBtn.background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 8)
-                Toast.makeText(this, "再点一次「确认删除?」立即删除该文件", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "再点一次「确认删除?」移入回收站（保留30天，可随时恢复）", Toast.LENGTH_SHORT).show()
                 mainHandler.postDelayed({
                     if (previewContainer === overlay && System.currentTimeMillis() >= delConfirmUntilMs) {
                         deleteBtn.text = "🗑 删除"
@@ -2754,7 +2754,7 @@ class FloatingSearchService : Service() {
                             updateMultiBarUi()
                             adapter?.notifyDataSetChanged()
                             statusText?.text = "取宝宝找图 · ${currentTotalMatches}张"
-                            Toast.makeText(this, "✅ 已删除", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(this, "✅ 已移入回收站（保留30天，可随时恢复）", Toast.LENGTH_SHORT).show()
 
                             val rmPos = previewItems.indexOfFirst { it.id == item.id }
                             if (rmPos >= 0) {

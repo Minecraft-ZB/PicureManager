@@ -7,6 +7,7 @@ import {
   EXT_MIME_MAP,
   LIB_LEGACY_PRIVATE,
   LIB_LEGACY_SAMPLES,
+  TRASH_RETENTION_DAYS,
   UsersStore,
   indexCatalogRow,
   resolveSafeMediaFormat,
@@ -44,6 +45,18 @@ const SESSION_SIG_STAFF = STAFF_TOKEN
   : '';
 
 const usersStore = new UsersStore(USERS_ROOT);
+// Hourly automatic sweep for expired 30-day Recycle Bin entries (.unref() so short-lived scripts/tests exit cleanly)
+const trashPurgeTimer = setInterval(() => {
+  try {
+    const res = usersStore.purgeExpiredTrash();
+    if (res.purged_count > 0) {
+      console.log(`[trash] auto-purged ${res.purged_count} expired item(s)`);
+    }
+  } catch (err) {
+    console.warn('[trash] auto-purge warning:', err.message);
+  }
+}, 60 * 60 * 1000);
+if (typeof trashPurgeTimer.unref === 'function') trashPurgeTimer.unref();
 
 let state = {
   loadedAt: null,
@@ -264,6 +277,13 @@ function linkOrCopyFile(srcPath, dstPath) {
   }
 }
 
+function findLegacyItemMeta(libId, itemId) {
+  const clean = String(itemId || '').trim().toLowerCase();
+  const pool = libId === LIB_LEGACY_PRIVATE ? state.privateItems : libId === LIB_LEGACY_SAMPLES ? state.sampleItems : null;
+  if (!pool) return null;
+  return pool.find((it) => String(it.id).toLowerCase() === clean) || null;
+}
+
 function getEnabledItemsForAuth(auth, filterLibId = '') {
   const libs = usersStore.listAccessibleLibraries(auth, getActiveLegacyCounts());
   const out = [];
@@ -459,20 +479,15 @@ function streamRequestToTempFile(req, tmpPath, maxBytes) {
   });
 }
 
-function serveMediaFile(req, res, rootDir, kind, filename) {
-  if (kind !== 'thumbs' && kind !== 'previews' && kind !== 'originals') {
-    return sendJson(res, 400, { error: 'Invalid media kind' });
-  }
-  if (!/^[0-9a-f]{16,64}\.(jpg|jpeg|png|webp|heic|heif|gif|bmp|avif|mp4|mov|mkv|webm|3gp|m4v)$/i.test(filename)) {
-    return sendJson(res, 400, { error: 'Invalid asset filename' });
-  }
-  const full = path.join(rootDir, kind, filename);
-  if (!full.startsWith(rootDir + path.sep) || !fs.existsSync(full)) {
+function serveValidatedFile(req, res, full, allowedRootDir, cacheControl = 'private, max-age=2592000, immutable') {
+  const resolvedRoot = path.resolve(allowedRootDir);
+  const resolvedFull = path.resolve(full);
+  if (!resolvedFull.startsWith(resolvedRoot + path.sep) || !fs.existsSync(resolvedFull)) {
     return sendJson(res, 404, { error: 'Media file not found' });
   }
-  const ext = path.extname(filename).replace(/^\./, '').toLowerCase();
+  const ext = path.extname(resolvedFull).replace(/^\./, '').toLowerCase();
   const contentType = EXT_MIME_MAP[ext] || 'application/octet-stream';
-  const stat = fs.statSync(full);
+  const stat = fs.statSync(resolvedFull);
   const totalSize = stat.size;
   const rangeHdr = req.headers.range;
 
@@ -497,10 +512,10 @@ function serveMediaFile(req, res, rootDir, kind, filename) {
       'Accept-Ranges': 'bytes',
       'Content-Length': chunkLen,
       'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'private, max-age=2592000, immutable',
+      'Cache-Control': cacheControl,
     });
     if (req.method === 'HEAD') return res.end();
-    return fs.createReadStream(full, { start, end }).pipe(res);
+    return fs.createReadStream(resolvedFull, { start, end }).pipe(res);
   }
 
   res.writeHead(200, {
@@ -508,10 +523,21 @@ function serveMediaFile(req, res, rootDir, kind, filename) {
     'Content-Length': totalSize,
     'Accept-Ranges': 'bytes',
     'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'private, max-age=2592000, immutable',
+    'Cache-Control': cacheControl,
   });
   if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(full).pipe(res);
+  fs.createReadStream(resolvedFull).pipe(res);
+}
+
+function serveMediaFile(req, res, rootDir, kind, filename) {
+  if (kind !== 'thumbs' && kind !== 'previews' && kind !== 'originals') {
+    return sendJson(res, 400, { error: 'Invalid media kind' });
+  }
+  if (!/^[0-9a-f]{16,64}\.(jpg|jpeg|png|webp|heic|heif|gif|bmp|avif|mp4|mov|mkv|webm|3gp|m4v)$/i.test(filename)) {
+    return sendJson(res, 400, { error: 'Invalid asset filename' });
+  }
+  const full = path.join(rootDir, kind, filename);
+  return serveValidatedFile(req, res, full, rootDir);
 }
 
 const LOGIN_HTML = `<!DOCTYPE html>
@@ -706,6 +732,8 @@ export function createAppServer() {
           upload_library_names: uploadTargets.map((l) => l.name),
           upload_library_id: uploadTargets[0]?.id || '',
           upload_library_name: uploadTargets.map((l) => l.name).join('、'),
+          trash_count: auth.role === 'staff' ? 0 : usersStore.getTrashCountForUser(auth),
+          trash_retention_days: TRASH_RETENTION_DAYS,
           used_bytes: usedBytes,
           quota_max_bytes: auth.quotaMaxBytes,
           quota_max_items: auth.quotaMaxItems,
@@ -795,25 +823,30 @@ export function createAppServer() {
         return sendJson(res, 200, { ok: true, libraries: libs });
       }
 
-      // Delete single item: DELETE /api/libraries/:libId/items/:itemId
+      // Soft-delete single item (30-day Recycle Bin retention): DELETE /api/libraries/:libId/items/:itemId
       const mDelItem = pathname.match(/^\/api\/libraries\/(lib_[a-z0-9_]+)\/items\/([0-9a-f]{16,64})$/i);
       if (mDelItem && req.method === 'DELETE') {
-        const resDel = usersStore.deleteItemFromLibrary(auth, mDelItem[1], mDelItem[2]);
+        const legacyMeta = findLegacyItemMeta(mDelItem[1], mDelItem[2]);
+        const resDel = usersStore.deleteItemFromLibrary(auth, mDelItem[1], mDelItem[2], legacyMeta);
         if (!resDel.ok) return sendJson(res, resDel.status, { ok: false, error: resDel.error });
         return sendJson(res, 200, resDel);
       }
 
-      // Batch delete items: POST /api/items/delete
+      // Batch soft-delete items (30-day Recycle Bin retention): POST /api/items/delete
       if (pathname === '/api/items/delete' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req, 128 * 1024)) || '{}');
         const list = Array.isArray(body.items) ? body.items.slice(0, 50) : [];
         let deleted = 0;
         let failed = 0;
         const errors = [];
+        const trashIds = [];
         for (const entry of list) {
-          const r = usersStore.deleteItemFromLibrary(auth, entry?.library_id, entry?.item_id);
-          if (r.ok) deleted++;
-          else {
+          const legacyMeta = findLegacyItemMeta(entry?.library_id, entry?.item_id);
+          const r = usersStore.deleteItemFromLibrary(auth, entry?.library_id, entry?.item_id, legacyMeta);
+          if (r.ok) {
+            deleted++;
+            if (r.trash_id) trashIds.push(r.trash_id);
+          } else {
             failed++;
             errors.push(r.error);
           }
@@ -822,8 +855,100 @@ export function createAppServer() {
           ok: deleted > 0,
           deleted,
           failed,
+          mode: 'moved_to_trash',
+          retention_days: TRASH_RETENTION_DAYS,
+          trash_ids: trashIds,
           error: errors[0] || '',
         });
+      }
+
+      // ==================== 30-Day Recycle Bin (回收站 / 一个月滞留期限) ====================
+
+      if (pathname === '/api/trash' && req.method === 'GET') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令无法访问回收站' });
+        }
+        const info = usersStore.listTrash(auth);
+        return sendJson(res, 200, { ok: true, ...info });
+      }
+
+      if (pathname === '/api/trash/restore-batch' && req.method === 'POST') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令无法恢复回收站内容' });
+        }
+        const body = JSON.parse((await readBody(req, 128 * 1024)) || '{}');
+        let ids = Array.isArray(body.trash_ids) ? body.trash_ids.slice(0, 100) : [];
+        if (body.all === true) {
+          ids = usersStore.listTrash(auth).items.map((x) => x.trash_id);
+        }
+        let restored = 0;
+        let failed = 0;
+        for (const tid of ids) {
+          const r = usersStore.restoreTrashItem(auth, tid);
+          if (r.ok) restored++;
+          else failed++;
+        }
+        return sendJson(res, 200, { ok: restored > 0 || ids.length === 0, restored, failed });
+      }
+
+      if (pathname === '/api/trash/empty' && req.method === 'POST') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令无法清空回收站' });
+        }
+        const r = usersStore.emptyTrash(auth);
+        return sendJson(res, 200, r);
+      }
+
+      const mTrashRestore = pathname.match(/^\/api\/trash\/(tr_[0-9a-f]{12,24})\/restore$/i);
+      if (mTrashRestore && req.method === 'POST') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令无法恢复回收站内容' });
+        }
+        const r = usersStore.restoreTrashItem(auth, mTrashRestore[1]);
+        if (!r.ok) return sendJson(res, r.status, { ok: false, error: r.error });
+        return sendJson(res, 200, r);
+      }
+
+      const mTrashMedia = pathname.match(/^\/api\/trash\/(tr_[0-9a-f]{12,24})\/(thumb|original)$/i);
+      if (mTrashMedia && (req.method === 'GET' || req.method === 'HEAD')) {
+        const entry = usersStore.getTrashEntry(mTrashMedia[1]);
+        if (!entry) return sendJson(res, 404, { error: 'Trash item not found' });
+        if (!usersStore.canUserAccessTrashEntry(auth, entry)) {
+          return sendJson(res, 403, { error: 'Forbidden' });
+        }
+        const kind = mTrashMedia[2];
+        if (entry.is_legacy) {
+          const root = entry.legacy_scope === 'private_family' ? PRIVATE_ROOT : SAMPLES_ROOT;
+          const sub = kind === 'thumb' ? 'thumbs' : 'previews';
+          return serveMediaFile(req, res, root, sub, `${entry.item_id}.jpg`);
+        }
+        const trashDir = usersStore.getTrashItemDir(entry.trash_id);
+        if (!trashDir || !fs.existsSync(trashDir)) {
+          return sendJson(res, 404, { error: 'Trash file missing' });
+        }
+        if (kind === 'thumb') {
+          if (entry.thumb_filename && fs.existsSync(path.join(trashDir, entry.thumb_filename))) {
+            return serveValidatedFile(req, res, path.join(trashDir, entry.thumb_filename), trashDir, 'private, max-age=3600');
+          }
+          if (entry.orig_filename && entry.item?.media_kind !== 'video' && fs.existsSync(path.join(trashDir, entry.orig_filename))) {
+            return serveValidatedFile(req, res, path.join(trashDir, entry.orig_filename), trashDir, 'private, max-age=3600');
+          }
+          return sendJson(res, 404, { error: 'No thumbnail available' });
+        }
+        if (entry.orig_filename && fs.existsSync(path.join(trashDir, entry.orig_filename))) {
+          return serveValidatedFile(req, res, path.join(trashDir, entry.orig_filename), trashDir, 'private, max-age=3600');
+        }
+        return sendJson(res, 404, { error: 'Original file missing' });
+      }
+
+      const mTrashOne = pathname.match(/^\/api\/trash\/(tr_[0-9a-f]{12,24})$/i);
+      if (mTrashOne && req.method === 'DELETE') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令无法操作回收站' });
+        }
+        const r = usersStore.permanentlyDeleteTrashItem(auth, mTrashOne[1]);
+        if (!r.ok) return sendJson(res, r.status, { ok: false, error: r.error });
+        return sendJson(res, 200, r);
       }
 
       // Update / Delete / Leave a library: PATCH|DELETE /api/libraries/:libId
@@ -1120,6 +1245,8 @@ export function createAppServer() {
           upload_library_names: uploadTargets.map((l) => l.name),
           upload_library_id: uploadTargets[0]?.id || '',
           upload_library_name: uploadTargets.map((l) => l.name).join('、'),
+          trash_count: auth.role === 'staff' ? 0 : usersStore.getTrashCountForUser(auth),
+          trash_retention_days: TRASH_RETENTION_DAYS,
           used_bytes: usedBytes,
           quota_max_bytes: auth.quotaMaxBytes,
           quota_max_items: auth.quotaMaxItems,
