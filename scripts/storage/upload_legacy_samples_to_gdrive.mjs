@@ -91,7 +91,7 @@ function pipeBatchToGcp(sshHost, entries, remote) {
       `rm -rf ${stageDir}`,
       `mkdir -p ${stageDir}`,
       `tar -xf - -C ${stageDir}`,
-      `rclone move ${stageDir} ${remote} --bind 0.0.0.0 --drive-pacer-min-sleep 200ms --transfers 6 --checkers 8 --delete-empty-src-dirs --retries 3`,
+      `rclone move ${stageDir} ${remote} --bind 0.0.0.0 --drive-pacer-min-sleep 100ms --transfers 8 --checkers 16 --fast-list --no-traverse --delete-empty-src-dirs --retries 5`,
       `rm -rf ${stageDir}`,
     ].join(' && ');
 
@@ -255,7 +255,20 @@ async function main() {
     if (batch.length === 0) continue;
     batchNum++;
     const t0 = Date.now();
-    await pipeBatchToGcp(args.sshHost, batch, args.remote);
+    let uploadedOk = false;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      try {
+        await pipeBatchToGcp(args.sshHost, batch, args.remote);
+        uploadedOk = true;
+        break;
+      } catch (err) {
+        lastErr = err;
+        console.warn(`[upload-legacy] Batch #${batchNum} attempt ${attempt}/5 failed: ${err.message}; retrying in ${attempt * 10}s...`);
+        await new Promise((r) => setTimeout(r, attempt * 10_000));
+      }
+    }
+    if (!uploadedOk) throw lastErr;
     const sec = ((Date.now() - t0) / 1000).toFixed(1);
 
     for (const e of batch) state.uploaded.add(e.key);
