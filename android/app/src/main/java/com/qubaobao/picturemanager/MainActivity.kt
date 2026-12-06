@@ -801,6 +801,16 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
         ).apply { bottomMargin = dp(10) })
 
+        val resetStatsBtn = UiKit.createButton(
+            this, "📊 重置发图频次统计", "#222531", "#2D3140", "#35394A", "#F2F2F7", 13
+        ) { confirmResetSendStats() }.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        toolsCard.addView(resetStatsBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(45)
+        ).apply { bottomMargin = dp(10) })
+
         val curVerName = AppUpdater.getCurrentVersionName(this)
         checkUpdateBtn = UiKit.createButton(
             this, "🔄 检查更新（v$curVerName）", "#222531", "#2D3140", "#35394A", "#D1D1D6", 13
@@ -1397,6 +1407,36 @@ class MainActivity : AppCompatActivity() {
         val lp = LocalSyncManager.lastProgress
         if (lp.running || lp.message != "未同步") {
             renderSyncProgress(lp)
+        }
+    }
+
+    private fun confirmResetSendStats() {
+        val url = Prefs.getServerUrl(this)
+        val tok = Prefs.getApiToken(this)
+        if (url.isBlank() || tok.isBlank()) {
+            Toast.makeText(this, "请先配置并登录服务器", Toast.LENGTH_SHORT).show()
+            return
+        }
+        UiKit.showConfirmDialog(
+            ctx = this,
+            title = "重置发图频次统计",
+            message = "将清空全部图片的发送次数与近期常用加权（不影响原图、标签和 ⭐ 收藏置顶），确定重置吗？",
+            confirmLabel = "确认重置",
+            destructive = true,
+        ) {
+            ioExecutor.execute {
+                try {
+                    val count = ApiClient.resetSendStats(url, tok)
+                    runOnUiThread {
+                        val msg = if (count > 0) "✅ 已重置 $count 项发图频次统计" else "当前暂无需要重置的发图统计"
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this@MainActivity, "重置失败：${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
         }
     }
 

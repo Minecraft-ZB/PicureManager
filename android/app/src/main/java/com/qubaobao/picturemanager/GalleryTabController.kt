@@ -22,6 +22,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -70,6 +71,7 @@ class GalleryTabController(
     private lateinit var browserFolderBtn: TextView
     private lateinit var browserZoomBtn: TextView
     private lateinit var browserHintTv: TextView
+    private lateinit var sortFilterRow: LinearLayout
     private lateinit var photosRecycler: RecyclerView
     private lateinit var browserEmptyText: TextView
     private lateinit var multiBar: LinearLayout
@@ -84,6 +86,7 @@ class GalleryTabController(
     private lateinit var viewerTopOverlay: LinearLayout
     private lateinit var viewerBottomOverlay: LinearLayout
     private lateinit var viewerTitleTv: TextView
+    private lateinit var viewerStarBtn: TextView
     private lateinit var viewerMetaTv: TextView
     private lateinit var viewerDeleteBtn: TextView
     private lateinit var viewerAdapter: ViewerPagerAdapter
@@ -102,6 +105,8 @@ class GalleryTabController(
     private var isLoadingPhotos: Boolean = false
     private var hasMorePhotos: Boolean = false
     private var activeQuery: String = ""
+    private var activeSort: String = "latest" // latest | frequent | size
+    private var activeFilter: String = "all"  // all | starred | video | gif | untagged
     private var selectedFolders: LinkedHashSet<String> = LinkedHashSet()
     private var cachedFolders: List<FolderItem> = emptyList()
     private var multiSelectMode: Boolean = false
@@ -899,6 +904,21 @@ class GalleryTabController(
         ).apply { rightMargin = dp(8) })
         filterRow.addView(browserHintTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         toolBar.addView(filterRow)
+
+        // Row 3: Stage 3 Sort & Filter Pill Bar (S1/S2: 最新 / 最常发 / 仅看收藏⭐ / 仅看视频 / 仅看GIF / 未打标 / 按大小)
+        sortFilterRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(2))
+        }
+        val sortFilterScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(sortFilterRow)
+        }
+        renderSortFilterPills()
+        toolBar.addView(sortFilterScroll)
+
         browserLayer.addView(toolBar)
 
         // Photo Wall RecyclerView with Native Pinch-to-Zoom!
@@ -1120,6 +1140,8 @@ class GalleryTabController(
         activeLibrary = lib
         isGlobalSearchMode = false
         activeQuery = ""
+        activeSort = "latest"
+        activeFilter = "all"
         selectedFolders.clear()
         cachedFolders = emptyList()
         browserSearchInput.setText("")
@@ -1128,6 +1150,7 @@ class GalleryTabController(
         browserSubTitle.text = "正在加载..."
         browserSettingsBtn.visibility = View.VISIBLE
         updateFolderBtnUi()
+        renderSortFilterPills()
         exitMultiSelect()
 
         animatePushBrowser()
@@ -1139,6 +1162,8 @@ class GalleryTabController(
         activeLibrary = null
         isGlobalSearchMode = true
         activeQuery = query
+        activeSort = "latest"
+        activeFilter = "all"
         selectedFolders.clear()
         cachedFolders = emptyList()
         browserSearchInput.setText(query)
@@ -1147,11 +1172,59 @@ class GalleryTabController(
         browserSubTitle.text = "正在搜索..."
         browserSettingsBtn.visibility = View.GONE
         updateFolderBtnUi()
+        renderSortFilterPills()
         exitMultiSelect()
 
         animatePushBrowser()
         clearSearchFocusAndHideKeyboard()
         loadPhotos(reset = true)
+    }
+
+    private fun renderSortFilterPills() {
+        if (!::sortFilterRow.isInitialized) return
+        sortFilterRow.removeAllViews()
+        data class PillSpec(val label: String, val sort: String, val filter: String)
+        val specs = listOf(
+            PillSpec("最新", "latest", "all"),
+            PillSpec("最常发", "frequent", "all"),
+            PillSpec("仅看收藏⭐", "latest", "starred"),
+            PillSpec("仅看视频", "latest", "video"),
+            PillSpec("仅看GIF", "latest", "gif"),
+            PillSpec("未打标", "latest", "untagged"),
+            PillSpec("按大小", "size", "all"),
+        )
+        for (spec in specs) {
+            val selected = activeSort == spec.sort && activeFilter == spec.filter
+            val tv = TextView(activity).apply {
+                text = spec.label
+                textSize = 12f
+                setTextColor(if (selected) Color.WHITE else Color.parseColor("#CBD5E1"))
+                setTypeface(typeface, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                setPadding(dp(11), dp(5), dp(11), dp(5))
+                background = clickableBg(
+                    if (selected) UiKit.Colors.BLUE else Color.parseColor("#182030"),
+                    if (selected) UiKit.Colors.BLUE_PRESSED else Color.parseColor("#243045"),
+                    if (selected) Color.parseColor("#60A5FA") else Color.parseColor("#2A364B"),
+                    15
+                )
+                UiKit.attachSpringPress(this, 0.94f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    if (activeSort == spec.sort && activeFilter == spec.filter) return@setOnClickListener
+                    activeSort = spec.sort
+                    activeFilter = spec.filter
+                    renderSortFilterPills()
+                    loadPhotos(reset = true)
+                }
+            }
+            sortFilterRow.addView(
+                tv,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = dp(6) }
+            )
+        }
     }
 
     private fun closeBrowser() {
@@ -1218,6 +1291,8 @@ class GalleryTabController(
         val offset = if (reset) 0 else photoItems.size
         val libId = activeLibrary?.id ?: ""
         val q = activeQuery
+        val sortSnap = if (q.isNotBlank() && activeSort == "latest") "" else activeSort
+        val filterSnap = activeFilter
         val foldersSnapshot = selectedFolders.toList()
         if (reset) {
             browserSubTitle.text = "正在加载..."
@@ -1235,6 +1310,8 @@ class GalleryTabController(
                     offset = offset,
                     folders = foldersSnapshot,
                     libraryId = libId,
+                    sort = sortSnap,
+                    filter = filterSnap,
                 )
                 mainHandler.post {
                     isLoadingPhotos = false
@@ -1251,10 +1328,10 @@ class GalleryTabController(
                     val folderNote = if (foldersSnapshot.isNotEmpty()) " · ${foldersSnapshot.joinToString("/")}" else ""
                     browserSubTitle.text = "共 ${resp.total} 项 (${resp.latencyMs}ms)$folderNote"
                     browserEmptyText.visibility = if (photoItems.isEmpty()) View.VISIBLE else View.GONE
-                    browserEmptyText.text = if (q.isNotBlank() || foldersSnapshot.isNotEmpty()) {
-                        "未找到匹配的图片，试试换个关键词或清空目录筛选"
-                    } else {
-                        "这个图库目前还是空的\n可以在「我的 → 本地无损同步」上传或从其它图库复制过来"
+                    browserEmptyText.text = when {
+                        filterSnap != "all" -> "当前筛选条件下暂无图片，点「最新」可查看全部"
+                        q.isNotBlank() || foldersSnapshot.isNotEmpty() -> "未找到匹配的图片，试试换个关键词或清空目录筛选"
+                        else -> "这个图库目前还是空的\n可以在「我的 → 本地无损同步」上传或从其它图库复制过来"
                     }
                     photoAdapter.notifyDataSetChanged()
                 }
@@ -1388,6 +1465,7 @@ class GalleryTabController(
         inner class PVH(
             val box: FrameLayout,
             val img: ImageView,
+            val starBadge: TextView,
             val mediaBadge: TextView,
             val checkMark: TextView,
             val scrim: View,
@@ -1418,6 +1496,18 @@ class GalleryTabController(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             ))
 
+            val starBadge = TextView(parent.context).apply {
+                text = "⭐"
+                textSize = if (gridCols >= 4) 9.5f else 11f
+                setPadding(dp(4), dp(1), dp(4), dp(1))
+                background = roundedBg(Color.parseColor("#B30F172A"), Color.parseColor("#F59E0B"), 6)
+                visibility = View.GONE
+            }
+            box.addView(starBadge, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.START
+            ).apply { setMargins(dp(4), dp(4), 0, 0) })
+
             val mediaBadge = TextView(parent.context).apply {
                 textSize = if (gridCols >= 4) 9f else 10.5f
                 setTextColor(Color.WHITE)
@@ -1441,7 +1531,7 @@ class GalleryTabController(
                 dp(24), dp(24), Gravity.TOP or Gravity.END
             ).apply { setMargins(0, dp(5), dp(5), 0) })
 
-            return PVH(box, img, mediaBadge, checkMark, scrim)
+            return PVH(box, img, starBadge, mediaBadge, checkMark, scrim)
         }
 
         override fun getItemCount(): Int = photoItems.size
@@ -1454,6 +1544,7 @@ class GalleryTabController(
                     height = targetH
                 }
             }
+            holder.starBadge.visibility = if (item.starred) View.VISIBLE else View.GONE
 
             when (item.mediaKind) {
                 "gif" -> {
@@ -1595,9 +1686,13 @@ class GalleryTabController(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        viewerStarBtn = makePill("☆ 收藏", "#1E293B", "#CBD5E1", "#334155") { toggleStarForViewerItem() }
         val infoBtn = makePill("ⓘ 详情", "#1E293B", "#93C5FD", "#334155") { showCurrentItemInfo() }
         viewerTopOverlay.addView(closeBtn)
         viewerTopOverlay.addView(viewerTitleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        viewerTopOverlay.addView(viewerStarBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) })
         viewerTopOverlay.addView(infoBtn)
         viewerLayer.addView(viewerTopOverlay, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP
@@ -1776,9 +1871,61 @@ class GalleryTabController(
             "双指缩放 / 双击放大 / 下滑退出 / 左右切图"
         }
         viewerMetaTv.text = "图库：$libStr · 目录：$dirStr · ${item.ext.uppercase(Locale.US)}$sizeStr（$hintStr）"
+        updateViewerStarBtnUi(item.starred)
         viewerDeleteBtn.visibility = if (item.canDelete && item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
         viewerDeleteBtn.text = "🗑️ 删除"
         viewerDeleteBtn.background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), 0, 10)
+    }
+
+    private fun updateViewerStarBtnUi(starred: Boolean) {
+        if (!::viewerStarBtn.isInitialized) return
+        if (starred) {
+            viewerStarBtn.text = "⭐ 已收藏"
+            viewerStarBtn.setTextColor(Color.parseColor("#FDE68A"))
+            viewerStarBtn.background = clickableBg(Color.parseColor("#78350F"), Color.parseColor("#92400E"), Color.parseColor("#F59E0B"), 18)
+        } else {
+            viewerStarBtn.text = "☆ 收藏"
+            viewerStarBtn.setTextColor(Color.parseColor("#CBD5E1"))
+            viewerStarBtn.background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#334155"), 18)
+        }
+    }
+
+    private fun toggleStarForViewerItem() {
+        val pos = viewerPosition
+        if (pos !in photoItems.indices) return
+        val item = photoItems[pos]
+        if (item.libraryId.isBlank()) return
+        val nextStar = !item.starred
+        photoItems[pos] = item.copy(starred = nextStar)
+        updateViewerStarBtnUi(nextStar)
+        photoAdapter.notifyItemChanged(pos)
+
+        val url = Prefs.getServerUrl(activity)
+        val tok = Prefs.getApiToken(activity)
+        ioPool.execute {
+            val (ok, err) = try {
+                ApiClient.setItemStarred(url, tok, item.libraryId, item.id, nextStar)
+            } catch (e: Exception) {
+                Pair(false, e.message ?: "网络异常")
+            }
+            mainHandler.post {
+                if (ok) {
+                    Toast.makeText(
+                        activity,
+                        if (nextStar) "⭐ 已收藏置顶（微信搜图优先展示）" else "已取消收藏",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    val curIdx = photoItems.indexOfFirst { it.id == item.id && it.libraryId == item.libraryId }
+                    if (curIdx >= 0) {
+                        photoItems[curIdx] = photoItems[curIdx].copy(starred = item.starred)
+                        photoAdapter.notifyItemChanged(curIdx)
+                        if (curIdx == viewerPosition) updateViewerStarBtnUi(item.starred)
+                    }
+                    Toast.makeText(activity, err.ifBlank { "收藏操作失败" }, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     private fun showCurrentItemInfo() {
@@ -1792,6 +1939,8 @@ class GalleryTabController(
         rows.add("原件位置" to if (item.hotPresent) "⚡ 广州高速热盘（秒发）" else "☁️ Google云盘冷存（发图自动回源）")
         if (item.width > 0 && item.height > 0) rows.add("分辨率" to "${item.width} × ${item.height}")
         if (item.cap.isNotBlank()) rows.add("拍摄/入库" to item.cap)
+        if (item.starred) rows.add("收藏置顶" to "⭐ 已收藏（搜索优先置顶）")
+        if (item.sendCount > 0) rows.add("发图频次" to "已发送 ${item.sendCount} 次")
         if (item.userTags.isNotEmpty()) rows.add("人工标签" to item.userTags.joinToString(" · "))
         if (item.blockedTags.isNotEmpty()) rows.add("已屏蔽错词" to item.blockedTags.joinToString(" · "))
         if (item.summary.isNotBlank()) rows.add("图片摘要" to item.summary)
@@ -1811,7 +1960,11 @@ class GalleryTabController(
                     return@post
                 }
                 val ok = WeChatSender.shareMediaToWeChat(activity, listOf(file), listOf(item.mime), preferWeChat = true)
-                if (!ok) {
+                if (ok) {
+                    if (item.libraryId.isNotBlank()) {
+                        ioPool.execute { ApiClient.recordItemsSent(url, tok, listOf(item.libraryId to item.id)) }
+                    }
+                } else {
                     Toast.makeText(activity, "拉起微信分享失败", Toast.LENGTH_SHORT).show()
                 }
             }

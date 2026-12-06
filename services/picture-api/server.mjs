@@ -220,10 +220,166 @@ function buildIndexedLegacyItem(rawRow, libId, libName, tagProfile, prefs = null
     summary: prefs?.summary_override ? prefs.summary_override : (rawRow.summary || ''),
     starred: prefs ? Boolean(prefs.starred) : Boolean(rawRow.starred),
     send_count: prefs ? Number(prefs.send_count || 0) : Number(rawRow.send_count || 0),
+    last_sent_at_ms: prefs ? Number(prefs.last_sent_at_ms || 0) : Number(rawRow.last_sent_at_ms || 0),
+    dhash: normalizeDhash(rawRow.dhash),
   };
   const indexed = indexCatalogRow(merged, 'owner', libId, libName, tagProfile);
   indexed._rawLegacyRow = rawRow;
   return indexed;
+}
+
+// ==================== V3 Stage 3 Sorting, Decay & dHash Diversity Helpers (S1-S6) ====================
+
+const SEND_DECAY_HALF_LIFE_MS = 30 * 24 * 60 * 60 * 1000;
+const STAR_RANK_BOOST = 45;
+const MAX_SEND_RANK_BOOST = 40;
+const POPCNT_4 = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
+function normalizeDhash(raw) {
+  const s = String(raw || '').trim().toLowerCase();
+  return /^[0-9a-f]{16}$/.test(s) ? s : '';
+}
+
+function getItemSortTimeMs(item) {
+  const taken = Number(item?.taken_at_ms || 0);
+  if (taken > 946684800000) return taken;
+  const uploaded = Number(item?.uploaded_at_ms || 0);
+  if (uploaded > 946684800000) return uploaded;
+  if (item?.uploaded_at) {
+    const p = Date.parse(item.uploaded_at);
+    if (Number.isFinite(p) && p > 0) return p;
+  }
+  if (item?.cap) {
+    const p = Date.parse(item.cap);
+    if (Number.isFinite(p) && p > 0) return p;
+  }
+  return 0;
+}
+
+function computeDecayedSendBoost(sendCount, lastSentAtMs, nowMs = Date.now()) {
+  const count = Number(sendCount || 0);
+  if (count <= 0) return 0;
+  const lastMs = Number(lastSentAtMs || 0);
+  const ageMs = lastMs > 0 ? Math.max(0, nowMs - lastMs) : 0;
+  const decay = Math.pow(0.5, ageMs / SEND_DECAY_HALF_LIFE_MS);
+  const raw = count * 10 * decay;
+  return Math.min(MAX_SEND_RANK_BOOST, Math.round(raw * 10) / 10);
+}
+
+function isItemUntagged(item) {
+  const hasUserTags = Array.isArray(item?.user_tags) && item.user_tags.length > 0;
+  if (hasUserTags) return false;
+  const status = String(item?.tag_status || 'done').toLowerCase();
+  const hasStructured = Boolean(
+    item?.brand ||
+    item?.model ||
+    item?.kit ||
+    (Array.isArray(item?.parts) && item.parts.length > 0)
+  );
+  if (status === 'pending' || status === 'manual' || status === 'disabled' || status === 'failed') {
+    return !hasStructured;
+  }
+  return !hasStructured && !String(item?.summary || '').trim();
+}
+
+function dhashHamming(a, b) {
+  const ha = normalizeDhash(a);
+  const hb = normalizeDhash(b);
+  if (!ha || !hb) return 64;
+  let dist = 0;
+  for (let i = 0; i < 16; i++) {
+    const va = parseInt(ha[i], 16);
+    const vb = parseInt(hb[i], 16);
+    dist += POPCNT_4[(va ^ vb) & 0xf];
+  }
+  return dist;
+}
+
+function diversifyFirstScreen(ranked, firstScreenSize = 12, maxHamming = 6) {
+  if (!Array.isArray(ranked) || ranked.length <= 2) return ranked;
+  const primary = [];
+  const deferred = [];
+  const seenHashes = [];
+  let i = 0;
+  for (; i < ranked.length && primary.length < firstScreenSize; i++) {
+    const entry = ranked[i];
+    const h = normalizeDhash(entry?.item?.dhash);
+    if (h && seenHashes.some((prev) => dhashHamming(prev, h) <= maxHamming)) {
+      deferred.push(entry);
+      continue;
+    }
+    primary.push(entry);
+    if (h) seenHashes.push(h);
+  }
+  if (deferred.length === 0) return ranked;
+  const tail = ranked.slice(i);
+  return [...primary, ...deferred, ...tail];
+}
+
+function applyCompositeSearchBoost(entries, nowMs = Date.now()) {
+  return entries.map((entry) => {
+    const it = entry.item;
+    const starBoost = it?.starred ? STAR_RANK_BOOST : 0;
+    const sendBoost = computeDecayedSendBoost(it?.send_count, it?.last_sent_at_ms, nowMs);
+    if (starBoost === 0 && sendBoost === 0) return entry;
+    const nextReasons = Array.isArray(entry.reasons) ? [...entry.reasons] : [];
+    if (starBoost > 0) nextReasons.push('⭐收藏置顶');
+    if (sendBoost >= 5) nextReasons.push(`常发(${it.send_count}次)`);
+    return {
+      ...entry,
+      score: Math.round((Number(entry.score || 0) + starBoost + sendBoost) * 10) / 10,
+      reasons: nextReasons,
+    };
+  });
+}
+
+function sortMatchedEntries(entries, sortMode, nowMs = Date.now()) {
+  const arr = [...entries];
+  if (sortMode === 'latest') {
+    arr.sort((a, b) =>
+      getItemSortTimeMs(b.item) - getItemSortTimeMs(a.item) ||
+      Number(b.item.uploaded_at_ms || 0) - Number(a.item.uploaded_at_ms || 0) ||
+      (b.item.cap || '').localeCompare(a.item.cap || '') ||
+      String(b.item.id || '').localeCompare(String(a.item.id || ''))
+    );
+    return arr;
+  }
+  if (sortMode === 'frequent') {
+    arr.sort((a, b) => {
+      const ba = computeDecayedSendBoost(a.item.send_count, a.item.last_sent_at_ms, nowMs);
+      const bb = computeDecayedSendBoost(b.item.send_count, b.item.last_sent_at_ms, nowMs);
+      return (
+        bb - ba ||
+        Number(b.item.send_count || 0) - Number(a.item.send_count || 0) ||
+        (b.item.starred ? 1 : 0) - (a.item.starred ? 1 : 0) ||
+        getItemSortTimeMs(b.item) - getItemSortTimeMs(a.item)
+      );
+    });
+    return arr;
+  }
+  if (sortMode === 'size') {
+    arr.sort((a, b) =>
+      Number(b.item.size_bytes || 0) - Number(a.item.size_bytes || 0) ||
+      getItemSortTimeMs(b.item) - getItemSortTimeMs(a.item)
+    );
+    return arr;
+  }
+  if (sortMode === 'starred') {
+    arr.sort((a, b) =>
+      (b.item.starred ? 1 : 0) - (a.item.starred ? 1 : 0) ||
+      computeDecayedSendBoost(b.item.send_count, b.item.last_sent_at_ms, nowMs) -
+        computeDecayedSendBoost(a.item.send_count, a.item.last_sent_at_ms, nowMs) ||
+      getItemSortTimeMs(b.item) - getItemSortTimeMs(a.item)
+    );
+    return arr;
+  }
+  // 'relevance'
+  arr.sort((a, b) =>
+    Number(b.score || 0) - Number(a.score || 0) ||
+    getItemSortTimeMs(b.item) - getItemSortTimeMs(a.item) ||
+    (b.item.cap || '').localeCompare(a.item.cap || '')
+  );
+  return arr;
 }
 
 function refreshLegacyItemInMemory(libId, itemId) {
@@ -627,7 +783,10 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
     blocked_tags: blockedTags,
     starred: Boolean(item.starred),
     send_count: Number(item.send_count || 0),
+    last_sent_at_ms: Number(item.last_sent_at_ms || 0),
     taken_at_ms: Number(item.taken_at_ms || 0),
+    uploaded_at_ms: Number(item.uploaded_at_ms || 0),
+    dhash: normalizeDhash(item.dhash),
     has_preview: Boolean(item.has_preview),
     hot_present: item.hot_present !== false,
     cold_status: item.cold_status || 'hot_only',
@@ -1457,6 +1616,69 @@ export function createAppServer() {
         return sendJson(res, 200, { ok: true, deleted: true, tags: usersStore.db.listQuickTags(auth.userId) });
       }
 
+      // ==================== Stage 3: Star, Silent Send Stats & Reset (S4/S5) ====================
+
+      if (pathname === '/api/items/star' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, 16384)) || '{}');
+        const libId = String(body.library_id || '').trim();
+        const itemId = String(body.id || body.item_id || '').trim();
+        const starred = body.starred !== false;
+        const legacyMeta = findLegacyItemMeta(libId, itemId);
+        const resStar = usersStore.setItemStarred(auth, libId, itemId, starred, Boolean(legacyMeta));
+        if (!resStar.ok) return sendJson(res, resStar.status, { ok: false, error: resStar.error });
+        const itemObj = resStar.is_legacy
+          ? refreshLegacyItemInMemory(libId, itemId)
+          : resStar.item;
+        return sendJson(res, 200, {
+          ok: true,
+          starred: resStar.starred,
+          item: itemObj ? formatApiItem(auth, itemObj) : null,
+        });
+      }
+
+      if (pathname === '/api/items/record-send' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, 128 * 1024)) || '{}');
+        const rawItems = Array.isArray(body.items)
+          ? body.items
+          : (body.library_id && (body.id || body.item_id))
+            ? [{ library_id: body.library_id, id: body.id || body.item_id }]
+            : [];
+        const resRec = usersStore.recordItemsSent(
+          auth,
+          rawItems,
+          (lid, iid) => Boolean(findLegacyItemMeta(lid, iid))
+        );
+        if (!resRec.ok && resRec.recorded === 0) {
+          return sendJson(res, resRec.status, { ok: false, error: resRec.error, recorded: 0, failed: resRec.failed });
+        }
+        for (const t of resRec.touched_legacy || []) {
+          refreshLegacyItemInMemory(t.library_id, t.id);
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          recorded: resRec.recorded,
+          failed: resRec.failed,
+          error: resRec.error || '',
+        });
+      }
+
+      if (pathname === '/api/items/reset-stats' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, 16384)) || '{}');
+        const resReset = usersStore.resetSendStats(
+          auth,
+          { library_id: body.library_id || '', id: body.id || body.item_id || '' },
+          (lid, iid) => Boolean(findLegacyItemMeta(lid, iid))
+        );
+        if (!resReset.ok) return sendJson(res, resReset.status, { ok: false, error: resReset.error });
+        for (const t of resReset.touched_legacy || []) {
+          refreshLegacyItemInMemory(t.library_id, t.id);
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          reset_count: resReset.reset_count,
+        });
+      }
+
       // Soft-delete single item (30-day Recycle Bin retention): DELETE /api/libraries/:libId/items/:itemId
       const mDelItem = pathname.match(/^\/api\/libraries\/(lib_[a-z0-9_]+)\/items\/([0-9a-f]{16,64})$/i);
       if (mDelItem && req.method === 'DELETE') {
@@ -1717,6 +1939,7 @@ export function createAppServer() {
         const folder = safeDecodeHeader(req.headers['x-folder']) || '手机相册';
         const mimeHdr = String(req.headers['x-mime-type'] || req.headers['content-type'] || '').trim();
         const expectedSha = String(req.headers['x-file-sha256'] || '').trim().toLowerCase();
+        const fileDhash = normalizeDhash(req.headers['x-file-dhash']);
         const width = Math.max(0, Number(req.headers['x-width'] || 0));
         const height = Math.max(0, Number(req.headers['x-height'] || 0));
         const durationMs = Math.max(0, Number(req.headers['x-duration-ms'] || 0));
@@ -1775,6 +1998,7 @@ export function createAppServer() {
           mime: fmt.mime,
           mediaKind: fmt.mediaKind,
           sizeBytes: streamed.bytes,
+          dhash: fileDhash,
         });
 
         const capDate = takenAtMs > 946684800000
@@ -1795,6 +2019,7 @@ export function createAppServer() {
           h: height,
           cap: capDate,
           taken_at_ms: takenAtMs > 946684800000 ? takenAtMs : 0,
+          dhash: fileDhash,
         };
 
         // Fan out to ALL selected upload target libraries via 0-extra-byte CAS hardlink
@@ -1851,6 +2076,7 @@ export function createAppServer() {
         const mimeHdr = String(body.mime_type || body.mime || '').trim();
         const totalBytes = Number(body.total_bytes || 0);
         const expectedSha = String(body.expected_sha256 || body.sha256 || '').trim().toLowerCase();
+        const fileDhash = normalizeDhash(body.dhash);
         const width = Math.max(0, Number(body.width || body.w || 0));
         const height = Math.max(0, Number(body.height || body.h || 0));
         const durationMs = Math.max(0, Number(body.duration_ms || 0));
@@ -1899,6 +2125,7 @@ export function createAppServer() {
               h: height,
               cap: capDate,
               taken_at_ms: takenAtMs > 946684800000 ? takenAtMs : 0,
+              dhash: fileDhash || normalizeDhash(existingBlob.dhash),
               has_thumb: Boolean(usersStore.db.getHotThumbPath(expectedSha) && fs.existsSync(usersStore.db.getHotThumbPath(expectedSha))),
               has_preview: Boolean(usersStore.db.getHotPreviewPath(expectedSha) && fs.existsSync(usersStore.db.getHotPreviewPath(expectedSha))),
             };
@@ -1968,6 +2195,7 @@ export function createAppServer() {
           height,
           durationMs,
           takenAtMs,
+          dhash: fileDhash,
         });
         return sendJson(res, 201, {
           ok: true,
@@ -2076,6 +2304,7 @@ export function createAppServer() {
           mime: sess.mime,
           mediaKind: sess.media_kind,
           sizeBytes: hashed.bytes,
+          dhash: sess.dhash || '',
         });
         usersStore.db.completeUploadSession(sessionId);
 
@@ -2097,6 +2326,7 @@ export function createAppServer() {
           h: sess.height,
           cap: capDate,
           taken_at_ms: sess.taken_at_ms > 946684800000 ? sess.taken_at_ms : 0,
+          dhash: sess.dhash || '',
         };
 
         let allDedup = true;
@@ -2544,6 +2774,12 @@ export function createAppServer() {
           ? 'sample'
           : ['sample', 'private', 'all'].includes(rawScope) ? rawScope : 'sample';
         const standaloneOnly = urlObj.searchParams.get('standalone') === '1';
+        const rawSort = (urlObj.searchParams.get('sort') || '').trim().toLowerCase();
+        const validSorts = new Set(['latest', 'frequent', 'size', 'relevance', 'starred']);
+        const effectiveSort = validSorts.has(rawSort) ? rawSort : (q ? 'relevance' : 'latest');
+        const rawFilter = (urlObj.searchParams.get('filter') || 'all').trim().toLowerCase();
+        const validFilters = new Set(['all', 'starred', 'video', 'gif', 'untagged']);
+        const activeFilter = validFilters.has(rawFilter) ? rawFilter : 'all';
         const limit = Math.min(120, Math.max(1, Number(urlObj.searchParams.get('limit') || 60)));
         const offset = Math.max(0, Number(urlObj.searchParams.get('offset') || 0));
 
@@ -2560,6 +2796,10 @@ export function createAppServer() {
           if (scope === 'private' && item.scope !== 'private_family') continue;
           if (standaloneOnly && !item.standalone) continue;
           if (folderSet && !folderSet.has(normalizeFolderName(item.folder))) continue;
+          if (activeFilter === 'starred' && !item.starred) continue;
+          if (activeFilter === 'video' && item.media_kind !== 'video') continue;
+          if (activeFilter === 'gif' && item.media_kind !== 'gif') continue;
+          if (activeFilter === 'untagged' && !isItemUntagged(item)) continue;
           scopedItems.push(item);
         }
 
@@ -2582,19 +2822,23 @@ export function createAppServer() {
           if (!parsed || isColorOnly) {
             const dyn = matchDynamicSentenceItems(q, scopedItems);
             if (dyn.matched.length > 0) {
-              const page = dyn.matched.slice(offset, offset + limit).map(({ item, score, reasons }) =>
+              const boostedDyn = sortMatchedEntries(applyCompositeSearchBoost(dyn.matched, t0), 'relevance', t0);
+              const diverseDyn = diversifyFirstScreen(boostedDyn, 12, 6);
+              const page = diverseDyn.slice(offset, offset + limit).map(({ item, score, reasons }) =>
                 formatApiItem(auth, item, score, reasons)
               );
               return sendJson(res, 200, {
                 q,
                 mode,
                 scope,
+                sort: effectiveSort,
+                filter: activeFilter,
                 active_folders: activeFolders,
                 triggered: true,
                 suggested_query: dyn.suggestedQuery,
                 parsed_notes: dyn.notes,
                 residuals: [],
-                total: dyn.matched.length,
+                total: diverseDyn.length,
                 offset,
                 limit,
                 latency_ms: Date.now() - t0,
@@ -2607,6 +2851,8 @@ export function createAppServer() {
               q,
               mode,
               scope,
+              sort: effectiveSort,
+              filter: activeFilter,
               active_folders: activeFolders,
               triggered: false,
               suggested_query: '',
@@ -2636,9 +2882,16 @@ export function createAppServer() {
               matched.push({ item, score: 0, reasons: [] });
             }
           }
-          if (parsed) {
-            matched.sort((a, b) => b.score - a.score || (b.item.cap || '').localeCompare(a.item.cap || ''));
+        }
+
+        if (parsed) {
+          matched = applyCompositeSearchBoost(matched, t0);
+          matched = sortMatchedEntries(matched, effectiveSort, t0);
+          if (effectiveSort === 'relevance') {
+            matched = diversifyFirstScreen(matched, 12, 6);
           }
+        } else {
+          matched = sortMatchedEntries(matched, effectiveSort === 'relevance' ? 'latest' : effectiveSort, t0);
         }
 
         const rawSuggestedTerms = parsed
@@ -2656,6 +2909,8 @@ export function createAppServer() {
           q,
           mode,
           scope,
+          sort: effectiveSort,
+          filter: activeFilter,
           active_folders: activeFolders,
           triggered: isSentenceMode ? matched.length > 0 : true,
           suggested_query: suggestedQuery,

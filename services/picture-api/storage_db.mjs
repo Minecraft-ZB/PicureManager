@@ -141,6 +141,7 @@ export class StorageDb {
         height INTEGER NOT NULL DEFAULT 0,
         duration_ms INTEGER NOT NULL DEFAULT 0,
         taken_at_ms INTEGER NOT NULL DEFAULT 0,
+        dhash TEXT NOT NULL DEFAULT '',
         received_chunks_json TEXT NOT NULL DEFAULT '[]',
         temp_file_path TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'uploading',
@@ -179,13 +180,17 @@ export class StorageDb {
       );
     `);
 
-    // Ensure V3 Stage 2 columns exist on pre-existing SQLite databases
+    // Ensure V3 Stage 2 / Stage 3 columns exist on pre-existing SQLite databases
     const qtCols = new Set(this.db.prepare('PRAGMA table_info(quick_tags)').all().map((c) => c.name));
     if (!qtCols.has('group_name')) {
       this.db.exec("ALTER TABLE quick_tags ADD COLUMN group_name TEXT NOT NULL DEFAULT ''");
     }
     if (!qtCols.has('updated_at')) {
       this.db.exec("ALTER TABLE quick_tags ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''");
+    }
+    const upCols = new Set(this.db.prepare('PRAGMA table_info(upload_sessions)').all().map((c) => c.name));
+    if (!upCols.has('dhash')) {
+      this.db.exec("ALTER TABLE upload_sessions ADD COLUMN dhash TEXT NOT NULL DEFAULT ''");
     }
   }
 
@@ -687,7 +692,7 @@ export class StorageDb {
       JSON.stringify(Array.isArray(row.aliases) ? row.aliases : []),
       JSON.stringify(Array.isArray(row.user_tags) ? row.user_tags : []),
       JSON.stringify(Array.isArray(row.blocked_tags) ? row.blocked_tags : []),
-      String(row.dhash || ''),
+      this._normalizeDhash(row.dhash),
       Number(row.conf || 0),
       row.has_thumb ? 1 : 0,
       row.has_preview ? 1 : 0,
@@ -850,6 +855,7 @@ export class StorageDb {
     height = 0,
     durationMs = 0,
     takenAtMs = 0,
+    dhash = '',
     nowMs = Date.now(),
   }) {
     const sessionId = `up_${crypto.randomBytes(10).toString('hex')}`;
@@ -860,9 +866,9 @@ export class StorageDb {
     this.db.prepare(`
       INSERT INTO upload_sessions (
         session_id, user_id, target_lib_ids_json, orig_name, folder, ext, mime, media_kind,
-        total_bytes, chunk_size, total_chunks, expected_sha256, width, height, duration_ms, taken_at_ms,
+        total_bytes, chunk_size, total_chunks, expected_sha256, width, height, duration_ms, taken_at_ms, dhash,
         received_chunks_json, temp_file_path, status, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, 'uploading', ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, 'uploading', ?, ?)
     `).run(
       sessionId,
       userId,
@@ -880,6 +886,7 @@ export class StorageDb {
       Number(height || 0),
       Number(durationMs || 0),
       Number(takenAtMs || 0),
+      this._normalizeDhash(dhash),
       tempFilePath,
       nowMs,
       nowMs
@@ -965,6 +972,11 @@ export class StorageDb {
   }
 
   // ==================== Manual Tags, Blocked Tags, Legacy Prefs & Quick Tags (V3 Stage 2 T2/T6) ====================
+
+  _normalizeDhash(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    return /^[0-9a-f]{16}$/.test(s) ? s : '';
+  }
 
   _normalizeTagArray(arr, maxCount = 60, maxLen = 40) {
     if (!Array.isArray(arr)) return [];
@@ -1158,6 +1170,160 @@ export class StorageDb {
       map.set(key, h);
     }
     return map;
+  }
+
+  // ==================== Stage 3: Star, Send Frequency Stats & Reset (S4/S5) ====================
+
+  setItemStarred(libId, itemId, starred, isLegacy = false) {
+    const cleanLib = String(libId || '').trim();
+    const cleanId = String(itemId || '').trim().toLowerCase();
+    const flag = starred ? 1 : 0;
+    const existing = this.getLibraryItem(cleanLib, cleanId);
+    if (existing) {
+      this.db.prepare(
+        'UPDATE library_items SET starred = ? WHERE library_id = ? AND LOWER(id) = LOWER(?)'
+      ).run(flag, cleanLib, cleanId);
+      return {
+        ok: true,
+        is_legacy: false,
+        starred: Boolean(flag),
+        item: this.getLibraryItem(cleanLib, cleanId),
+      };
+    }
+    if (isLegacy) {
+      const prefs = this.upsertLegacyItemPrefs(cleanLib, cleanId, { starred: Boolean(flag) });
+      return {
+        ok: true,
+        is_legacy: true,
+        starred: Boolean(prefs.starred),
+        prefs,
+      };
+    }
+    return null;
+  }
+
+  recordItemsSent(entries = [], nowMs = Date.now()) {
+    const ts = Number(nowMs) > 0 ? Number(nowMs) : Date.now();
+    return this.runInTransaction(() => {
+      const results = [];
+      const updLibItem = this.db.prepare(`
+        UPDATE library_items
+        SET send_count = send_count + 1, last_sent_at_ms = ?
+        WHERE library_id = ? AND LOWER(id) = LOWER(?)
+      `);
+      const touchBlob = this.db.prepare(`
+        UPDATE blobs SET last_accessed_at = ? WHERE sha256 = ?
+      `);
+      for (const entry of entries) {
+        const cleanLib = String(entry?.library_id || '').trim();
+        const cleanId = String(entry?.id || entry?.item_id || '').trim().toLowerCase();
+        if (!cleanLib || !cleanId) {
+          results.push({ ok: false, library_id: cleanLib, id: cleanId, error: 'Invalid item' });
+          continue;
+        }
+        const existing = this.getLibraryItem(cleanLib, cleanId);
+        if (existing) {
+          updLibItem.run(ts, cleanLib, cleanId);
+          if (existing.sha256) {
+            touchBlob.run(ts, existing.sha256);
+          }
+          results.push({
+            ok: true,
+            is_legacy: false,
+            library_id: cleanLib,
+            id: cleanId,
+            send_count: Number(existing.send_count || 0) + 1,
+            last_sent_at_ms: ts,
+          });
+        } else if (entry.is_legacy) {
+          const cur = this.getLegacyItemPrefs(cleanLib, cleanId);
+          const nextCount = Number(cur?.send_count || 0) + 1;
+          const prefs = this.upsertLegacyItemPrefs(cleanLib, cleanId, {
+            send_count: nextCount,
+            last_sent_at_ms: ts,
+          });
+          results.push({
+            ok: true,
+            is_legacy: true,
+            library_id: cleanLib,
+            id: cleanId,
+            send_count: Number(prefs.send_count || nextCount),
+            last_sent_at_ms: Number(prefs.last_sent_at_ms || ts),
+          });
+        } else {
+          results.push({ ok: false, library_id: cleanLib, id: cleanId, error: 'Item not found' });
+        }
+      }
+      return results;
+    });
+  }
+
+  resetSendStats({ libraryIds = [], libraryId = '', itemId = '', isLegacy = false, includeLegacyLibs = [] } = {}) {
+    return this.runInTransaction(() => {
+      let resetCount = 0;
+      const touchedLibs = new Set();
+      const touchedLegacy = [];
+      const nowIso = new Date().toISOString();
+
+      const cleanLib = String(libraryId || '').trim();
+      const cleanId = String(itemId || '').trim().toLowerCase();
+
+      if (cleanLib && cleanId) {
+        const existing = this.getLibraryItem(cleanLib, cleanId);
+        if (existing) {
+          const info = this.db.prepare(
+            'UPDATE library_items SET send_count = 0, last_sent_at_ms = 0 WHERE library_id = ? AND LOWER(id) = LOWER(?)'
+          ).run(cleanLib, cleanId);
+          resetCount += Number(info.changes || 0);
+          touchedLibs.add(cleanLib);
+        } else if (isLegacy) {
+          const cur = this.getLegacyItemPrefs(cleanLib, cleanId);
+          if (cur && (cur.send_count > 0 || cur.last_sent_at_ms > 0)) {
+            const info = this.db.prepare(
+              'UPDATE legacy_item_prefs SET send_count = 0, last_sent_at_ms = 0, updated_at = ? WHERE library_id = ? AND LOWER(item_id) = LOWER(?)'
+            ).run(nowIso, cleanLib, cleanId);
+            resetCount += Number(info.changes || 0);
+            touchedLegacy.push({ library_id: cleanLib, id: cleanId });
+          }
+        }
+        return { reset_count: resetCount, touched_libs: [...touchedLibs], touched_legacy: touchedLegacy };
+      }
+
+      const targetLibs = cleanLib ? [cleanLib] : [...new Set(libraryIds.filter(Boolean))];
+      const updLibAll = this.db.prepare(
+        'UPDATE library_items SET send_count = 0, last_sent_at_ms = 0 WHERE library_id = ? AND (send_count > 0 OR last_sent_at_ms > 0)'
+      );
+      for (const lid of targetLibs) {
+        const info = updLibAll.run(lid);
+        const ch = Number(info.changes || 0);
+        if (ch > 0) {
+          resetCount += ch;
+          touchedLibs.add(lid);
+        }
+      }
+
+      const legacyTargets = cleanLib
+        ? (includeLegacyLibs.includes(cleanLib) ? [cleanLib] : [])
+        : [...new Set(includeLegacyLibs.filter(Boolean))];
+      const selLegacy = this.db.prepare(
+        'SELECT library_id, item_id FROM legacy_item_prefs WHERE library_id = ? AND (send_count > 0 OR last_sent_at_ms > 0)'
+      );
+      const updLegacy = this.db.prepare(
+        'UPDATE legacy_item_prefs SET send_count = 0, last_sent_at_ms = 0, updated_at = ? WHERE library_id = ? AND (send_count > 0 OR last_sent_at_ms > 0)'
+      );
+      for (const lid of legacyTargets) {
+        const rows = selLegacy.all(lid);
+        if (rows.length > 0) {
+          const info = updLegacy.run(nowIso, lid);
+          resetCount += Number(info.changes || 0);
+          for (const r of rows) {
+            touchedLegacy.push({ library_id: r.library_id, id: r.item_id });
+          }
+        }
+      }
+
+      return { reset_count: resetCount, touched_libs: [...touchedLibs], touched_legacy: touchedLegacy };
+    });
   }
 
   listQuickTags(userId) {

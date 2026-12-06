@@ -278,12 +278,18 @@ export function indexCatalogRow(row, ownerId, libraryId, libraryName = '', tagPr
     media_kind: mediaKind,
     size_bytes: Number(row.size_bytes || 0),
     duration_ms: Number(row.duration_ms || 0),
+    taken_at_ms: Number(row.taken_at_ms || 0),
+    uploaded_at_ms: Number(row.uploaded_at_ms || 0),
     orig_name: row.orig_name || '',
     tag_status: row.tag_status || 'done',
     parts: filteredParts,
     aliases: mergedAliases,
     user_tags: userTags,
     blocked_tags: blockedTags,
+    starred: Boolean(row.starred),
+    send_count: Number(row.send_count || 0),
+    last_sent_at_ms: Number(row.last_sent_at_ms || 0),
+    dhash: /^[0-9a-f]{16}$/i.test(String(row.dhash || '').trim()) ? String(row.dhash).trim().toLowerCase() : '',
     _idx,
     _autoTags,
   };
@@ -2702,6 +2708,149 @@ export class UsersStore {
       touched_legacy: touchedLegacy,
       error: errors[0] || '',
     };
+  }
+
+  // ==================== Stage 3: Star, Send Frequency Stats & Reset (S4/S5) ====================
+
+  setItemStarred(auth, libId, itemId, starred, isLegacyItem = false) {
+    if (auth.role === 'staff') {
+      return { ok: false, status: 403, error: '只读口令无法收藏或置顶图片' };
+    }
+    const lib = this.getLibrary(libId);
+    if (!lib) return { ok: false, status: 404, error: '图片仓库不存在' };
+    if (!this.canUserEditItemTags(auth, libId)) {
+      return { ok: false, status: 403, error: '无权修改该仓库中的图片收藏状态' };
+    }
+    const cleanId = String(itemId || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{16,64}$/.test(cleanId)) {
+      return { ok: false, status: 400, error: '无效的文件 ID' };
+    }
+
+    this.ingestCatalogJsonIfPresent(libId);
+    const res = this.db.setItemStarred(
+      libId,
+      cleanId,
+      Boolean(starred),
+      Boolean(isLegacyItem && (lib.kind === 'legacy_sample' || lib.kind === 'legacy_private'))
+    );
+    if (!res) return { ok: false, status: 404, error: '图片不存在' };
+    if (!res.is_legacy) {
+      this.invalidateLibraryCatalog(libId);
+      const indexed = indexCatalogRow(
+        { ...res.item, media_origin: 'lib' },
+        lib.owner_id,
+        lib.id,
+        lib.name,
+        lib.tag_profile || defaultTagProfileForLib(lib)
+      );
+      return { ok: true, status: 200, is_legacy: false, starred: res.starred, item: indexed };
+    }
+    return { ok: true, status: 200, is_legacy: true, starred: res.starred, prefs: res.prefs };
+  }
+
+  recordItemsSent(auth, items = [], legacyChecker = null, nowMs = Date.now()) {
+    const list = Array.isArray(items) ? items.slice(0, 100) : [];
+    if (list.length === 0) {
+      return { ok: false, status: 400, error: '缺少待统计的图片列表' };
+    }
+    const allowedEntries = [];
+    let failed = 0;
+    const errors = [];
+
+    for (const raw of list) {
+      const libId = String(raw?.library_id || '').trim();
+      const itemId = String(raw?.id || raw?.item_id || '').trim().toLowerCase();
+      if (!libId || !/^[0-9a-f]{16,64}$/.test(itemId)) {
+        failed++;
+        errors.push('无效的项目 ID');
+        continue;
+      }
+      if (!this.canUserReadLibrary(auth, libId)) {
+        failed++;
+        errors.push(`无权访问仓库 ${libId}`);
+        continue;
+      }
+      this.ingestCatalogJsonIfPresent(libId);
+      const isLeg = typeof legacyChecker === 'function' ? Boolean(legacyChecker(libId, itemId)) : false;
+      allowedEntries.push({ library_id: libId, id: itemId, is_legacy: isLeg });
+    }
+
+    const txResults = allowedEntries.length > 0
+      ? this.db.recordItemsSent(allowedEntries, nowMs)
+      : [];
+
+    let recorded = 0;
+    const touchedLibs = new Set();
+    const touchedLegacy = [];
+    for (const r of txResults) {
+      if (r.ok) {
+        recorded++;
+        if (r.is_legacy) touchedLegacy.push({ library_id: r.library_id, id: r.id });
+        else touchedLibs.add(r.library_id);
+      } else {
+        failed++;
+        errors.push(r.error || '统计失败');
+      }
+    }
+    for (const lid of touchedLibs) this.invalidateLibraryCatalog(lid);
+
+    return {
+      ok: recorded > 0 || failed === 0,
+      status: recorded > 0 || failed === 0 ? 200 : 403,
+      recorded,
+      failed,
+      touched_legacy: touchedLegacy,
+      error: errors[0] || '',
+    };
+  }
+
+  resetSendStats(auth, { library_id = '', id = '' } = {}, legacyChecker = null) {
+    if (auth.role === 'staff') {
+      return { ok: false, status: 403, error: '只读口令无法重置发图频次统计' };
+    }
+    const cleanLib = String(library_id || '').trim();
+    const cleanId = String(id || '').trim().toLowerCase();
+
+    if (cleanLib) {
+      const lib = this.getLibrary(cleanLib);
+      if (!lib) return { ok: false, status: 404, error: '图片仓库不存在' };
+      if (!this.canUserEditItemTags(auth, cleanLib)) {
+        return { ok: false, status: 403, error: '无权重置该仓库的发图频次统计' };
+      }
+      this.ingestCatalogJsonIfPresent(cleanLib);
+      const isLegLib = lib.kind === 'legacy_sample' || lib.kind === 'legacy_private';
+      const isLegItem = cleanId
+        ? (typeof legacyChecker === 'function' ? Boolean(legacyChecker(cleanLib, cleanId)) : isLegLib)
+        : false;
+      const res = this.db.resetSendStats({
+        libraryId: cleanLib,
+        itemId: cleanId,
+        isLegacy: isLegItem,
+        includeLegacyLibs: isLegLib ? [cleanLib] : [],
+      });
+      for (const lid of res.touched_libs) this.invalidateLibraryCatalog(lid);
+      return { ok: true, status: 200, ...res };
+    }
+
+    // Reset all editable libraries for this user
+    const allLibs = Object.values(this.librariesData.libraries || {});
+    const editableLibIds = [];
+    const editableLegacyIds = [];
+    for (const lib of allLibs) {
+      if (this.canUserEditItemTags(auth, lib.id)) {
+        this.ingestCatalogJsonIfPresent(lib.id);
+        editableLibIds.push(lib.id);
+        if (lib.kind === 'legacy_sample' || lib.kind === 'legacy_private') {
+          editableLegacyIds.push(lib.id);
+        }
+      }
+    }
+    const res = this.db.resetSendStats({
+      libraryIds: editableLibIds,
+      includeLegacyLibs: editableLegacyIds,
+    });
+    for (const lid of res.touched_libs) this.invalidateLibraryCatalog(lid);
+    return { ok: true, status: 200, ...res };
   }
 
   publicUser(u) {

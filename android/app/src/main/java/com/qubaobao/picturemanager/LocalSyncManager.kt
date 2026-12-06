@@ -490,6 +490,46 @@ object LocalSyncManager {
         }
     }
 
+    /**
+     * Computes 64-bit horizontal perceptual difference hash (9x8 grayscale -> 16 lowercase hex chars)
+     * for static images so Stage 3 search can spread burst near-duplicate angles off the first screen.
+     */
+    private fun computeImageDhash(ctx: Context, entry: LocalMediaEntry): String {
+        if (entry.isVideo || isGifEntry(entry.filename, entry.mimeType)) return ""
+        var rawBmp: Bitmap? = null
+        var tiny: Bitmap? = null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(entry.contentUri)?.use {
+                BitmapFactory.decodeStream(it, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return ""
+            var sample = 1
+            while (bounds.outWidth / sample > 128 || bounds.outHeight / sample > 128) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            rawBmp = ctx.contentResolver.openInputStream(entry.contentUri)?.use {
+                BitmapFactory.decodeStream(it, null, opts)
+            } ?: return ""
+            tiny = Bitmap.createScaledBitmap(rawBmp, 9, 8, true)
+            var bits = 0L
+            for (y in 0 until 8) {
+                for (x in 0 until 8) {
+                    val pL = tiny.getPixel(x, y)
+                    val pR = tiny.getPixel(x + 1, y)
+                    val gL = (((pL shr 16) and 0xff) * 77 + ((pL shr 8) and 0xff) * 150 + (pL and 0xff) * 29) shr 8
+                    val gR = (((pR shr 16) and 0xff) * 77 + ((pR shr 8) and 0xff) * 150 + (pR and 0xff) * 29) shr 8
+                    bits = (bits shl 1) or (if (gL > gR) 1L else 0L)
+                }
+            }
+            String.format("%016x", bits)
+        } catch (_: Exception) {
+            ""
+        } finally {
+            try { if (tiny != null && tiny !== rawBmp) tiny.recycle() } catch (_: Exception) {}
+            try { rawBmp?.recycle() } catch (_: Exception) {}
+        }
+    }
+
     private fun emit(progress: SyncProgress) {
         lastProgress = progress
         mainHandler.post { progressListener?.invoke(progress) }
@@ -676,6 +716,7 @@ object LocalSyncManager {
                             uploadedBytes = bytesBeforeFile + writtenForThisFile.coerceAtMost(entry.sizeBytes)
                             emitLive("uploading", entry.filename, force = false)
                         }
+                        val fileDhash = computeImageDhash(appCtx, entry)
                         val res = if (entry.sizeBytes > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
                             ApiClient.uploadChunkedStream(
                                 ctx = appCtx,
@@ -692,6 +733,7 @@ object LocalSyncManager {
                                 takenAtMs = entry.dateTakenMs,
                                 sizeBytes = entry.sizeBytes,
                                 libraryIds = targetLibIds,
+                                dhash = fileDhash,
                                 onBytesWritten = onBytes,
                                 isCancelled = { cancelRequested.get() },
                             )
@@ -711,6 +753,7 @@ object LocalSyncManager {
                                 takenAtMs = entry.dateTakenMs,
                                 sizeBytes = entry.sizeBytes,
                                 libraryIds = targetLibIds,
+                                dhash = fileDhash,
                                 onBytesWritten = onBytes,
                                 isCancelled = { cancelRequested.get() },
                             )

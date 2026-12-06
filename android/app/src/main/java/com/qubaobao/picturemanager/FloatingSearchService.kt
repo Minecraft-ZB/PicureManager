@@ -2653,6 +2653,16 @@ class FloatingSearchService : Service() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        val starBtn = Button(this).apply {
+            text = "☆"
+            textSize = 13.5f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(9), 0, dp(9), 0)
+            minWidth = 0
+            minimumWidth = 0
+            background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 8)
+        }
         val deleteBtn = Button(this).apply {
             text = "🗑 删除"
             textSize = 12.5f
@@ -2676,6 +2686,7 @@ class FloatingSearchService : Service() {
             setOnClickListener { closePreviewModal() }
         }
         headerRow.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        headerRow.addView(starBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { rightMargin = dp(6) })
         headerRow.addView(deleteBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)).apply { rightMargin = dp(6) })
         headerRow.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)))
         card.addView(headerRow)
@@ -2794,10 +2805,24 @@ class FloatingSearchService : Service() {
             }
         }
 
+        fun bindStarBtn(starred: Boolean) {
+            if (starred) {
+                starBtn.text = "⭐"
+                starBtn.setTextColor(Color.parseColor("#FDE68A"))
+                starBtn.background = clickableBg(Color.parseColor("#78350F"), Color.parseColor("#92400E"), Color.parseColor("#F59E0B"), 8)
+            } else {
+                starBtn.text = "☆"
+                starBtn.setTextColor(Color.parseColor("#CBD5E1"))
+                starBtn.background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#475569"), 8)
+            }
+        }
+
         fun bindMeta() {
             if (idx !in previewItems.indices) return
             val item = previewItems[idx]
             delConfirmUntilMs = 0L
+            starBtn.visibility = if (item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
+            bindStarBtn(item.starred)
             deleteBtn.visibility = if (item.canDelete && item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
             deleteBtn.text = "🗑 删除"
             deleteBtn.background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), Color.parseColor("#F87171"), 8)
@@ -2833,6 +2858,49 @@ class FloatingSearchService : Service() {
             prevBtn.alpha = if (idx > 0) 1f else 0.45f
             nextBtn.alpha = if (idx < previewItems.size - 1) 1f else 0.45f
             prefetchNeighbors(idx)
+        }
+
+        starBtn.setOnClickListener {
+            if (idx !in previewItems.indices) return@setOnClickListener
+            val item = previewItems[idx]
+            if (item.libraryId.isBlank()) return@setOnClickListener
+            UiKit.hapticTick(starBtn)
+            val nextStar = !item.starred
+            val updatedItem = item.copy(starred = nextStar)
+            previewItems[idx] = updatedItem
+            currentItems = currentItems.map {
+                if (it.id == item.id && it.libraryId == item.libraryId) it.copy(starred = nextStar) else it
+            }
+            bindStarBtn(nextStar)
+            adapter?.notifyDataSetChanged()
+
+            val url = Prefs.getServerUrl(this)
+            val tok = Prefs.getApiToken(this)
+            netPool.execute {
+                val (ok, err) = try {
+                    ApiClient.setItemStarred(url, tok, item.libraryId, item.id, nextStar)
+                } catch (e: Exception) {
+                    Pair(false, e.message ?: "网络异常")
+                }
+                mainHandler.post {
+                    if (ok) {
+                        Toast.makeText(
+                            this,
+                            if (nextStar) "⭐ 已收藏置顶" else "已取消收藏",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        val revertIdx = previewItems.indexOfFirst { it.id == item.id && it.libraryId == item.libraryId }
+                        if (revertIdx >= 0) previewItems[revertIdx] = previewItems[revertIdx].copy(starred = item.starred)
+                        currentItems = currentItems.map {
+                            if (it.id == item.id && it.libraryId == item.libraryId) it.copy(starred = item.starred) else it
+                        }
+                        if (previewContainer === overlay && idx == revertIdx) bindStarBtn(item.starred)
+                        adapter?.notifyDataSetChanged()
+                        Toast.makeText(this, err.ifBlank { "收藏失败" }, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
         }
 
         deleteBtn.setOnClickListener {
@@ -3015,6 +3083,9 @@ class FloatingSearchService : Service() {
             } else {
                 false
             }
+            if (ok && item.libraryId.isNotBlank()) {
+                ApiClient.recordItemsSent(url, tok, listOf(item.libraryId to item.id))
+            }
             mainHandler.post {
                 if (ok && file != null) {
                     if (item.mediaKind != "video") {
@@ -3043,6 +3114,9 @@ class FloatingSearchService : Service() {
         Toast.makeText(this, pullMsg, Toast.LENGTH_SHORT).show()
         netPool.execute {
             val file = ApiClient.ensureDiskFile(this, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
+            if (file != null && item.libraryId.isNotBlank()) {
+                ApiClient.recordItemsSent(url, tok, listOf(item.libraryId to item.id))
+            }
             mainHandler.post {
                 if (file != null) {
                     prepareContactPasteHelperIfKnown()
@@ -3069,6 +3143,11 @@ class FloatingSearchService : Service() {
                 if (f != null) pairs.add(Pair(item, f))
             }
             val savedCount = WeChatSender.saveBatchToLatestGallery(this, pairs)
+            if (savedCount > 0) {
+                ApiClient.recordItemsSent(url, tok, pairs.mapNotNull { (it, _) ->
+                    if (it.libraryId.isNotBlank()) it.libraryId to it.id else null
+                })
+            }
             mainHandler.post {
                 if (savedCount > 0) {
                     scheduleTempGalleryCleanup()
@@ -3099,12 +3178,17 @@ class FloatingSearchService : Service() {
         netPool.execute {
             val files = mutableListOf<File>()
             val mimes = mutableListOf<String>()
+            val sentPairs = mutableListOf<Pair<String, String>>()
             for (item in picks) {
                 val f = ApiClient.ensureDiskFile(this, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
                 if (f != null) {
                     files.add(f)
                     mimes.add(item.mime)
+                    if (item.libraryId.isNotBlank()) sentPairs.add(item.libraryId to item.id)
                 }
+            }
+            if (sentPairs.isNotEmpty()) {
+                ApiClient.recordItemsSent(url, tok, sentPairs)
             }
             mainHandler.post {
                 if (files.isNotEmpty()) {
@@ -3339,6 +3423,7 @@ class FloatingSearchService : Service() {
             val img: ImageView,
             val title: TextView,
             val privBadge: TextView,
+            val starBadge: TextView,
             val mediaBadge: TextView,
             val checkBtn: TextView,
         ) : RecyclerView.ViewHolder(container)
@@ -3384,6 +3469,18 @@ class FloatingSearchService : Service() {
                 Gravity.TOP or Gravity.START
             ).apply { setMargins(dp(4), dp(4), 0, 0) })
 
+            val starBadge = TextView(parent.context).apply {
+                text = "⭐"
+                textSize = 9.5f
+                background = roundedBg(Color.parseColor("#B30F172A"), Color.parseColor("#F59E0B"), 6)
+                setPadding(dp(4), dp(1), dp(4), dp(1))
+                visibility = View.GONE
+            }
+            box.addView(starBadge, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply { setMargins(0, 0, dp(4), dp(28)) })
+
             val mediaBadge = TextView(parent.context).apply {
                 textSize = 9.5f
                 setTextColor(Color.WHITE)
@@ -3405,7 +3502,7 @@ class FloatingSearchService : Service() {
                 dp(26), dp(26), Gravity.TOP or Gravity.END
             ).apply { setMargins(0, dp(3), dp(3), 0) })
 
-            return VH(box, img, title, privBadge, mediaBadge, checkBtn)
+            return VH(box, img, title, privBadge, starBadge, mediaBadge, checkBtn)
         }
 
         override fun getItemCount(): Int = currentItems.size
@@ -3414,6 +3511,7 @@ class FloatingSearchService : Service() {
             val item = currentItems[position]
             holder.title.text = item.displayTitle()
             holder.privBadge.visibility = if (item.isPrivate) View.VISIBLE else View.GONE
+            holder.starBadge.visibility = if (item.starred) View.VISIBLE else View.GONE
 
             when (item.mediaKind) {
                 "gif" -> {

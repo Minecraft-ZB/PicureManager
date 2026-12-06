@@ -47,7 +47,9 @@ data class PictureItem(
     val coldStatus: String = "hot_only",
     val starred: Boolean = false,
     val sendCount: Int = 0,
+    val lastSentAtMs: Long = 0L,
     val takenAtMs: Long = 0L,
+    val dhash: String = "",
     val userTags: List<String> = emptyList(),
     val blockedTags: List<String> = emptyList(),
     val aliases: List<String> = emptyList(),
@@ -895,6 +897,7 @@ object ApiClient {
         takenAtMs: Long,
         sizeBytes: Long,
         libraryIds: List<String> = emptyList(),
+        dhash: String = "",
         onBytesWritten: ((Long) -> Unit)? = null,
         isCancelled: (() -> Boolean)? = null,
     ): UploadResult {
@@ -908,6 +911,7 @@ object ApiClient {
         conn.setRequestProperty("Content-Type", mimeType.ifBlank { "application/octet-stream" })
         conn.setRequestProperty("X-Mime-Type", mimeType.ifBlank { "application/octet-stream" })
         conn.setRequestProperty("X-File-Sha256", sha256)
+        if (dhash.length == 16) conn.setRequestProperty("X-File-Dhash", dhash)
         conn.setRequestProperty("X-Folder", URLEncoder.encode(folder, "UTF-8").replace("+", "%20"))
         conn.setRequestProperty("X-Filename", URLEncoder.encode(filename, "UTF-8").replace("+", "%20"))
         if (width > 0) conn.setRequestProperty("X-Width", width.toString())
@@ -992,6 +996,7 @@ object ApiClient {
         takenAtMs: Long,
         sizeBytes: Long,
         libraryIds: List<String> = emptyList(),
+        dhash: String = "",
         onBytesWritten: ((Long) -> Unit)? = null,
         isCancelled: (() -> Boolean)? = null,
     ): UploadResult {
@@ -1009,6 +1014,7 @@ object ApiClient {
             .put("height", height)
             .put("duration_ms", durationMs)
             .put("taken_at_ms", takenAtMs)
+        if (dhash.length == 16) initPayload.put("dhash", dhash)
 
         val (initCode, initJ) = postJson("$serverUrl/api/sync/chunk/init", token, initPayload)
         if (initCode !in 200..299 || !initJ.optBoolean("ok", false)) {
@@ -1253,6 +1259,8 @@ object ApiClient {
         mode: String = "query",
         folders: Collection<String> = emptyList(),
         libraryId: String = "",
+        sort: String = "",
+        filter: String = "",
     ): SearchResponse {
         val qEnc = URLEncoder.encode(query, "UTF-8")
         val folderParam = if (folders.isNotEmpty()) {
@@ -1265,7 +1273,9 @@ object ApiClient {
         } else {
             ""
         }
-        val url = "$serverUrl/api/search?q=$qEnc&scope=$scope&mode=$mode&limit=$limit&offset=$offset$folderParam$libParam"
+        val sortParam = if (sort.isNotBlank()) "&sort=${URLEncoder.encode(sort, "UTF-8")}" else ""
+        val filterParam = if (filter.isNotBlank() && filter != "all") "&filter=${URLEncoder.encode(filter, "UTF-8")}" else ""
+        val url = "$serverUrl/api/search?q=$qEnc&scope=$scope&mode=$mode&limit=$limit&offset=$offset$folderParam$libParam$sortParam$filterParam"
         val conn = openAuthed(url, token)
         try {
             val code = conn.responseCode
@@ -1335,7 +1345,9 @@ object ApiClient {
                             coldStatus = o.optString("cold_status", "hot_only"),
                             starred = o.optBoolean("starred", false),
                             sendCount = o.optInt("send_count", 0),
+                            lastSentAtMs = o.optLong("last_sent_at_ms", 0L),
                             takenAtMs = o.optLong("taken_at_ms", 0L),
+                            dhash = o.optString("dhash", ""),
                             userTags = jsonArrayToStringList(o.optJSONArray("user_tags")),
                             blockedTags = jsonArrayToStringList(o.optJSONArray("blocked_tags")),
                             aliases = jsonArrayToStringList(o.optJSONArray("aliases")),
@@ -1359,6 +1371,48 @@ object ApiClient {
         } finally {
             conn.disconnect()
         }
+    }
+
+    // ==================== V3 Stage 3: Star, Silent Send Stats & Reset (S4/S5) ====================
+
+    fun setItemStarred(serverUrl: String, token: String, libraryId: String, itemId: String, starred: Boolean): Pair<Boolean, String> {
+        val payload = JSONObject()
+            .put("library_id", libraryId)
+            .put("id", itemId)
+            .put("starred", starred)
+        val (code, j) = postJson("$serverUrl/api/items/star", token, payload)
+        return if (code in 200..299 && j.optBoolean("ok", false)) {
+            Pair(true, "")
+        } else {
+            Pair(false, j.optString("error").ifBlank { "操作失败（HTTP $code）" })
+        }
+    }
+
+    fun recordItemsSent(serverUrl: String, token: String, items: List<Pair<String, String>>) {
+        if (serverUrl.isBlank() || token.isBlank() || items.isEmpty()) return
+        try {
+            val arr = JSONArray()
+            for ((libId, itemId) in items) {
+                if (libId.isNotBlank() && itemId.isNotBlank()) {
+                    arr.put(JSONObject().put("library_id", libId).put("id", itemId))
+                }
+            }
+            if (arr.length() == 0) return
+            postJson("$serverUrl/api/items/record-send", token, JSONObject().put("items", arr))
+        } catch (_: Exception) {
+            // Best-effort silent telemetry; never disrupts WeChat sending!
+        }
+    }
+
+    fun resetSendStats(serverUrl: String, token: String, libraryId: String = "", itemId: String = ""): Int {
+        val payload = JSONObject()
+        if (libraryId.isNotBlank()) payload.put("library_id", libraryId)
+        if (itemId.isNotBlank()) payload.put("id", itemId)
+        val (code, j) = postJson("$serverUrl/api/items/reset-stats", token, payload)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "重置失败（HTTP $code）" })
+        }
+        return j.optInt("reset_count", 0)
     }
 
     fun getCachedBitmap(cacheKey: String): Bitmap? = memCache.get(cacheKey)
