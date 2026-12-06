@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { StorageDb } from './storage_db.mjs';
 
 const __storeDir = path.dirname(fileURLToPath(import.meta.url));
 const fuzzyMod = await import(
@@ -18,10 +19,27 @@ const SAFE_TRASH_ID_RE = /^tr_[0-9a-f]{12,24}$/;
 
 export const LIB_LEGACY_SAMPLES = 'lib_legacy_samples';
 export const LIB_LEGACY_PRIVATE = 'lib_legacy_private';
-export const DEFAULT_OWNER_QUOTA_BYTES = 22 * 1024 * 1024 * 1024; // 22 GB
-export const DEFAULT_USER_QUOTA_BYTES = 3 * 1024 * 1024 * 1024; // 3 GB
+export const DEFAULT_OWNER_QUOTA_BYTES = Number(process.env.PM_OWNER_QUOTA_BYTES || 0) || (10 * 1024 * 1024 * 1024 * 1024); // 10 TiB (backed by 20 TiB Google Drive cold archive)
+export const DEFAULT_USER_QUOTA_BYTES = Number(process.env.PM_USER_QUOTA_BYTES || 0) || (200 * 1024 * 1024 * 1024); // 200 GiB
+export const DEFAULT_HOT_CACHE_MAX_BYTES = Number(process.env.PM_HOT_CACHE_MAX_BYTES || 0) || (15 * 1024 * 1024 * 1024); // 15 GiB Guangzhou hot LRU ceiling
+export const DEFAULT_HOT_CACHE_LOW_BYTES = Number(process.env.PM_HOT_CACHE_LOW_BYTES || 0) || (12 * 1024 * 1024 * 1024); // 12 GiB prune target
 export const TRASH_RETENTION_DAYS = 30;
 export const DEFAULT_TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+
+function sha256FileSync(filePath) {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(256 * 1024);
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, buf.length, null)) > 0) {
+      hash.update(buf.subarray(0, bytesRead));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
 
 export const EXT_MIME_MAP = {
   jpg: 'image/jpeg',
@@ -258,14 +276,23 @@ export class UsersStore {
         : 10 * 60 * 1000;
     this.videoThumbGraceMs = Number(opts.videoThumbGraceMs ?? 15 * 1000);
 
+    this.hotCacheMaxBytes = Number(opts.hotCacheMaxBytes || 0) > 0
+      ? Number(opts.hotCacheMaxBytes)
+      : DEFAULT_HOT_CACHE_MAX_BYTES;
+    this.hotCacheLowBytes = Number(opts.hotCacheLowBytes || 0) > 0
+      ? Number(opts.hotCacheLowBytes)
+      : DEFAULT_HOT_CACHE_LOW_BYTES;
+
     this.usersData = { users: {} };
     this.sessionsData = { sessions: {} };
     this.invitesData = { require_invite: true, invites: {} };
     this.librariesData = { libraries: {} };
     this.legacyDeletedSet = new Set();
     this.trashData = { version: 1, items: [] };
-    // Map<libId, { mtimeMs, items }>
+    // Map<libId, { version, items }>
     this.libCatalogCache = new Map();
+    this.libVersionCounter = new Map();
+    this.db = new StorageDb(this.usersRoot);
 
     this.init();
   }
@@ -320,7 +347,13 @@ export class UsersStore {
       this.librariesData.libraries = {};
     }
     this.ensureDefaultLibraries();
+    this.migrateAllCatalogJsonsToSqlite();
+    this.db.purgeStaleUploadSessions();
     this.purgeExpiredTrash();
+  }
+
+  close() {
+    this.db?.close();
   }
 
   ensureDefaultLibraries() {
@@ -554,11 +587,8 @@ export class UsersStore {
     }
     const base = path.join(this.libsDir, libId);
     fs.mkdirSync(path.join(base, 'thumbs'), { recursive: true });
+    fs.mkdirSync(path.join(base, 'previews'), { recursive: true });
     fs.mkdirSync(path.join(base, 'originals'), { recursive: true });
-    const catPath = path.join(base, 'catalog.json');
-    if (!fs.existsSync(catPath)) {
-      atomicWriteJson(catPath, { version: 3, library_id: libId, items: [] });
-    }
     return base;
   }
 
@@ -572,29 +602,292 @@ export class UsersStore {
     return root ? path.join(root, 'catalog.json') : null;
   }
 
+  /**
+   * Zero-loss automatic migration: ingests any V2 `libs/<libId>/catalog.json` into SQLite
+   * and registers any local `originals/<id>.<ext>` into global CAS `blobs/`.
+   * Keeps original file as `catalog.json.v2bak` for safety and also transparently picks up
+   * any test fixture dropping a `catalog.json` at runtime.
+   */
+  ingestCatalogJsonIfPresent(libId) {
+    const catPath = this.getCustomLibCatalogPath(libId);
+    if (!catPath || !fs.existsSync(catPath)) return false;
+    const root = this.getCustomLibMediaRoot(libId);
+    try {
+      const raw = readJsonSafe(catPath, { items: [] });
+      const items = Array.isArray(raw.items) ? raw.items : [];
+      const baseNow = Date.now();
+      for (let i = 0; i < items.length; i++) {
+        const row = { ...items[i] };
+        const ext = row.ext || 'jpg';
+        const origFile = root ? path.join(root, 'originals', `${row.id}.${ext}`) : '';
+        if (origFile && fs.existsSync(origFile) && fs.statSync(origFile).isFile()) {
+          const sha = row.sha256 && /^[0-9a-f]{64}$/.test(String(row.sha256).toLowerCase())
+            ? String(row.sha256).toLowerCase()
+            : sha256FileSync(origFile);
+          row.sha256 = sha;
+          const sz = fs.statSync(origFile).size;
+          if (!row.size_bytes) row.size_bytes = sz;
+          const blobPath = this.db.getBlobFilePath(sha, ext);
+          if (blobPath) {
+            this.linkOrCopySafe(origFile, blobPath);
+            this.db.upsertBlob({
+              sha256: sha,
+              ext,
+              mime: row.mime || EXT_MIME_MAP[ext] || 'image/jpeg',
+              media_kind: row.media_kind || (ext === 'gif' ? 'gif' : VIDEO_EXTS.has(ext) ? 'video' : 'image'),
+              size_bytes: sz,
+              hot_present: 1,
+              hot_path: blobPath,
+            });
+          }
+        }
+        // Preserve catalog.json ordering (index 0 = newest) if uploaded_at_ms missing
+        if (!row.uploaded_at_ms) {
+          const parsed = Date.parse(row.uploaded_at || '');
+          row.uploaded_at_ms = Number.isFinite(parsed) && parsed > 0 ? parsed : (baseNow - i);
+        }
+        // Check hot thumb / preview presence
+        if (root && fs.existsSync(path.join(root, 'thumbs', `${row.id}.jpg`))) {
+          row.has_thumb = true;
+          if (row.sha256) {
+            const ht = this.db.getHotThumbPath(row.sha256);
+            if (ht) this.linkOrCopySafe(path.join(root, 'thumbs', `${row.id}.jpg`), ht);
+          }
+        }
+        if (root && fs.existsSync(path.join(root, 'previews', `${row.id}.jpg`))) {
+          row.has_preview = true;
+          if (row.sha256) {
+            const hp = this.db.getHotPreviewPath(row.sha256);
+            if (hp) this.linkOrCopySafe(path.join(root, 'previews', `${row.id}.jpg`), hp);
+          }
+        }
+        this.db.upsertLibraryItem(libId, row);
+      }
+      const bakPath = `${catPath}.v2bak`;
+      try {
+        if (fs.existsSync(bakPath)) fs.unlinkSync(bakPath);
+        fs.renameSync(catPath, bakPath);
+      } catch {}
+      this.invalidateLibraryCatalog(libId);
+      return true;
+    } catch (err) {
+      console.warn(`[users_store] catalog migration warning (${libId}):`, err.message);
+      return false;
+    }
+  }
+
+  migrateAllCatalogJsonsToSqlite() {
+    for (const libId of Object.keys(this.librariesData.libraries || {})) {
+      this.ingestCatalogJsonIfPresent(libId);
+    }
+    if (fs.existsSync(this.libsDir)) {
+      for (const name of fs.readdirSync(this.libsDir)) {
+        if (SAFE_LIB_ID_RE.test(name)) {
+          this.ingestCatalogJsonIfPresent(name);
+        }
+      }
+    }
+  }
+
+  /**
+   * Ingests a temp uploaded file into global CAS `blobs/<p2>/<sha256>.<ext>`
+   * and attaches 0-extra-byte hardlinks into target libraries' `originals/` dirs.
+   */
+  ingestFileIntoCas(tmpPath, { sha256, ext, mime, mediaKind, sizeBytes, dhash = '' }) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    const blobPath = this.db.getBlobFilePath(cleanSha, ext);
+    if (!blobPath) throw new Error('Invalid sha256 for CAS blob');
+    fs.mkdirSync(path.dirname(blobPath), { recursive: true });
+    if (fs.existsSync(blobPath)) {
+      try { if (tmpPath && tmpPath !== blobPath && fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+    } else if (tmpPath && fs.existsSync(tmpPath)) {
+      this.moveFileSafe(tmpPath, blobPath);
+    }
+    const blob = this.db.upsertBlob({
+      sha256: cleanSha,
+      ext,
+      mime,
+      media_kind: mediaKind,
+      size_bytes: sizeBytes,
+      dhash,
+      hot_present: 1,
+      hot_path: blobPath,
+    });
+    return { blobPath, blob };
+  }
+
+  linkBlobToLibrary(libId, assetId, ext, blobPath) {
+    if (!blobPath || !fs.existsSync(blobPath)) return '';
+    const libDir = this.ensureCustomLibDirs(libId);
+    const dst = path.join(libDir, 'originals', `${assetId}.${ext}`);
+    this.linkOrCopySafe(blobPath, dst);
+    return dst;
+  }
+
+  resolveOriginalAsset(libId, itemId) {
+    const row = this.db.getLibraryItem(libId, itemId);
+    const root = this.getCustomLibMediaRoot(libId);
+    if (row && row.sha256) {
+      const blob = this.db.getBlob(row.sha256);
+      if (blob) {
+        const bp = blob.hot_path || this.db.getBlobFilePath(blob.sha256, blob.ext);
+        if (blob.hot_present && bp && fs.existsSync(bp)) {
+          this.db.touchBlobAccess(blob.sha256);
+          return { status: 'hot', filePath: bp, rootDir: this.db.blobsDir, blob, row };
+        }
+        if (blob.cold_status === 'archived' && blob.cold_key) {
+          return { status: 'cold', filePath: '', rootDir: this.db.blobsDir, blob, row };
+        }
+      }
+    }
+    if (row && root) {
+      const ext = row.ext || 'jpg';
+      const legPath = path.join(root, 'originals', `${row.id}.${ext}`);
+      if (fs.existsSync(legPath)) {
+        return { status: 'hot', filePath: legPath, rootDir: root, blob: null, row };
+      }
+    }
+    return { status: 'missing', filePath: '', rootDir: root || this.db.blobsDir, blob: null, row };
+  }
+
+  resolveThumbFile(libId, itemId) {
+    const row = this.db.getLibraryItem(libId, itemId);
+    if (row?.sha256) {
+      const ht = this.db.getHotThumbPath(row.sha256);
+      if (ht && fs.existsSync(ht)) return { filePath: ht, rootDir: this.db.hotThumbsDir, row };
+    }
+    const root = this.getCustomLibMediaRoot(libId);
+    if (root) {
+      const p = path.join(root, 'thumbs', `${String(itemId).toLowerCase()}.jpg`);
+      if (fs.existsSync(p)) return { filePath: p, rootDir: root, row };
+    }
+    return null;
+  }
+
+  resolvePreviewFile(libId, itemId) {
+    const row = this.db.getLibraryItem(libId, itemId);
+    if (row?.sha256) {
+      const hp = this.db.getHotPreviewPath(row.sha256);
+      if (hp && fs.existsSync(hp)) return { filePath: hp, rootDir: this.db.hotPreviewsDir, row };
+    }
+    const root = this.getCustomLibMediaRoot(libId);
+    if (root) {
+      const p = path.join(root, 'previews', `${String(itemId).toLowerCase()}.jpg`);
+      if (fs.existsSync(p)) return { filePath: p, rootDir: root, row };
+    }
+    return null;
+  }
+
+  countTotalBlobReferences(sha256) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanSha)) return 0;
+    let refs = this.db.countActiveLibraryRefsForSha(cleanSha);
+    for (const t of this.trashData.items) {
+      if (!t.is_legacy && String(t.cas_sha256 || t.item?.sha256 || '').toLowerCase() === cleanSha) {
+        refs++;
+      }
+    }
+    return refs;
+  }
+
+  cleanupBlobIfUnreferenced(sha256) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(cleanSha)) return { cleaned: false };
+    if (this.countTotalBlobReferences(cleanSha) > 0) return { cleaned: false };
+    return { cleaned: true, ...this.db.markBlobDeletePendingOrRemove(cleanSha) };
+  }
+
+  /**
+   * LRU hot-original cache pruner (Guangzhou SSD protection).
+   * Strictly evicts ONLY blobs already SHA-256 verified archived in Google Drive (`cold_status='archived'`).
+   * Protects starred items, recent uploads (<7d), and recently sent items (<7d) unless `emergency=true`.
+   */
+  pruneHotCache({ maxBytes = this.hotCacheMaxBytes, targetBytes = this.hotCacheLowBytes, freeBytesNeeded = 0, emergency = false, nowMs = Date.now() } = {}) {
+    const statsBefore = this.db.getHotCacheStats();
+    let curHot = statsBefore.hot_bytes;
+    const needFree = Number(freeBytesNeeded || 0);
+    if (!emergency && needFree <= 0 && curHot <= maxBytes) {
+      return { evicted: 0, freed_bytes: 0, hot_bytes_before: curHot, hot_bytes_after: curHot };
+    }
+
+    const candidates = this.db.listEvictableBlobs({ emergency, nowMs });
+    let evicted = 0;
+    let freedBytes = 0;
+    const touchedLibs = new Set();
+
+    for (const b of candidates) {
+      if (needFree > 0) {
+        if (freedBytes >= needFree && curHot <= maxBytes) break;
+      } else if (curHot <= targetBytes) {
+        break;
+      }
+
+      // Unlink master CAS file AND all per-library hardlinks so OS immediately reclaims disk blocks!
+      const refRows = this.db.db.prepare('SELECT library_id, id, ext FROM library_items WHERE sha256 = ?').all(b.sha256);
+      for (const r of refRows) {
+        const root = this.getCustomLibMediaRoot(r.library_id);
+        if (root) {
+          const p = path.join(root, 'originals', `${r.id}.${r.ext || b.ext}`);
+          if (fs.existsSync(p)) {
+            try { fs.unlinkSync(p); } catch {}
+          }
+        }
+        touchedLibs.add(r.library_id);
+      }
+      const masterPath = b.hot_path || this.db.getBlobFilePath(b.sha256, b.ext);
+      if (masterPath && fs.existsSync(masterPath)) {
+        try { fs.unlinkSync(masterPath); } catch {}
+      }
+      this.db.markBlobHotState(b.sha256, false, '', nowMs);
+      const sz = Number(b.size_bytes || 0);
+      curHot = Math.max(0, curHot - sz);
+      freedBytes += sz;
+      evicted++;
+    }
+
+    for (const lid of touchedLibs) this.invalidateLibraryCatalog(lid);
+    return {
+      evicted,
+      freed_bytes: freedBytes,
+      hot_bytes_before: statsBefore.hot_bytes,
+      hot_bytes_after: this.db.getHotCacheStats().hot_bytes,
+    };
+  }
+
   getCustomLibItems(libId, forceReload = false) {
     const lib = this.getLibrary(libId);
     if (!lib) return [];
-    const catPath = this.getCustomLibCatalogPath(libId);
-    if (!catPath || !fs.existsSync(catPath)) {
-      this.libCatalogCache.set(libId, { mtimeMs: 0, items: [] });
-      return [];
-    }
-    const mtimeMs = fs.statSync(catPath).mtimeMs;
+    this.ingestCatalogJsonIfPresent(libId);
+    const ver = this.libVersionCounter.get(libId) || 0;
     const cached = this.libCatalogCache.get(libId);
-    if (!forceReload && cached && cached.mtimeMs === mtimeMs) {
+    if (!forceReload && cached && cached.version === ver) {
       return cached.items;
     }
-    const raw = readJsonSafe(catPath, { items: [] });
+    const rows = this.db.listLibraryItems(libId);
     const defaultScope = lib.kind === 'legacy_private' ? 'private_family' : 'sample';
-    const items = (raw.items || []).map((row) =>
-      indexCatalogRow({ scope: defaultScope, ...row, media_origin: 'lib' }, lib.owner_id, lib.id, lib.name)
-    );
-    this.libCatalogCache.set(libId, { mtimeMs, items });
+    const items = rows.map((row) => {
+      let hotPresent = true;
+      let coldStatus = 'pending';
+      if (row.sha256) {
+        const b = this.db.getBlob(row.sha256);
+        if (b) {
+          hotPresent = Boolean(b.hot_present);
+          coldStatus = b.cold_status || 'pending';
+        }
+      }
+      return indexCatalogRow(
+        { scope: defaultScope, ...row, hot_present: hotPresent, cold_status: coldStatus, media_origin: 'lib' },
+        lib.owner_id,
+        lib.id,
+        lib.name
+      );
+    });
+    this.libCatalogCache.set(libId, { version: ver, items });
     return items;
   }
 
   invalidateLibraryCatalog(libId) {
+    this.libVersionCounter.set(libId, (this.libVersionCounter.get(libId) || 0) + 1);
     this.libCatalogCache.delete(libId);
   }
 
@@ -869,6 +1162,7 @@ export class UsersStore {
       return { ok: false, status: 400, error: '系统历史只读库不支持物理删除，请直接取消勾选「使用」即可隐藏' };
     }
 
+    const removedItems = this.db.deleteAllLibraryItems(libId);
     const root = this.getCustomLibMediaRoot(libId);
     if (root && fs.existsSync(root)) {
       fs.rmSync(root, { recursive: true, force: true });
@@ -876,6 +1170,10 @@ export class UsersStore {
     this.invalidateLibraryCatalog(libId);
     delete this.librariesData.libraries[libId];
     this.saveLibraries();
+
+    for (const it of removedItems) {
+      if (it.sha256) this.cleanupBlobIfUnreferenced(it.sha256);
+    }
 
     for (const u of Object.values(this.usersData.users)) {
       if (u.enabled_libraries) delete u.enabled_libraries[libId];
@@ -966,59 +1264,84 @@ export class UsersStore {
     const expiresAtMs = nowMs + this.trashRetentionMs;
     const expiresAtIso = new Date(expiresAtMs).toISOString();
 
-    // First check if this item lives in this library's writable disk catalog (works uniformly for ALL libraries!)
-    const catPath = this.getCustomLibCatalogPath(libId);
+    // First check if this item lives in SQLite for this library (works uniformly for ALL libraries!)
+    this.ingestCatalogJsonIfPresent(libId);
+    const removed = this.db.deleteLibraryItem(libId, cleanItemId);
     const root = this.getCustomLibMediaRoot(libId);
-    if (catPath && root && fs.existsSync(catPath)) {
-      const doc = readJsonSafe(catPath, { version: 3, library_id: libId, items: [] });
-      const idx = (doc.items || []).findIndex((it) => String(it.id).toLowerCase() === cleanItemId);
-      if (idx >= 0) {
-        const [removed] = doc.items.splice(idx, 1);
-        atomicWriteJson(catPath, doc);
-        this.invalidateLibraryCatalog(libId);
+    if (removed) {
+      this.invalidateLibraryCatalog(libId);
 
-        const trashId = this.generateTrashId();
-        const trashItemDir = path.join(this.trashFilesDir, trashId);
-        fs.mkdirSync(trashItemDir, { recursive: true });
+      const trashId = this.generateTrashId();
+      const trashItemDir = path.join(this.trashFilesDir, trashId);
+      fs.mkdirSync(trashItemDir, { recursive: true });
 
-        const ext = removed.ext || 'jpg';
-        const origSrc = path.join(root, 'originals', `${removed.id}.${ext}`);
-        const thumbSrc = path.join(root, 'thumbs', `${removed.id}.jpg`);
-        const origFilename = `orig.${ext}`;
-        const thumbFilename = 'thumb.jpg';
-        const hasMovedOrig = this.moveFileSafe(origSrc, path.join(trashItemDir, origFilename));
-        const hasMovedThumb = this.moveFileSafe(thumbSrc, path.join(trashItemDir, thumbFilename));
+      const ext = removed.ext || 'jpg';
+      const casSha = removed.sha256 && /^[0-9a-f]{64}$/.test(removed.sha256) ? removed.sha256 : '';
+      const hasCasBlob = Boolean(casSha && this.db.getBlob(casSha));
+      const origSrc = root ? path.join(root, 'originals', `${removed.id}.${ext}`) : '';
+      const thumbSrc = root ? path.join(root, 'thumbs', `${removed.id}.jpg`) : '';
+      const previewSrc = root ? path.join(root, 'previews', `${removed.id}.jpg`) : '';
 
-        this.trashData.items.unshift({
-          trash_id: trashId,
-          item_id: removed.id,
-          library_id: lib.id,
-          library_name: lib.name,
-          library_owner_id: lib.owner_id,
-          deleted_by: auth.userId,
-          is_legacy: false,
-          legacy_scope: '',
-          deleted_at: deletedAtIso,
-          expires_at: expiresAtIso,
-          expires_at_ms: expiresAtMs,
-          orig_filename: hasMovedOrig ? origFilename : '',
-          thumb_filename: hasMovedThumb ? thumbFilename : '',
-          item: removed,
-        });
-        this.saveTrash();
+      const origFilename = `orig.${ext}`;
+      const thumbFilename = 'thumb.jpg';
+      const previewFilename = 'preview.jpg';
 
-        this.recomputeUserUsedBytes(lib.owner_id);
-        this.saveUsers();
-        return {
-          ok: true,
-          status: 200,
-          mode: 'moved_to_trash',
-          trash_id: trashId,
-          retention_days: TRASH_RETENTION_DAYS,
-          expires_at: expiresAtIso,
-          size_bytes: Number(removed.size_bytes || 0),
-        };
+      let hasMovedOrig = false;
+      if (hasCasBlob) {
+        // CAS blob remains deduplicated in blobs/; just unlink this library's hardlink!
+        if (origSrc && fs.existsSync(origSrc)) {
+          try { fs.unlinkSync(origSrc); } catch {}
+        }
+      } else if (origSrc && fs.existsSync(origSrc)) {
+        hasMovedOrig = this.moveFileSafe(origSrc, path.join(trashItemDir, origFilename));
       }
+
+      let hasMovedThumb = false;
+      if (thumbSrc && fs.existsSync(thumbSrc)) {
+        hasMovedThumb = this.moveFileSafe(thumbSrc, path.join(trashItemDir, thumbFilename));
+      } else if (casSha) {
+        const ht = this.db.getHotThumbPath(casSha);
+        if (ht && fs.existsSync(ht)) {
+          hasMovedThumb = this.linkOrCopySafe(ht, path.join(trashItemDir, thumbFilename));
+        }
+      }
+
+      let hasMovedPreview = false;
+      if (previewSrc && fs.existsSync(previewSrc)) {
+        hasMovedPreview = this.moveFileSafe(previewSrc, path.join(trashItemDir, previewFilename));
+      }
+
+      this.trashData.items.unshift({
+        trash_id: trashId,
+        item_id: removed.id,
+        cas_sha256: casSha,
+        library_id: lib.id,
+        library_name: lib.name,
+        library_owner_id: lib.owner_id,
+        deleted_by: auth.userId,
+        is_legacy: false,
+        legacy_scope: '',
+        deleted_at: deletedAtIso,
+        expires_at: expiresAtIso,
+        expires_at_ms: expiresAtMs,
+        orig_filename: hasMovedOrig ? origFilename : '',
+        thumb_filename: hasMovedThumb ? thumbFilename : '',
+        preview_filename: hasMovedPreview ? previewFilename : '',
+        item: removed,
+      });
+      this.saveTrash();
+
+      this.recomputeUserUsedBytes(lib.owner_id);
+      this.saveUsers();
+      return {
+        ok: true,
+        status: 200,
+        mode: 'moved_to_trash',
+        trash_id: trashId,
+        retention_days: TRASH_RETENTION_DAYS,
+        expires_at: expiresAtIso,
+        size_bytes: Number(removed.size_bytes || 0),
+      };
     }
 
     // Fallback for legacy base catalog items (read-only source disk untouched, tracked via legacyDeletedSet + 30d trash)
@@ -1104,6 +1427,7 @@ export class UsersStore {
     const keep = [];
     let purgedCount = 0;
     const affectedOwners = new Set();
+    const expiredShas = [];
 
     for (const entry of this.trashData.items) {
       const exp = Number(entry.expires_at_ms || Date.parse(entry.expires_at || '') || 0);
@@ -1113,9 +1437,10 @@ export class UsersStore {
           if (dir && fs.existsSync(dir)) {
             try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
           }
+          const sha = entry.cas_sha256 || entry.item?.sha256 || '';
+          if (sha) expiredShas.push(sha);
           if (entry.library_owner_id) affectedOwners.add(entry.library_owner_id);
         }
-        // For legacy items, keeping item_id in legacyDeletedSet permanently hides it while source disk stays untouched.
         purgedCount++;
       } else {
         keep.push(entry);
@@ -1125,6 +1450,9 @@ export class UsersStore {
     if (purgedCount > 0) {
       this.trashData.items = keep;
       this.saveTrash();
+      for (const sha of expiredShas) {
+        this.cleanupBlobIfUnreferenced(sha);
+      }
       for (const ownerId of affectedOwners) {
         this.recomputeUserUsedBytes(ownerId);
       }
@@ -1220,7 +1548,15 @@ export class UsersStore {
     const trashDir = this.getTrashItemDir(entry.trash_id);
     const row = { ...(entry.item || {}) };
     const ext = row.ext || 'jpg';
+    const casSha = String(entry.cas_sha256 || row.sha256 || '').toLowerCase();
 
+    if (casSha) {
+      const blob = this.db.getBlob(casSha);
+      const bp = blob?.hot_path || this.db.getBlobFilePath(casSha, ext);
+      if (blob?.hot_present && bp && fs.existsSync(bp)) {
+        this.linkBlobToLibrary(targetLib.id, row.id, ext, bp);
+      }
+    }
     if (trashDir && entry.orig_filename) {
       const srcOrig = path.join(trashDir, entry.orig_filename);
       const dstOrig = path.join(libDir, 'originals', `${row.id}.${ext}`);
@@ -1243,19 +1579,24 @@ export class UsersStore {
         }
       }
     }
+    if (trashDir && entry.preview_filename) {
+      const srcPrev = path.join(trashDir, entry.preview_filename);
+      const dstPrev = path.join(libDir, 'previews', `${row.id}.jpg`);
+      if (fs.existsSync(srcPrev)) {
+        if (!fs.existsSync(dstPrev)) {
+          this.moveFileSafe(srcPrev, dstPrev);
+        } else {
+          try { fs.unlinkSync(srcPrev); } catch {}
+        }
+      }
+    }
     if (trashDir && fs.existsSync(trashDir)) {
       try { fs.rmSync(trashDir, { recursive: true, force: true }); } catch {}
     }
 
-    const catPath = this.getCustomLibCatalogPath(targetLib.id);
-    const doc = readJsonSafe(catPath, { version: 3, library_id: targetLib.id, items: [] });
-    if (!Array.isArray(doc.items)) doc.items = [];
-    const existsAlready = doc.items.some(
-      (it) => it.id === row.id || (row.sha256 && it.sha256 === row.sha256)
-    );
+    const existsAlready = this.db.findLibraryItemByShaOrId(targetLib.id, row.sha256, row.id);
     if (!existsAlready) {
-      doc.items.unshift(row);
-      atomicWriteJson(catPath, doc);
+      this.db.upsertLibraryItem(targetLib.id, row);
       this.invalidateLibraryCatalog(targetLib.id);
     }
 
@@ -1288,8 +1629,12 @@ export class UsersStore {
       }
     }
     const freedBytes = Number(entry.item?.size_bytes || 0);
+    const casSha = entry.cas_sha256 || entry.item?.sha256 || '';
     this.trashData.items.splice(idx, 1);
     this.saveTrash();
+    if (!entry.is_legacy && casSha) {
+      this.cleanupBlobIfUnreferenced(casSha);
+    }
     if (entry.library_owner_id) {
       this.recomputeUserUsedBytes(entry.library_owner_id);
       this.saveUsers();
@@ -1303,6 +1648,7 @@ export class UsersStore {
     let freedBytes = 0;
     const keep = [];
     const affectedOwners = new Set();
+    const deletedShas = [];
 
     for (const entry of this.trashData.items) {
       if (this.canUserAccessTrashEntry(auth, entry)) {
@@ -1311,6 +1657,8 @@ export class UsersStore {
           if (trashDir && fs.existsSync(trashDir)) {
             try { fs.rmSync(trashDir, { recursive: true, force: true }); } catch {}
           }
+          const sha = entry.cas_sha256 || entry.item?.sha256 || '';
+          if (sha) deletedShas.push(sha);
           if (entry.library_owner_id) affectedOwners.add(entry.library_owner_id);
         }
         freedBytes += Number(entry.item?.size_bytes || 0);
@@ -1323,6 +1671,9 @@ export class UsersStore {
     if (purged > 0) {
       this.trashData.items = keep;
       this.saveTrash();
+      for (const sha of deletedShas) {
+        this.cleanupBlobIfUnreferenced(sha);
+      }
       for (const ownerId of affectedOwners) {
         this.recomputeUserUsedBytes(ownerId);
       }
@@ -1340,16 +1691,29 @@ export class UsersStore {
   }
 
   getUserUsedBytes(userId) {
+    // CAS deduplicated quota accounting per owner: identical SHA-256 across libraries counts once!
+    const seenSha = new Set();
     let total = 0;
     for (const lib of Object.values(this.librariesData.libraries)) {
       if (lib.owner_id === userId) {
         const items = this.getCustomLibItems(lib.id);
-        for (const it of items) total += Number(it.size_bytes || 0);
+        for (const it of items) {
+          const sha = String(it.sha256 || '').toLowerCase();
+          if (sha) {
+            if (seenSha.has(sha)) continue;
+            seenSha.add(sha);
+          }
+          total += Number(it.size_bytes || 0);
+        }
       }
     }
-    // Include disk-backed trashed files still occupying SSD during 30-day retention
     for (const entry of this.trashData.items) {
       if (!entry.is_legacy && entry.library_owner_id === userId) {
+        const sha = String(entry.cas_sha256 || entry.item?.sha256 || '').toLowerCase();
+        if (sha) {
+          if (seenSha.has(sha)) continue;
+          seenSha.add(sha);
+        }
         total += Number(entry.item?.size_bytes || 0);
       }
     }
@@ -1444,24 +1808,29 @@ export class UsersStore {
         continue;
       }
 
-      // Resolve source file & metadata: check writable disk catalog first, then legacy catalog
+      // Resolve source file & metadata: check SQLite library_items first, then legacy base catalog
       let srcOrigPath = '';
       let srcThumbPath = '';
+      let srcPreviewPath = '';
       let srcRow = null;
       let isLegacyBase = false;
+      let isColdOnly = false;
 
-      const srcCatPath = this.getCustomLibCatalogPath(srcLibId);
+      this.ingestCatalogJsonIfPresent(srcLibId);
+      const found = this.db.getLibraryItem(srcLibId, itemId);
       const srcRoot = this.getCustomLibMediaRoot(srcLibId);
-      if (srcCatPath && srcRoot && fs.existsSync(srcCatPath)) {
-        const srcDoc = readJsonSafe(srcCatPath, { version: 3, library_id: srcLibId, items: [] });
-        const found = (srcDoc.items || []).find((it) => String(it.id).toLowerCase() === itemId);
-        if (found) {
-          srcRow = found;
-          const ext = found.ext || 'jpg';
-          srcOrigPath = path.join(srcRoot, 'originals', `${found.id}.${ext}`);
-          const tCandidate = path.join(srcRoot, 'thumbs', `${found.id}.jpg`);
-          if (fs.existsSync(tCandidate)) srcThumbPath = tCandidate;
+      if (found) {
+        srcRow = found;
+        const origRes = this.resolveOriginalAsset(srcLibId, found.id);
+        if (origRes.status === 'hot') {
+          srcOrigPath = origRes.filePath;
+        } else if (origRes.status === 'cold') {
+          isColdOnly = true; // Cold-archived CAS blob can STILL be copied/moved with 0 bytes downloaded!
         }
+        const thRes = this.resolveThumbFile(srcLibId, found.id);
+        if (thRes) srcThumbPath = thRes.filePath;
+        const pvRes = this.resolvePreviewFile(srcLibId, found.id);
+        if (pvRes) srcPreviewPath = pvRes.filePath;
       }
 
       if (!srcRow && (srcLib.kind === 'legacy_sample' || srcLib.kind === 'legacy_private') && typeof legacyLookup === 'function') {
@@ -1471,10 +1840,26 @@ export class UsersStore {
           srcOrigPath = leg.origPath;
           srcThumbPath = leg.thumbPath && fs.existsSync(leg.thumbPath) ? leg.thumbPath : '';
           const st = fs.statSync(srcOrigPath);
+          const legSha = sha256FileSync(srcOrigPath);
           const meta = leg.meta || {};
+          // Ingest copy into CAS blob cleanly (source read-only legacy file stays untouched!)
+          const casPath = this.db.getBlobFilePath(legSha, 'jpg');
+          if (casPath) {
+            this.linkOrCopySafe(srcOrigPath, casPath);
+            this.db.upsertBlob({
+              sha256: legSha,
+              ext: 'jpg',
+              mime: 'image/jpeg',
+              media_kind: 'image',
+              size_bytes: st.size,
+              hot_present: 1,
+              hot_path: casPath,
+            });
+            srcOrigPath = casPath;
+          }
           srcRow = {
             id: itemId,
-            sha256: '',
+            sha256: legSha,
             scope: meta.scope || (srcLib.kind === 'legacy_private' ? 'private_family' : 'sample'),
             pool: meta.pool || 'legacy_copy',
             folder: meta.folder || '未分类',
@@ -1497,12 +1882,13 @@ export class UsersStore {
             summary: meta.summary || '',
             aliases: Array.isArray(meta.aliases) ? meta.aliases : [],
             has_thumb: Boolean(srcThumbPath),
+            has_preview: false,
             tag_status: 'done',
           };
         }
       }
 
-      if (!srcRow || !srcOrigPath || !fs.existsSync(srcOrigPath)) {
+      if (!srcRow || (!isColdOnly && (!srcOrigPath || !fs.existsSync(srcOrigPath)))) {
         failed++;
         errors.push('源文件不存在或已被删除');
         continue;
@@ -1512,30 +1898,33 @@ export class UsersStore {
       for (const dstLib of destLibs) {
         const dstDir = this.ensureCustomLibDirs(dstLib.id);
         const ext = srcRow.ext || 'jpg';
-        const dstOrig = path.join(dstDir, 'originals', `${srcRow.id}.${ext}`);
-        this.linkOrCopySafe(srcOrigPath, dstOrig);
+        if (!isColdOnly && srcOrigPath && fs.existsSync(srcOrigPath)) {
+          this.linkBlobToLibrary(dstLib.id, srcRow.id, ext, srcOrigPath);
+        }
         let hasThumb = false;
         if (srcThumbPath && fs.existsSync(srcThumbPath)) {
           hasThumb = this.linkOrCopySafe(srcThumbPath, path.join(dstDir, 'thumbs', `${srcRow.id}.jpg`));
         }
+        let hasPreview = false;
+        if (srcPreviewPath && fs.existsSync(srcPreviewPath)) {
+          hasPreview = this.linkOrCopySafe(srcPreviewPath, path.join(dstDir, 'previews', `${srcRow.id}.jpg`));
+        }
 
-        const dstCatPath = this.getCustomLibCatalogPath(dstLib.id);
-        const dstDoc = readJsonSafe(dstCatPath, { version: 3, library_id: dstLib.id, items: [] });
-        if (!Array.isArray(dstDoc.items)) dstDoc.items = [];
-        const dup = dstDoc.items.some(
-          (it) => String(it.id).toLowerCase() === String(srcRow.id).toLowerCase() || (srcRow.sha256 && it.sha256 === srcRow.sha256)
-        );
+        const dup = this.db.findLibraryItemByShaOrId(dstLib.id, srcRow.sha256, srcRow.id);
         if (!dup) {
+          const nowIso = new Date().toISOString();
           const clonedRow = {
             ...srcRow,
             scope: dstLib.kind === 'legacy_private' ? 'private_family' : 'sample',
             has_thumb: hasThumb || Boolean(srcRow.has_thumb),
+            has_preview: hasPreview || Boolean(srcRow.has_preview),
             transferred_from: srcLibId,
             transferred_by: auth.userId,
-            transferred_at: new Date().toISOString(),
+            transferred_at: nowIso,
+            uploaded_at: nowIso,
+            uploaded_at_ms: Date.now(),
           };
-          dstDoc.items.unshift(clonedRow);
-          atomicWriteJson(dstCatPath, dstDoc);
+          this.db.upsertLibraryItem(dstLib.id, clonedRow);
           this.invalidateLibraryCatalog(dstLib.id);
           affectedOwners.add(dstLib.owner_id);
         }
@@ -1546,24 +1935,23 @@ export class UsersStore {
         transferred++;
         if (cleanAction === 'move') {
           if (isLegacyBase) {
-            // Legacy base moved into target library -> hide from legacy base (source D: drive untouched!)
             this.legacyDeletedSet.add(itemId);
             this.saveLegacyDeleted();
-          } else if (srcCatPath && srcRoot && fs.existsSync(srcCatPath)) {
-            const srcDoc = readJsonSafe(srcCatPath, { version: 3, library_id: srcLibId, items: [] });
-            const rmIdx = (srcDoc.items || []).findIndex((it) => String(it.id).toLowerCase() === itemId);
-            if (rmIdx >= 0) {
-              const [rmRow] = srcDoc.items.splice(rmIdx, 1);
-              atomicWriteJson(srcCatPath, srcDoc);
+          } else {
+            const rmRow = this.db.deleteLibraryItem(srcLibId, itemId);
+            if (rmRow) {
               this.invalidateLibraryCatalog(srcLibId);
-              try {
-                const o = path.join(srcRoot, 'originals', `${rmRow.id}.${rmRow.ext || 'jpg'}`);
-                if (fs.existsSync(o)) fs.unlinkSync(o);
-              } catch {}
-              try {
-                const t = path.join(srcRoot, 'thumbs', `${rmRow.id}.jpg`);
-                if (fs.existsSync(t)) fs.unlinkSync(t);
-              } catch {}
+              if (srcRoot) {
+                for (const p of [
+                  path.join(srcRoot, 'originals', `${rmRow.id}.${rmRow.ext || 'jpg'}`),
+                  path.join(srcRoot, 'thumbs', `${rmRow.id}.jpg`),
+                  path.join(srcRoot, 'previews', `${rmRow.id}.jpg`),
+                ]) {
+                  if (fs.existsSync(p)) {
+                    try { fs.unlinkSync(p); } catch {}
+                  }
+                }
+              }
               affectedOwners.add(srcLib.owner_id);
             }
           }
@@ -1618,13 +2006,9 @@ export class UsersStore {
 
   upsertUploadedAsset(lib, uploaderUserId, assetMeta) {
     this.ensureCustomLibDirs(lib.id);
-    const catPath = this.getCustomLibCatalogPath(lib.id);
-    const doc = readJsonSafe(catPath, { version: 3, library_id: lib.id, items: [] });
-    if (!Array.isArray(doc.items)) doc.items = [];
+    this.ingestCatalogJsonIfPresent(lib.id);
 
-    const existing = doc.items.find(
-      (it) => (assetMeta.sha256 && it.sha256 === assetMeta.sha256) || it.id === assetMeta.id
-    );
+    const existing = this.db.findLibraryItemByShaOrId(lib.id, assetMeta.sha256, assetMeta.id);
     if (existing) {
       return {
         deduplicated: true,
@@ -1632,10 +2016,17 @@ export class UsersStore {
       };
     }
 
-    const wantAi = lib.ai_auto_classify !== false;
+    const isVideo = assetMeta.media_kind === 'video';
+    const wantAi = !isVideo && lib.ai_auto_classify !== false;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const takenAtMs = Number(assetMeta.taken_at_ms || 0) > 946684800000
+      ? Number(assetMeta.taken_at_ms)
+      : nowMs;
+
     const row = {
       id: assetMeta.id,
-      sha256: assetMeta.sha256,
+      sha256: String(assetMeta.sha256 || '').toLowerCase(),
       scope: lib.kind === 'legacy_private' ? 'private_family' : (assetMeta.scope || 'sample'),
       pool: 'user_upload',
       folder: assetMeta.folder || '未分类',
@@ -1647,7 +2038,11 @@ export class UsersStore {
       duration_ms: Number(assetMeta.duration_ms || 0),
       w: Number(assetMeta.w || 0),
       h: Number(assetMeta.h || 0),
-      cap: assetMeta.cap || new Date().toISOString().slice(0, 10),
+      cap: assetMeta.cap || new Date(takenAtMs).toISOString().slice(0, 10),
+      taken_at_ms: takenAtMs,
+      uploaded_at_ms: nowMs,
+      uploaded_at: nowIso,
+      uploaded_by: uploaderUserId,
       brand: '',
       model: '',
       year: '',
@@ -1657,19 +2052,24 @@ export class UsersStore {
       standalone: false,
       summary: assetMeta.summary || `${assetMeta.folder || '本地同步'} · ${assetMeta.orig_name || assetMeta.id}`,
       aliases: assetMeta.aliases || [],
+      user_tags: [],
+      blocked_tags: [],
+      dhash: assetMeta.dhash || '',
       has_thumb: Boolean(assetMeta.has_thumb),
-      tag_status: wantAi ? 'pending' : 'disabled',
-      uploaded_by: uploaderUserId,
-      uploaded_at: new Date().toISOString(),
+      has_preview: Boolean(assetMeta.has_preview),
+      starred: false,
+      send_count: 0,
+      last_sent_at_ms: 0,
+      // V3 T3: Videos NEVER auto-tag (manual tagging only!); images/GIFs follow library ai_auto_classify
+      tag_status: isVideo ? 'manual' : (wantAi ? 'pending' : 'disabled'),
     };
 
-    doc.items.unshift(row);
-    atomicWriteJson(catPath, doc);
+    this.db.upsertLibraryItem(lib.id, row);
     this.invalidateLibraryCatalog(lib.id);
     this.recomputeUserUsedBytes(lib.owner_id);
     this.saveUsers();
 
-    // Only enqueue into AI tagging queue when this library has ai_auto_classify enabled!
+    // Only enqueue images/GIFs when library has ai_auto_classify enabled (videos strictly skipped per T3!)
     if (wantAi) {
       try {
         const queueEntry = JSON.stringify({
@@ -1697,152 +2097,33 @@ export class UsersStore {
   }
 
   markAssetHasThumb(libId, assetId) {
-    const catPath = this.getCustomLibCatalogPath(libId);
-    if (!catPath || !fs.existsSync(catPath)) return false;
-    const doc = readJsonSafe(catPath, { version: 3, library_id: libId, items: [] });
-    const row = (doc.items || []).find((it) => it.id === assetId);
-    if (!row) return false;
-    row.has_thumb = true;
-    atomicWriteJson(catPath, doc);
-    this.invalidateLibraryCatalog(libId);
-    return true;
+    const ok = this.db.markItemMediaFlag(libId, assetId, { hasThumb: true });
+    if (ok) this.invalidateLibraryCatalog(libId);
+    return ok;
   }
 
-  // ==================== Pluggable Async AI Tagging Queue ====================
+  markAssetHasPreview(libId, assetId) {
+    const ok = this.db.markItemMediaFlag(libId, assetId, { hasPreview: true });
+    if (ok) this.invalidateLibraryCatalog(libId);
+    return ok;
+  }
+
+  // ==================== Pluggable Async AI Tagging Queue (SQLite-backed, Videos Strictly Manual) ====================
 
   getTaggingStats(nowMs = Date.now()) {
-    let pending = 0;
-    let processing = 0;
-    let done = 0;
-    let failed = 0;
-    let disabled = 0;
-    let recentTaggedAt = '';
-
-    for (const lib of Object.values(this.librariesData.libraries || {})) {
-      const catPath = this.getCustomLibCatalogPath(lib.id);
-      if (!catPath || !fs.existsSync(catPath)) continue;
-      const doc = readJsonSafe(catPath, { items: [] });
-      const aiOn = lib.ai_auto_classify !== false;
-      for (const row of doc.items || []) {
-        const st = String(row.tag_status || 'done');
-        if (st === 'done') {
-          done++;
-          if (row.tagged_at && row.tagged_at > recentTaggedAt) recentTaggedAt = row.tagged_at;
-        } else if (st === 'failed') {
-          failed++;
-        } else if (st === 'disabled' || !aiOn) {
-          disabled++;
-        } else if (st === 'processing') {
-          const claimedMs = Date.parse(row.tag_claimed_at || '') || 0;
-          if (nowMs - claimedMs >= this.tagLeaseMs && (row.tag_attempts || 0) < 3) {
-            pending++;
-          } else {
-            processing++;
-          }
-        } else {
-          pending++;
-        }
-      }
-    }
-    return {
-      pending,
-      processing,
-      done,
-      failed,
-      disabled,
-      recent_tagged_at: recentTaggedAt,
-    };
+    return this.db.getTaggingStats(this.librariesData.libraries || {}, this.tagLeaseMs, nowMs);
   }
 
   claimPendingTaggingItems(limit = 10, workerId = 'worker', opts = {}) {
-    const maxItems = Math.max(1, Math.min(30, Number(limit) || 10));
     const nowMs = Number(opts.nowMs || Date.now());
-    const nowIso = new Date(nowMs).toISOString();
-    const skipGrace = Boolean(opts.skipThumbGrace);
-    const candidates = [];
-
-    for (const lib of Object.values(this.librariesData.libraries || {})) {
-      if (lib.ai_auto_classify === false) continue;
-      const catPath = this.getCustomLibCatalogPath(lib.id);
-      if (!catPath || !fs.existsSync(catPath)) continue;
-      const doc = readJsonSafe(catPath, { version: 3, library_id: lib.id, items: [] });
-      for (const row of doc.items || []) {
-        const st = String(row.tag_status || 'done');
-        const attempts = Number(row.tag_attempts || 0);
-        if (attempts >= 3) continue;
-        let eligible = false;
-        if (st === 'pending') {
-          eligible = true;
-        } else if (st === 'processing') {
-          const claimedMs = Date.parse(row.tag_claimed_at || '') || 0;
-          if (nowMs - claimedMs >= this.tagLeaseMs) eligible = true;
-        }
-        if (!eligible) continue;
-
-        // Give newly uploaded videos a brief grace window so Android finishes uploading thumbs/<id>.jpg
-        if (!skipGrace && row.media_kind === 'video' && !row.has_thumb) {
-          const upMs = Date.parse(row.uploaded_at || '') || 0;
-          if (upMs > 0 && nowMs - upMs < this.videoThumbGraceMs) continue;
-        }
-        candidates.push({
-          lib,
-          catPath,
-          row,
-          sortKey: row.uploaded_at || '',
-        });
-      }
-    }
-
-    candidates.sort((a, b) => a.sortKey.localeCompare(b.sortKey));
-    const picked = candidates.slice(0, maxItems);
-    if (picked.length === 0) return [];
-
-    // Group mutations by library so each catalog.json is written atomically once
-    const byLib = new Map();
-    for (const c of picked) {
-      if (!byLib.has(c.lib.id)) byLib.set(c.lib.id, []);
-      byLib.get(c.lib.id).push(c);
-    }
-
-    const claimed = [];
-    for (const [libId, entries] of byLib.entries()) {
-      const catPath = entries[0].catPath;
-      const lib = entries[0].lib;
-      const doc = readJsonSafe(catPath, { version: 3, library_id: libId, items: [] });
-      const wantedIds = new Set(entries.map((e) => e.row.id));
-      let touched = false;
-      for (const row of doc.items || []) {
-        if (!wantedIds.has(row.id)) continue;
-        row.tag_status = 'processing';
-        row.tag_claimed_at = nowIso;
-        row.tag_worker = String(workerId || 'worker').slice(0, 64);
-        row.tag_attempts = Number(row.tag_attempts || 0) + 1;
-        touched = true;
-        claimed.push({
-          library_id: libId,
-          library_name: lib.name,
-          owner_id: lib.owner_id,
-          scope: row.scope || (lib.kind === 'legacy_private' ? 'private_family' : 'sample'),
-          id: row.id,
-          ext: row.ext || 'jpg',
-          mime: row.mime || EXT_MIME_MAP[row.ext || 'jpg'] || 'image/jpeg',
-          media_kind: row.media_kind || 'image',
-          folder: row.folder || '',
-          orig_name: row.orig_name || '',
-          size_bytes: Number(row.size_bytes || 0),
-          duration_ms: Number(row.duration_ms || 0),
-          has_thumb: Boolean(row.has_thumb),
-          uploaded_at: row.uploaded_at || '',
-          media_url: `/api/tagging/media/${libId}/${row.id}?variant=auto`,
-          thumb_url: `/api/tagging/media/${libId}/${row.id}?variant=thumb`,
-          original_url: `/api/tagging/media/${libId}/${row.id}?variant=original`,
-        });
-      }
-      if (touched) {
-        atomicWriteJson(catPath, doc);
-        this.invalidateLibraryCatalog(libId);
-      }
-    }
+    const { touchedLibs, claimed } = this.db.claimPendingTaggingItems(
+      this.librariesData.libraries || {},
+      limit,
+      workerId,
+      this.tagLeaseMs,
+      nowMs
+    );
+    for (const lid of touchedLibs) this.invalidateLibraryCatalog(lid);
     return claimed;
   }
 
@@ -1874,107 +2155,94 @@ export class UsersStore {
       scene_or_pet: ['风景', '日常'],
     };
 
-    const byLib = new Map();
-    for (const r of results) {
-      if (!r || !r.library_id || !r.id) continue;
-      const lid = String(r.library_id).trim();
-      if (!byLib.has(lid)) byLib.set(lid, []);
-      byLib.get(lid).push(r);
-    }
-
     const nowIso = new Date().toISOString();
     let applied = 0;
     let failed = 0;
     let missing = 0;
     const finalizedKeys = new Set();
+    const touchedLibs = new Set();
 
-    for (const [libId, batch] of byLib.entries()) {
-      const catPath = this.getCustomLibCatalogPath(libId);
-      if (!catPath || !fs.existsSync(catPath)) {
-        missing += batch.length;
+    for (const r of results) {
+      if (!r || !r.library_id || !r.id) continue;
+      const libId = String(r.library_id).trim();
+      const row = this.db.getLibraryItem(libId, String(r.id).trim());
+      if (!row) {
+        missing++;
         continue;
       }
-      const doc = readJsonSafe(catPath, { version: 3, library_id: libId, items: [] });
-      const rowMap = new Map((doc.items || []).map((it) => [it.id, it]));
-      let touched = false;
 
-      for (const r of batch) {
-        const row = rowMap.get(String(r.id).trim());
-        if (!row) {
-          missing++;
-          continue;
-        }
-        const st = String(r.status || 'done').toLowerCase();
-        if (st === 'failed' || st === 'error') {
-          const attempts = Number(row.tag_attempts || 1);
-          row.tag_status = attempts >= 3 ? 'failed' : 'pending';
-          row.tag_error = String(r.error || 'tagging failed').slice(0, 200);
-          delete row.tag_claimed_at;
-          if (row.tag_status === 'failed') finalizedKeys.add(`${libId}|${row.id}`);
-          failed++;
-          touched = true;
-          continue;
-        }
-
-        const cat = String(r.category || r.media_category || 'other').trim().slice(0, 40);
-        const brand = cleanField(r.brand, 32);
-        const model = cleanField(r.model, 40);
-        const year = cleanField(r.year || r.generation_or_year, 24);
-        const kit = cleanField(r.kit || r.kit_or_style, 40);
-        const color = cleanField(r.color, 24);
-        const rawParts = Array.isArray(r.parts)
-          ? r.parts
-          : Array.isArray(r.part_or_view)
-            ? r.part_or_view
-            : Array.isArray(r.scene_tags)
-              ? r.scene_tags
-              : [];
-        const parts = [...new Set(rawParts.map((x) => cleanField(x, 28)).filter(Boolean))].slice(0, 12);
-        const ocrText = String(r.ocr_text || '').trim().replace(/\s+/g, ' ').slice(0, 240);
-        const summary = String(r.summary || r.summary_zh || '').trim().slice(0, 180);
-
-        const rawAliases = [
-          ...(Array.isArray(r.aliases) ? r.aliases : []),
-          ...(Array.isArray(r.search_aliases) ? r.search_aliases : []),
-          ...(catAliasesMap[cat] || []),
-          ...parts,
-        ];
-        if (ocrText) {
-          rawAliases.push(ocrText);
-          for (const seg of ocrText.split(/[，。！？、,.;:!?/|\\()\s]+/)) {
-            const s = seg.trim();
-            if (s.length >= 2) rawAliases.push(s);
-          }
-        }
-        const aliases = [...new Set(rawAliases.map((x) => String(x || '').trim().slice(0, 48)).filter(Boolean))].slice(0, 36);
-
-        row.cat = cat;
-        row.brand = brand;
-        row.model = model;
-        row.year = year;
-        row.kit = kit;
-        row.parts = parts;
-        row.color = color;
-        row.standalone = Boolean(r.standalone ?? r.is_standalone_part);
-        if (summary) row.summary = summary;
-        if (ocrText) row.ocr_text = ocrText;
-        row.aliases = aliases;
-        row.conf = normConf(r.conf ?? r.confidence);
-        row.tag_status = 'done';
-        row.tagged_at = nowIso;
-        row.tag_model = String(r.model_name || defaultModel || '').slice(0, 64);
-        delete row.tag_claimed_at;
-        delete row.tag_error;
-        finalizedKeys.add(`${libId}|${row.id}`);
-        applied++;
-        touched = true;
+      const st = String(r.status || 'done').toLowerCase();
+      if (st === 'failed' || st === 'error') {
+        const attempts = Number(row.tag_attempts || 1);
+        row.tag_status = attempts >= 3 ? 'failed' : 'pending';
+        row.tag_error = String(r.error || 'tagging failed').slice(0, 200);
+        row.tag_claimed_at = '';
+        this.db.upsertLibraryItem(libId, row);
+        touchedLibs.add(libId);
+        if (row.tag_status === 'failed') finalizedKeys.add(`${libId}|${row.id}`);
+        failed++;
+        continue;
       }
 
-      if (touched) {
-        atomicWriteJson(catPath, doc);
-        this.invalidateLibraryCatalog(libId);
+      const cat = String(r.category || r.media_category || 'other').trim().slice(0, 40);
+      const brand = cleanField(r.brand, 32);
+      const model = cleanField(r.model, 40);
+      const year = cleanField(r.year || r.generation_or_year, 24);
+      const kit = cleanField(r.kit || r.kit_or_style, 40);
+      const color = cleanField(r.color, 24);
+      const rawParts = Array.isArray(r.parts)
+        ? r.parts
+        : Array.isArray(r.part_or_view)
+          ? r.part_or_view
+          : Array.isArray(r.scene_tags)
+            ? r.scene_tags
+            : [];
+      const parts = [...new Set(rawParts.map((x) => cleanField(x, 28)).filter(Boolean))].slice(0, 12);
+      const ocrText = String(r.ocr_text || '').trim().replace(/\s+/g, ' ').slice(0, 240);
+      const summary = String(r.summary || r.summary_zh || '').trim().slice(0, 180);
+
+      const rawAliases = [
+        ...(Array.isArray(r.aliases) ? r.aliases : []),
+        ...(Array.isArray(r.search_aliases) ? r.search_aliases : []),
+        ...(catAliasesMap[cat] || []),
+        ...parts,
+      ];
+      if (ocrText) {
+        rawAliases.push(ocrText);
+        for (const seg of ocrText.split(/[，。！？、,.;:!?/|\\()\s]+/)) {
+          const s = seg.trim();
+          if (s.length >= 2) rawAliases.push(s);
+        }
       }
+      const blockedSet = new Set((row.blocked_tags || []).map((t) => String(t).trim().toLowerCase()));
+      const aliases = [...new Set(rawAliases.map((x) => String(x || '').trim().slice(0, 48)).filter(Boolean))]
+        .filter((x) => !blockedSet.has(x.toLowerCase()))
+        .slice(0, 36);
+
+      row.cat = cat;
+      row.brand = brand;
+      row.model = model;
+      row.year = year;
+      row.kit = kit;
+      row.parts = parts.filter((x) => !blockedSet.has(x.toLowerCase()));
+      row.color = color;
+      row.standalone = Boolean(r.standalone ?? r.is_standalone_part);
+      if (summary) row.summary = summary;
+      if (ocrText) row.ocr_text = ocrText;
+      row.aliases = aliases;
+      row.conf = normConf(r.conf ?? r.confidence);
+      row.tag_status = 'done';
+      row.tagged_at = nowIso;
+      row.tag_model = String(r.model_name || defaultModel || '').slice(0, 64);
+      row.tag_claimed_at = '';
+      row.tag_error = '';
+      this.db.upsertLibraryItem(libId, row);
+      touchedLibs.add(libId);
+      finalizedKeys.add(`${libId}|${row.id}`);
+      applied++;
     }
+
+    for (const lid of touchedLibs) this.invalidateLibraryCatalog(lid);
 
     // Compact tagging_queue.jsonl by removing completed/finalized entries
     if (finalizedKeys.size > 0 && fs.existsSync(this.taggingQueueFile)) {
@@ -1985,9 +2253,7 @@ export class UsersStore {
           try {
             const obj = JSON.parse(line);
             if (!finalizedKeys.has(`${obj.library_id}|${obj.id}`)) kept.push(line);
-          } catch {
-            // drop malformed queue lines cleanly
-          }
+          } catch {}
         }
         const tmpQ = `${this.taggingQueueFile}.tmp_${process.pid}`;
         fs.writeFileSync(tmpQ, kept.length ? `${kept.join('\n')}\n` : '', 'utf8');

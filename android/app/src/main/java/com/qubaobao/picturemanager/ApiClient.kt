@@ -42,6 +42,12 @@ data class PictureItem(
     val libraryId: String = "",
     val libraryName: String = "",
     val canDelete: Boolean = false,
+    val hasPreview: Boolean = false,
+    val hotPresent: Boolean = true,
+    val coldStatus: String = "hot_only",
+    val starred: Boolean = false,
+    val sendCount: Int = 0,
+    val takenAtMs: Long = 0L,
 ) {
     fun displayTitle(): String {
         if (isPrivate) {
@@ -217,6 +223,7 @@ data class UploadResult(
     val assetId: String,
     val libraryIds: List<String> = emptyList(),
     val error: String = "",
+    val previewUploadUrl: String = "",
 )
 
 object ApiClient {
@@ -804,6 +811,7 @@ object ApiClient {
                     deduplicated = j.optBoolean("deduplicated", false),
                     assetId = j.optString("id"),
                     libraryIds = if (rIds.isNotEmpty()) rIds else libraryIds,
+                    previewUploadUrl = j.optString("preview_upload_url", ""),
                 )
             }
             return UploadResult(
@@ -813,6 +821,229 @@ object ApiClient {
                 libraryIds = libraryIds,
                 error = j.optString("error").ifBlank { "上传失败（HTTP $code）" },
             )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * Resumable 16 MiB chunked upload for large files (>32 MiB, up to 12 GiB).
+     * Supports instant CAS deduplication (0 bytes uploaded if SHA-256 already exists on server),
+     * automatic resume across network drops/restarts, per-chunk SHA-256 verification, and 2x retry.
+     */
+    fun uploadChunkedStream(
+        ctx: Context,
+        serverUrl: String,
+        token: String,
+        contentUri: Uri,
+        sha256: String,
+        folder: String,
+        filename: String,
+        mimeType: String,
+        width: Int,
+        height: Int,
+        durationMs: Long,
+        takenAtMs: Long,
+        sizeBytes: Long,
+        libraryIds: List<String> = emptyList(),
+        onBytesWritten: ((Long) -> Unit)? = null,
+        isCancelled: (() -> Boolean)? = null,
+    ): UploadResult {
+        val libArr = JSONArray()
+        for (id in libraryIds) libArr.put(id)
+        val initPayload = JSONObject()
+            .put("library_ids", libArr)
+            .put("filename", filename)
+            .put("folder", folder)
+            .put("mime_type", mimeType.ifBlank { "application/octet-stream" })
+            .put("total_bytes", sizeBytes)
+            .put("chunk_size", 16 * 1024 * 1024)
+            .put("expected_sha256", sha256)
+            .put("width", width)
+            .put("height", height)
+            .put("duration_ms", durationMs)
+            .put("taken_at_ms", takenAtMs)
+
+        val (initCode, initJ) = postJson("$serverUrl/api/sync/chunk/init", token, initPayload)
+        if (initCode !in 200..299 || !initJ.optBoolean("ok", false)) {
+            return UploadResult(false, false, "", libraryIds, initJ.optString("error").ifBlank { "初始化分片上传失败（HTTP $initCode）" })
+        }
+
+        // Instant global CAS dedup -> 0 bytes transferred!
+        if (initJ.optBoolean("instant_dedup", false)) {
+            val rIds = mutableListOf<String>()
+            val rArr = initJ.optJSONArray("library_ids")
+            if (rArr != null) {
+                for (i in 0 until rArr.length()) rIds.add(rArr.optString(i))
+            }
+            onBytesWritten?.invoke(sizeBytes)
+            return UploadResult(
+                ok = true,
+                deduplicated = true,
+                assetId = initJ.optString("id"),
+                libraryIds = if (rIds.isNotEmpty()) rIds else libraryIds,
+                previewUploadUrl = initJ.optString("preview_upload_url", ""),
+            )
+        }
+
+        val sessionId = initJ.optString("session_id")
+        val chunkSize = initJ.optInt("chunk_size", 16 * 1024 * 1024).coerceAtLeast(64 * 1024)
+        val totalChunks = initJ.optInt("total_chunks", 0)
+        if (sessionId.isBlank() || totalChunks <= 0) {
+            return UploadResult(false, false, "", libraryIds, "服务器返回无效上传会话")
+        }
+
+        val receivedSet = HashSet<Int>()
+        val recArr = initJ.optJSONArray("received_chunks")
+        if (recArr != null) {
+            for (i in 0 until recArr.length()) receivedSet.add(recArr.optInt(i))
+        }
+
+        // Stream file sequentially via ParcelFileDescriptor (supports exact seek for 12 GiB files without OOM!)
+        val pfd = ctx.contentResolver.openFileDescriptor(contentUri, "r")
+            ?: return UploadResult(false, false, "", libraryIds, "无法打开本地大文件")
+        try {
+            java.io.FileInputStream(pfd.fileDescriptor).use { fis ->
+                val ch = fis.channel
+                for (chunkIdx in 0 until totalChunks) {
+                    if (isCancelled?.invoke() == true) {
+                        return UploadResult(false, false, "", libraryIds, "已手动取消同步")
+                    }
+                    val offset = chunkIdx.toLong() * chunkSize.toLong()
+                    val expectedLen = minOf(chunkSize.toLong(), sizeBytes - offset).toInt()
+                    if (chunkIdx in receivedSet) {
+                        onBytesWritten?.invoke(expectedLen.toLong())
+                        continue
+                    }
+
+                    // Compute chunk SHA-256 first from file channel (streaming 64KB slices -> 0 large heap array!)
+                    val md = java.security.MessageDigest.getInstance("SHA-256")
+                    val scratch = ByteArray(64 * 1024)
+                    ch.position(offset)
+                    var remHash = expectedLen
+                    while (remHash > 0) {
+                        val toRead = minOf(scratch.size, remHash)
+                        val n = fis.read(scratch, 0, toRead)
+                        if (n <= 0) break
+                        md.update(scratch, 0, n)
+                        remHash -= n
+                    }
+                    if (remHash != 0) {
+                        return UploadResult(false, false, "", libraryIds, "读取本地分片 #$chunkIdx 失败")
+                    }
+                    val chunkSha = md.digest().joinToString("") { "%02x".format(it) }
+
+                    var chunkOk = false
+                    var lastErr = "分片 #$chunkIdx 上传失败"
+                    for (attempt in 1..3) {
+                        if (isCancelled?.invoke() == true) {
+                            return UploadResult(false, false, "", libraryIds, "已手动取消同步")
+                        }
+                        val putConn = URL("$serverUrl/api/sync/chunk/$sessionId/$chunkIdx").openConnection() as HttpURLConnection
+                        putConn.connectTimeout = 15000
+                        putConn.readTimeout = 180000
+                        putConn.requestMethod = "PUT"
+                        putConn.doOutput = true
+                        putConn.setRequestProperty("X-API-Token", token)
+                        putConn.setRequestProperty("Content-Type", "application/octet-stream")
+                        putConn.setRequestProperty("X-Chunk-Sha256", chunkSha)
+                        putConn.setFixedLengthStreamingMode(expectedLen)
+                        var sentThisAttempt = 0L
+                        try {
+                            ch.position(offset)
+                            putConn.outputStream.use { out ->
+                                var remSend = expectedLen
+                                while (remSend > 0) {
+                                    if (isCancelled?.invoke() == true) {
+                                        return UploadResult(false, false, "", libraryIds, "已手动取消同步")
+                                    }
+                                    val toRead = minOf(scratch.size, remSend)
+                                    val n = fis.read(scratch, 0, toRead)
+                                    if (n <= 0) break
+                                    out.write(scratch, 0, n)
+                                    remSend -= n
+                                    sentThisAttempt += n.toLong()
+                                    if (attempt == 1) onBytesWritten?.invoke(n.toLong())
+                                }
+                                out.flush()
+                            }
+                            val pCode = putConn.responseCode
+                            if (pCode in 200..299) {
+                                if (attempt > 1) onBytesWritten?.invoke(expectedLen.toLong() - sentThisAttempt.coerceAtMost(expectedLen.toLong()))
+                                chunkOk = true
+                                break
+                            }
+                            val errText = (putConn.errorStream ?: putConn.inputStream)?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+                            lastErr = try { JSONObject(errText).optString("error").ifBlank { "HTTP $pCode" } } catch (_: Exception) { "HTTP $pCode" }
+                        } catch (e: Exception) {
+                            lastErr = e.message ?: "网络波动"
+                        } finally {
+                            putConn.disconnect()
+                        }
+                        if (attempt < 3) {
+                            try { Thread.sleep(1000L * attempt) } catch (_: Exception) {}
+                        }
+                    }
+                    if (!chunkOk) {
+                        return UploadResult(false, false, "", libraryIds, lastErr)
+                    }
+                }
+            }
+        } finally {
+            try { pfd.close() } catch (_: Exception) {}
+        }
+
+        // Complete chunked upload (server hashes & registers in CAS + SQLite)
+        val compConn = URL("$serverUrl/api/sync/chunk/$sessionId/complete").openConnection() as HttpURLConnection
+        compConn.connectTimeout = 15000
+        compConn.readTimeout = 300000 // Allow server time to hash huge multi-GB videos!
+        compConn.requestMethod = "POST"
+        compConn.doOutput = true
+        compConn.setRequestProperty("X-API-Token", token)
+        compConn.setRequestProperty("Content-Type", "application/json")
+        return try {
+            compConn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+            val cCode = compConn.responseCode
+            val cText = (if (cCode in 200..299) compConn.inputStream else (compConn.errorStream ?: compConn.inputStream))
+                ?.bufferedReader(Charsets.UTF_8)?.readText().orEmpty()
+            val cj = try { JSONObject(cText) } catch (_: Exception) { JSONObject() }
+            if (cCode in 200..299 && cj.optBoolean("ok", false)) {
+                val rIds = mutableListOf<String>()
+                val rArr = cj.optJSONArray("library_ids")
+                if (rArr != null) {
+                    for (i in 0 until rArr.length()) rIds.add(rArr.optString(i))
+                }
+                UploadResult(
+                    ok = true,
+                    deduplicated = cj.optBoolean("deduplicated", false),
+                    assetId = cj.optString("id"),
+                    libraryIds = if (rIds.isNotEmpty()) rIds else libraryIds,
+                    previewUploadUrl = cj.optString("preview_upload_url", ""),
+                )
+            } else {
+                UploadResult(false, false, "", libraryIds, cj.optString("error").ifBlank { "合并分片失败（HTTP $cCode）" })
+            }
+        } finally {
+            compConn.disconnect()
+        }
+    }
+
+    fun uploadPreviewBytes(serverUrl: String, token: String, assetId: String, jpegBytes: ByteArray, libraryIds: List<String> = emptyList()): Boolean {
+        if (assetId.isBlank() || jpegBytes.size < 64) return false
+        val libQuery = if (libraryIds.isNotEmpty()) "&library_ids=${URLEncoder.encode(libraryIds.joinToString(","), "UTF-8")}" else ""
+        val conn = URL("$serverUrl/api/sync/preview?id=$assetId$libQuery").openConnection() as HttpURLConnection
+        conn.connectTimeout = 10000
+        conn.readTimeout = 30000
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setRequestProperty("X-API-Token", token)
+        conn.setRequestProperty("Content-Type", "image/jpeg")
+        conn.setFixedLengthStreamingMode(jpegBytes.size)
+        return try {
+            conn.outputStream.use { it.write(jpegBytes) }
+            conn.responseCode in 200..299
+        } catch (_: Exception) {
+            false
         } finally {
             conn.disconnect()
         }
@@ -953,6 +1184,12 @@ object ApiClient {
                             libraryId = o.optString("library_id", ""),
                             libraryName = o.optString("library_name", ""),
                             canDelete = o.optBoolean("can_delete", false),
+                            hasPreview = o.optBoolean("has_preview", false),
+                            hotPresent = o.optBoolean("hot_present", true),
+                            coldStatus = o.optString("cold_status", "hot_only"),
+                            starred = o.optBoolean("starred", false),
+                            sendCount = o.optInt("send_count", 0),
+                            takenAtMs = o.optLong("taken_at_ms", 0L),
                         )
                     )
                 }

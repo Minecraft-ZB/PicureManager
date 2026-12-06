@@ -135,6 +135,7 @@ class MediaVideoPlayerView(
     private var playSessionId = 0
     private var allowAutoPlay = false
     private var currentFile: File? = null
+    private var currentStreamUrl: String? = null
 
     // Pull-down-to-dismiss state on video surface
     private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
@@ -359,6 +360,54 @@ class MediaVideoPlayerView(
     fun hasLoadedFile(file: File): Boolean =
         currentFile?.absolutePath == file.absolutePath && (isPrepared || allowAutoPlay)
 
+    fun hasLoadedStream(url: String): Boolean =
+        currentStreamUrl == url && (isPrepared || allowAutoPlay)
+
+    fun playRemoteStream(streamUrl: String, headers: Map<String, String>) {
+        if (!isAttachedToWindow || visibility != View.VISIBLE) {
+            stopAndReset()
+            return
+        }
+        stopAllGlobal(except = this)
+        stopAndReset()
+        val session = ++playSessionId
+        allowAutoPlay = true
+        currentStreamUrl = streamUrl
+        registerActive(this)
+
+        loadingBox.visibility = View.VISIBLE
+        loadingText.text = "正在云端缓冲原画视频..."
+        videoView.setOnPreparedListener { mp ->
+            if (session != playSessionId || !allowAutoPlay || !isAttachedToWindow || visibility != View.VISIBLE) {
+                try { if (mp.isPlaying) mp.stop() } catch (_: Exception) {}
+                try { videoView.stopPlayback(); videoView.setVideoURI(null) } catch (_: Exception) {}
+                return@setOnPreparedListener
+            }
+            mediaPlayer = mp
+            isPrepared = true
+            mp.isLooping = true
+            durationMs = mp.duration.coerceAtLeast(0)
+            seekBar.max = durationMs.coerceAtLeast(1)
+            totalTimeTv.text = formatTime(durationMs)
+            curTimeTv.text = "00:00"
+            applyAudioAndSpeed()
+            loadingBox.visibility = View.GONE
+            videoView.start()
+            setControlsVisible(true)
+            syncPlayIcons()
+            mainHandler.removeCallbacks(progressUpdater)
+            mainHandler.post(progressUpdater)
+            scheduleAutoHide()
+        }
+        videoView.setOnErrorListener { _, _, _ ->
+            if (session != playSessionId) return@setOnErrorListener true
+            loadingBox.visibility = View.VISIBLE
+            loadingText.text = "云端视频流加载失败，请检查网络或点发微信"
+            true
+        }
+        videoView.setVideoURI(Uri.parse(streamUrl), headers)
+    }
+
     fun playLocalFile(file: File) {
         if (!isAttachedToWindow || visibility != View.VISIBLE) {
             stopAndReset()
@@ -466,6 +515,7 @@ class MediaVideoPlayerView(
         playSessionId++
         allowAutoPlay = false
         currentFile = null
+        currentStreamUrl = null
         unregisterActive(this)
         mainHandler.removeCallbacks(progressUpdater)
         mainHandler.removeCallbacks(autoHideControls)

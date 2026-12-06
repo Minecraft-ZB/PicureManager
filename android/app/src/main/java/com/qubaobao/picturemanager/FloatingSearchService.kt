@@ -2787,7 +2787,7 @@ class FloatingSearchService : Service() {
                     val key = "p_${it.id}"
                     if (ApiClient.getCachedBitmap(key) == null && it.mediaKind != "gif") {
                         netPool.execute {
-                            ApiClient.loadBitmap(this, url, tok, it.originalUrl, key, "share")
+                            ApiClient.loadBitmap(this, url, tok, it.previewUrl.ifBlank { it.originalUrl }, key, "previews")
                         }
                     }
                 }
@@ -3005,7 +3005,8 @@ class FloatingSearchService : Service() {
             "gif" -> "原画动图"
             else -> "无损原图"
         }
-        Toast.makeText(this, "正在拉取$kindLabel...", Toast.LENGTH_SHORT).show()
+        val pullMsg = if (!item.hotPresent) "☁️ 正在从云端原图库拉取$kindLabel..." else "正在拉取$kindLabel..."
+        Toast.makeText(this, pullMsg, Toast.LENGTH_SHORT).show()
         netPool.execute {
             WeChatSender.cleanupExpiredTempGallery(this)
             val file = ApiClient.ensureDiskFile(this, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
@@ -3038,7 +3039,8 @@ class FloatingSearchService : Service() {
     private fun shareSingleToWeChat(item: PictureItem) {
         val url = Prefs.getServerUrl(this)
         val tok = Prefs.getApiToken(this)
-        Toast.makeText(this, "正在准备无损原文件...", Toast.LENGTH_SHORT).show()
+        val pullMsg = if (!item.hotPresent) "☁️ 正在从云盘拉取 100% 无损原文件..." else "正在准备无损原文件..."
+        Toast.makeText(this, pullMsg, Toast.LENGTH_SHORT).show()
         netPool.execute {
             val file = ApiClient.ensureDiskFile(this, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
             mainHandler.post {
@@ -3236,7 +3238,11 @@ class FloatingSearchService : Service() {
                     holder.playBtn.visibility = View.GONE
                     holder.img.visibility = View.GONE
                     holder.videoPlayer.visibility = View.VISIBLE
-                    holder.videoPlayer.showLoading("正在缓冲原画视频...")
+                    if (item.sizeBytes > 100L * 1024L * 1024L || (!item.hotPresent && item.sizeBytes > 20L * 1024L * 1024L)) {
+                        holder.videoPlayer.playRemoteStream("$url${item.originalUrl}", mapOf("X-API-Token" to tok))
+                        return@setOnClickListener
+                    }
+                    holder.videoPlayer.showLoading(if (!item.hotPresent) "☁️ 正在从云端原图库拉取视频..." else "正在缓冲原画视频...")
                     netPool.execute {
                         val file = ApiClient.ensureDiskFile(
                             this@FloatingSearchService,
@@ -3301,13 +3307,15 @@ class FloatingSearchService : Service() {
                 holder.img.setImageBitmap(cachedHd)
                 return
             }
+            val pvUrl = item.previewUrl.ifBlank { item.originalUrl }
+            val pvRel = if (item.hasPreview && item.previewUrl.isNotBlank()) "previews/pv_${item.id}.jpg" else "share/orig_${item.id}.${item.ext}"
             netPool.execute {
                 val file = ApiClient.ensureDiskFile(
                     this@FloatingSearchService,
                     url,
                     tok,
-                    item.originalUrl,
-                    "share/orig_${item.id}.${item.ext}"
+                    pvUrl,
+                    pvRel
                 )
                 val hd = if (file != null) ApiClient.decodeBoundedBitmap(file, 2048) else null
                 if (hd != null) {

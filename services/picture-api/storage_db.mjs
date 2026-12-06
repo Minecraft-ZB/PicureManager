@@ -1,0 +1,969 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const SAFE_SHA_RE = /^[0-9a-f]{64}$/;
+
+function safeJsonParse(raw, fallback) {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * SQLite WAL metadata & Content-Addressed Storage (CAS) engine built on Node 22+ `node:sqlite`.
+ * Zero external npm dependencies; supports:
+ * - Global SHA-256 blob deduplication (`blobs`) + hot/cold Google Drive lifecycle
+ * - Fast single-row transactional item storage (`library_items`) replacing full-file `catalog.json` rewrites
+ * - Resumable 12 GB chunked upload sessions (`upload_sessions`)
+ * - Phase 2/3 schema columns ready from day 1 (`user_tags`, `blocked_tags`, `starred`, `send_count`, `dhash`, `quick_tags`)
+ */
+export class StorageDb {
+  constructor(usersRoot) {
+    this.usersRoot = path.resolve(usersRoot);
+    this.blobsDir = path.join(this.usersRoot, 'blobs');
+    this.hotThumbsDir = path.join(this.usersRoot, 'hot_thumbs');
+    this.hotPreviewsDir = path.join(this.usersRoot, 'hot_previews');
+    this.chunksDir = path.join(this.usersRoot, 'chunks');
+    this.dbPath = path.join(this.usersRoot, 'metadata.sqlite');
+
+    fs.mkdirSync(this.usersRoot, { recursive: true });
+    fs.mkdirSync(this.blobsDir, { recursive: true });
+    fs.mkdirSync(this.hotThumbsDir, { recursive: true });
+    fs.mkdirSync(this.hotPreviewsDir, { recursive: true });
+    fs.mkdirSync(this.chunksDir, { recursive: true });
+
+    this.db = new DatabaseSync(this.dbPath);
+    this.initSchema();
+  }
+
+  initSchema() {
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+
+      CREATE TABLE IF NOT EXISTS blobs (
+        sha256 TEXT PRIMARY KEY,
+        ext TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        media_kind TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        dhash TEXT NOT NULL DEFAULT '',
+        hot_present INTEGER NOT NULL DEFAULT 1,
+        hot_path TEXT NOT NULL DEFAULT '',
+        cold_status TEXT NOT NULL DEFAULT 'pending',
+        cold_key TEXT NOT NULL DEFAULT '',
+        cold_verified_at TEXT NOT NULL DEFAULT '',
+        cold_worker TEXT NOT NULL DEFAULT '',
+        cold_claimed_at TEXT NOT NULL DEFAULT '',
+        cold_attempts INTEGER NOT NULL DEFAULT 0,
+        cold_error TEXT NOT NULL DEFAULT '',
+        last_accessed_at INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS idx_blobs_cold ON blobs(cold_status, hot_present);
+      CREATE INDEX IF NOT EXISTS idx_blobs_lru ON blobs(hot_present, cold_status, last_accessed_at);
+
+      CREATE TABLE IF NOT EXISTS library_items (
+        library_id TEXT NOT NULL,
+        id TEXT NOT NULL,
+        sha256 TEXT NOT NULL DEFAULT '',
+        scope TEXT NOT NULL DEFAULT 'sample',
+        pool TEXT NOT NULL DEFAULT 'user_upload',
+        folder TEXT NOT NULL DEFAULT '未分类',
+        orig_name TEXT NOT NULL DEFAULT '',
+        ext TEXT NOT NULL DEFAULT 'jpg',
+        mime TEXT NOT NULL DEFAULT 'image/jpeg',
+        media_kind TEXT NOT NULL DEFAULT 'image',
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        w INTEGER NOT NULL DEFAULT 0,
+        h INTEGER NOT NULL DEFAULT 0,
+        cap TEXT NOT NULL DEFAULT '',
+        taken_at_ms INTEGER NOT NULL DEFAULT 0,
+        uploaded_at_ms INTEGER NOT NULL DEFAULT 0,
+        uploaded_at TEXT NOT NULL DEFAULT '',
+        uploaded_by TEXT NOT NULL DEFAULT '',
+        cat TEXT NOT NULL DEFAULT '',
+        brand TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        year TEXT NOT NULL DEFAULT '',
+        kit TEXT NOT NULL DEFAULT '',
+        parts_json TEXT NOT NULL DEFAULT '[]',
+        color TEXT NOT NULL DEFAULT '',
+        standalone INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL DEFAULT '',
+        ocr_text TEXT NOT NULL DEFAULT '',
+        aliases_json TEXT NOT NULL DEFAULT '[]',
+        user_tags_json TEXT NOT NULL DEFAULT '[]',
+        blocked_tags_json TEXT NOT NULL DEFAULT '[]',
+        dhash TEXT NOT NULL DEFAULT '',
+        conf REAL NOT NULL DEFAULT 0,
+        has_thumb INTEGER NOT NULL DEFAULT 0,
+        has_preview INTEGER NOT NULL DEFAULT 0,
+        starred INTEGER NOT NULL DEFAULT 0,
+        send_count INTEGER NOT NULL DEFAULT 0,
+        last_sent_at_ms INTEGER NOT NULL DEFAULT 0,
+        tag_status TEXT NOT NULL DEFAULT 'done',
+        tag_attempts INTEGER NOT NULL DEFAULT 0,
+        tag_claimed_at TEXT NOT NULL DEFAULT '',
+        tag_worker TEXT NOT NULL DEFAULT '',
+        tag_model TEXT NOT NULL DEFAULT '',
+        tag_error TEXT NOT NULL DEFAULT '',
+        tagged_at TEXT NOT NULL DEFAULT '',
+        extra_json TEXT NOT NULL DEFAULT '{}',
+        PRIMARY KEY (library_id, id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_items_lib_time ON library_items(library_id, uploaded_at_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_items_sha ON library_items(sha256);
+      CREATE INDEX IF NOT EXISTS idx_items_tag ON library_items(tag_status, library_id);
+
+      CREATE TABLE IF NOT EXISTS upload_sessions (
+        session_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        target_lib_ids_json TEXT NOT NULL,
+        orig_name TEXT NOT NULL,
+        folder TEXT NOT NULL,
+        ext TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        media_kind TEXT NOT NULL,
+        total_bytes INTEGER NOT NULL,
+        chunk_size INTEGER NOT NULL,
+        total_chunks INTEGER NOT NULL,
+        expected_sha256 TEXT NOT NULL DEFAULT '',
+        width INTEGER NOT NULL DEFAULT 0,
+        height INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        taken_at_ms INTEGER NOT NULL DEFAULT 0,
+        received_chunks_json TEXT NOT NULL DEFAULT '[]',
+        temp_file_path TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'uploading',
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_upload_resume ON upload_sessions(user_id, expected_sha256, total_bytes, status);
+
+      CREATE TABLE IF NOT EXISTS legacy_item_prefs (
+        library_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        starred INTEGER NOT NULL DEFAULT 0,
+        send_count INTEGER NOT NULL DEFAULT 0,
+        last_sent_at_ms INTEGER NOT NULL DEFAULT 0,
+        user_tags_json TEXT NOT NULL DEFAULT '[]',
+        blocked_tags_json TEXT NOT NULL DEFAULT '[]',
+        summary_override TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (library_id, item_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS quick_tags (
+        user_id TEXT NOT NULL,
+        tag TEXT NOT NULL,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        use_count INTEGER NOT NULL DEFAULT 1,
+        last_used_at_ms INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (user_id, tag)
+      );
+
+      CREATE TABLE IF NOT EXISTS meta_kv (
+        k TEXT PRIMARY KEY,
+        v TEXT NOT NULL
+      );
+    `);
+  }
+
+  close() {
+    try {
+      this.db.close();
+    } catch {}
+  }
+
+  // ==================== CAS Physical Paths ====================
+
+  getBlobFilePath(sha256, ext) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    const cleanExt = String(ext || 'bin').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
+    if (!SAFE_SHA_RE.test(cleanSha)) return null;
+    return path.join(this.blobsDir, cleanSha.slice(0, 2), `${cleanSha}.${cleanExt}`);
+  }
+
+  getHotThumbPath(sha256) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return null;
+    return path.join(this.hotThumbsDir, cleanSha.slice(0, 2), `${cleanSha}.jpg`);
+  }
+
+  getHotPreviewPath(sha256) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return null;
+    return path.join(this.hotPreviewsDir, cleanSha.slice(0, 2), `${cleanSha}.jpg`);
+  }
+
+  // ==================== Blobs (CAS + Hot/Cold Lifecycle) ====================
+
+  getBlob(sha256) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return null;
+    return this.db.prepare('SELECT * FROM blobs WHERE sha256 = ?').get(cleanSha) || null;
+  }
+
+  upsertBlob({
+    sha256,
+    ext,
+    mime,
+    media_kind,
+    size_bytes,
+    dhash = '',
+    hot_present = 1,
+    hot_path = '',
+    cold_status = 'pending',
+    cold_key = '',
+    nowMs = Date.now(),
+  }) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return null;
+    const existing = this.getBlob(cleanSha);
+    const nowIso = new Date(nowMs).toISOString();
+    if (existing) {
+      // Preserve verified archived status if already on Google Drive; revive hot_present if re-uploaded locally!
+      const nextHot = hot_present ? 1 : existing.hot_present;
+      const nextHotPath = hot_path || existing.hot_path;
+      const nextCold = existing.cold_status === 'archived'
+        ? 'archived'
+        : existing.cold_status === 'delete_pending'
+          ? (existing.cold_key ? 'archived' : 'pending')
+          : existing.cold_status;
+      this.db.prepare(`
+        UPDATE blobs
+        SET hot_present = ?, hot_path = ?, cold_status = ?, last_accessed_at = ?,
+            dhash = CASE WHEN ? != '' THEN ? ELSE dhash END
+        WHERE sha256 = ?
+      `).run(nextHot, nextHotPath, nextCold, nowMs, dhash, dhash, cleanSha);
+      return this.getBlob(cleanSha);
+    }
+
+    this.db.prepare(`
+      INSERT INTO blobs (
+        sha256, ext, mime, media_kind, size_bytes, dhash,
+        hot_present, hot_path, cold_status, cold_key, last_accessed_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      cleanSha,
+      ext,
+      mime,
+      media_kind,
+      Number(size_bytes || 0),
+      dhash || '',
+      hot_present ? 1 : 0,
+      hot_path || '',
+      cold_status || 'pending',
+      cold_key || '',
+      nowMs,
+      nowIso
+    );
+    return this.getBlob(cleanSha);
+  }
+
+  touchBlobAccess(sha256, nowMs = Date.now()) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return;
+    this.db.prepare('UPDATE blobs SET last_accessed_at = ? WHERE sha256 = ?').run(nowMs, cleanSha);
+  }
+
+  markBlobHotState(sha256, hotPresent, hotPath = '', nowMs = Date.now()) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return;
+    this.db.prepare(
+      'UPDATE blobs SET hot_present = ?, hot_path = ?, last_accessed_at = ? WHERE sha256 = ?'
+    ).run(hotPresent ? 1 : 0, hotPresent ? hotPath : '', nowMs, cleanSha);
+  }
+
+  countActiveLibraryRefsForSha(sha256) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return 0;
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM library_items WHERE sha256 = ?').get(cleanSha);
+    return Number(row?.cnt || 0);
+  }
+
+  markBlobDeletePendingOrRemove(sha256) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return { removedLocal: false, coldPending: false };
+    const blob = this.getBlob(cleanSha);
+    if (!blob) return { removedLocal: false, coldPending: false };
+
+    let removedLocal = false;
+    const localFile = blob.hot_path || this.getBlobFilePath(cleanSha, blob.ext);
+    if (localFile && fs.existsSync(localFile)) {
+      try {
+        fs.unlinkSync(localFile);
+        removedLocal = true;
+      } catch {}
+    }
+    const ht = this.getHotThumbPath(cleanSha);
+    if (ht && fs.existsSync(ht)) {
+      try { fs.unlinkSync(ht); } catch {}
+    }
+    const hp = this.getHotPreviewPath(cleanSha);
+    if (hp && fs.existsSync(hp)) {
+      try { fs.unlinkSync(hp); } catch {}
+    }
+
+    if (blob.cold_status === 'archived' && blob.cold_key) {
+      this.db.prepare(
+        "UPDATE blobs SET hot_present = 0, hot_path = '', cold_status = 'delete_pending' WHERE sha256 = ?"
+      ).run(cleanSha);
+      return { removedLocal, coldPending: true };
+    }
+    this.db.prepare('DELETE FROM blobs WHERE sha256 = ?').run(cleanSha);
+    return { removedLocal, coldPending: false };
+  }
+
+  getHotCacheStats() {
+    const row = this.db.prepare(`
+      SELECT
+        COUNT(*) AS total_blobs,
+        COALESCE(SUM(CASE WHEN hot_present = 1 THEN size_bytes ELSE 0 END), 0) AS hot_bytes,
+        COALESCE(SUM(CASE WHEN hot_present = 1 THEN 1 ELSE 0 END), 0) AS hot_count,
+        COALESCE(SUM(CASE WHEN cold_status = 'archived' THEN 1 ELSE 0 END), 0) AS archived_count,
+        COALESCE(SUM(CASE WHEN cold_status IN ('pending', 'archiving') THEN 1 ELSE 0 END), 0) AS pending_archive_count,
+        COALESCE(SUM(CASE WHEN hot_present = 0 AND cold_status = 'archived' THEN 1 ELSE 0 END), 0) AS cold_only_count,
+        COALESCE(SUM(CASE WHEN cold_status = 'archived' THEN size_bytes ELSE 0 END), 0) AS archived_bytes,
+        COALESCE(SUM(CASE WHEN cold_status = 'delete_pending' THEN 1 ELSE 0 END), 0) AS delete_pending_count
+      FROM blobs
+    `).get();
+    return {
+      total_blobs: Number(row?.total_blobs || 0),
+      hot_bytes: Number(row?.hot_bytes || 0),
+      hot_count: Number(row?.hot_count || 0),
+      archived_count: Number(row?.archived_count || 0),
+      archived_bytes: Number(row?.archived_bytes || 0),
+      pending_archive_count: Number(row?.pending_archive_count || 0),
+      cold_only_count: Number(row?.cold_only_count || 0),
+      delete_pending_count: Number(row?.delete_pending_count || 0),
+    };
+  }
+
+  claimBlobsForColdArchive(limit = 8, workerId = 'sg-gdrive', leaseMs = 20 * 60 * 1000, nowMs = Date.now()) {
+    const maxItems = Math.max(1, Math.min(32, Number(limit) || 8));
+    const nowIso = new Date(nowMs).toISOString();
+    const rows = this.db.prepare(`
+      SELECT * FROM blobs
+      WHERE hot_present = 1
+        AND cold_status IN ('pending', 'archiving', 'failed')
+        AND cold_attempts < 5
+      ORDER BY size_bytes DESC, created_at ASC
+      LIMIT ?
+    `).all(maxItems * 3);
+
+    const picked = [];
+    for (const r of rows) {
+      if (picked.length >= maxItems) break;
+      if (r.cold_status === 'archiving') {
+        const claimedMs = Date.parse(r.cold_claimed_at || '') || 0;
+        if (nowMs - claimedMs < leaseMs) continue;
+      }
+      const p = r.hot_path || this.getBlobFilePath(r.sha256, r.ext);
+      if (!p || !fs.existsSync(p)) continue;
+      picked.push(r);
+    }
+
+    const upd = this.db.prepare(`
+      UPDATE blobs
+      SET cold_status = 'archiving', cold_worker = ?, cold_claimed_at = ?, cold_attempts = cold_attempts + 1
+      WHERE sha256 = ?
+    `);
+    for (const r of picked) {
+      upd.run(String(workerId || 'sg-gdrive').slice(0, 64), nowIso, r.sha256);
+    }
+    return picked.map((r) => ({
+      sha256: r.sha256,
+      ext: r.ext,
+      mime: r.mime,
+      media_kind: r.media_kind,
+      size_bytes: Number(r.size_bytes || 0),
+      cold_key: `${r.sha256.slice(0, 2)}/${r.sha256}.${r.ext}`,
+      download_url: `/api/cold/blob/${r.sha256}`,
+    }));
+  }
+
+  ackColdArchive({ sha256, status = 'archived', cold_key = '', verified_sha256 = '', error = '', nowIso = new Date().toISOString() }) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    const blob = this.getBlob(cleanSha);
+    if (!blob) return { ok: false, error: 'Blob not found' };
+
+    if (status === 'archived') {
+      const vSha = String(verified_sha256 || '').trim().toLowerCase();
+      if (vSha !== cleanSha) {
+        return { ok: false, error: 'verified_sha256 mismatch; refusing to mark archived' };
+      }
+      const key = String(cold_key || `${cleanSha.slice(0, 2)}/${cleanSha}.${blob.ext}`).trim();
+      this.db.prepare(`
+        UPDATE blobs
+        SET cold_status = 'archived', cold_key = ?, cold_verified_at = ?, cold_error = ''
+        WHERE sha256 = ?
+      `).run(key, nowIso, cleanSha);
+      return { ok: true, cold_status: 'archived', cold_key: key };
+    }
+
+    const nextStatus = Number(blob.cold_attempts || 1) >= 5 ? 'failed' : 'pending';
+    this.db.prepare(`
+      UPDATE blobs
+      SET cold_status = ?, cold_claimed_at = '', cold_error = ?
+      WHERE sha256 = ?
+    `).run(nextStatus, String(error || 'archive failed').slice(0, 240), cleanSha);
+    return { ok: true, cold_status: nextStatus };
+  }
+
+  /**
+   * Selects hot blobs eligible for LRU eviction from Guangzhou SSD.
+   * Safety invariant: ONLY blobs with `hot_present = 1 AND cold_status = 'archived'` can EVER be evicted!
+   * Priority keeps starred items, recently uploaded (< protectRecentMs), and recently sent items warm
+   * unless `emergency = true` (disk pressure override, still strictly archived-only).
+   */
+  listEvictableBlobs({ protectRecentMs = 7 * 24 * 60 * 60 * 1000, emergency = false, nowMs = Date.now() } = {}) {
+    const cutoff = nowMs - protectRecentMs;
+    const rows = this.db.prepare(`
+      SELECT
+        b.*,
+        COALESCE(MAX(li.starred), 0) AS any_starred,
+        COALESCE(MAX(li.uploaded_at_ms), 0) AS newest_upload_ms,
+        COALESCE(MAX(li.last_sent_at_ms), 0) AS newest_sent_ms,
+        COALESCE(SUM(li.send_count), 0) AS total_sends
+      FROM blobs b
+      LEFT JOIN library_items li ON li.sha256 = b.sha256
+      WHERE b.hot_present = 1 AND b.cold_status = 'archived'
+      GROUP BY b.sha256
+      ORDER BY
+        any_starred ASC,
+        (CASE WHEN b.size_bytes > 536870912 THEN 0 ELSE 1 END) ASC,
+        total_sends ASC,
+        b.last_accessed_at ASC
+    `).all();
+
+    if (emergency) return rows;
+    return rows.filter((r) => {
+      if (Number(r.any_starred) > 0) return false;
+      // Giant videos (> 512 MiB) are always eligible for cold-offload right after verified archive
+      if (Number(r.size_bytes) > 512 * 1024 * 1024) return true;
+      if (Number(r.newest_upload_ms) >= cutoff) return false;
+      if (Number(r.newest_sent_ms) >= cutoff) return false;
+      return true;
+    });
+  }
+
+  listBlobsPendingColdDelete(limit = 50) {
+    return this.db.prepare(`
+      SELECT sha256, cold_key, ext, size_bytes
+      FROM blobs
+      WHERE cold_status = 'delete_pending' AND cold_key != ''
+      LIMIT ?
+    `).all(Math.max(1, Math.min(200, Number(limit) || 50)));
+  }
+
+  ackColdDelete(sha256) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return false;
+    const info = this.db.prepare("DELETE FROM blobs WHERE sha256 = ? AND cold_status = 'delete_pending'").run(cleanSha);
+    return Number(info.changes || 0) > 0;
+  }
+
+  // ==================== Library Items (Replaces catalog.json) ====================
+
+  _rowFromDb(r) {
+    if (!r) return null;
+    const extra = safeJsonParse(r.extra_json, {});
+    return {
+      ...extra,
+      id: r.id,
+      sha256: r.sha256 || '',
+      scope: r.scope || 'sample',
+      pool: r.pool || 'user_upload',
+      folder: r.folder || '未分类',
+      orig_name: r.orig_name || '',
+      ext: r.ext || 'jpg',
+      mime: r.mime || 'image/jpeg',
+      media_kind: r.media_kind || 'image',
+      size_bytes: Number(r.size_bytes || 0),
+      duration_ms: Number(r.duration_ms || 0),
+      w: Number(r.w || 0),
+      h: Number(r.h || 0),
+      cap: r.cap || '',
+      taken_at_ms: Number(r.taken_at_ms || 0),
+      uploaded_at_ms: Number(r.uploaded_at_ms || 0),
+      uploaded_at: r.uploaded_at || '',
+      uploaded_by: r.uploaded_by || '',
+      cat: r.cat || '',
+      brand: r.brand || '',
+      model: r.model || '',
+      year: r.year || '',
+      kit: r.kit || '',
+      parts: safeJsonParse(r.parts_json, []),
+      color: r.color || '',
+      standalone: Boolean(r.standalone),
+      summary: r.summary || '',
+      ocr_text: r.ocr_text || '',
+      aliases: safeJsonParse(r.aliases_json, []),
+      user_tags: safeJsonParse(r.user_tags_json, []),
+      blocked_tags: safeJsonParse(r.blocked_tags_json, []),
+      dhash: r.dhash || '',
+      conf: Number(r.conf || 0),
+      has_thumb: Boolean(r.has_thumb),
+      has_preview: Boolean(r.has_preview),
+      starred: Boolean(r.starred),
+      send_count: Number(r.send_count || 0),
+      last_sent_at_ms: Number(r.last_sent_at_ms || 0),
+      tag_status: r.tag_status || 'done',
+      tag_attempts: Number(r.tag_attempts || 0),
+      tag_claimed_at: r.tag_claimed_at || '',
+      tag_worker: r.tag_worker || '',
+      tag_model: r.tag_model || '',
+      tag_error: r.tag_error || '',
+      tagged_at: r.tagged_at || '',
+    };
+  }
+
+  listLibraryItems(libId) {
+    const rows = this.db.prepare(`
+      SELECT * FROM library_items
+      WHERE library_id = ?
+      ORDER BY uploaded_at_ms DESC, rowid DESC
+    `).all(libId);
+    return rows.map((r) => this._rowFromDb(r));
+  }
+
+  getLibraryItem(libId, itemId) {
+    const row = this.db.prepare(
+      'SELECT * FROM library_items WHERE library_id = ? AND LOWER(id) = LOWER(?)'
+    ).get(libId, String(itemId || '').trim());
+    return this._rowFromDb(row);
+  }
+
+  findLibraryItemByShaOrId(libId, sha256, itemId) {
+    const cleanSha = String(sha256 || '').trim().toLowerCase();
+    const cleanId = String(itemId || '').trim().toLowerCase();
+    if (cleanSha) {
+      const bySha = this.db.prepare(
+        'SELECT * FROM library_items WHERE library_id = ? AND LOWER(sha256) = ?'
+      ).get(libId, cleanSha);
+      if (bySha) return this._rowFromDb(bySha);
+    }
+    if (cleanId) {
+      const byId = this.db.prepare(
+        'SELECT * FROM library_items WHERE library_id = ? AND LOWER(id) = ?'
+      ).get(libId, cleanId);
+      if (byId) return this._rowFromDb(byId);
+    }
+    return null;
+  }
+
+  upsertLibraryItem(libId, row) {
+    const uploadedAt = row.uploaded_at || new Date().toISOString();
+    const uploadedAtMs = Number(row.uploaded_at_ms || Date.parse(uploadedAt) || Date.now());
+    const takenAtMs = Number(row.taken_at_ms || (row.cap ? Date.parse(row.cap) || 0 : 0) || uploadedAtMs);
+
+    const knownKeys = new Set([
+      'id', 'sha256', 'scope', 'pool', 'folder', 'orig_name', 'ext', 'mime', 'media_kind',
+      'size_bytes', 'duration_ms', 'w', 'h', 'cap', 'taken_at_ms', 'uploaded_at_ms', 'uploaded_at',
+      'uploaded_by', 'cat', 'brand', 'model', 'year', 'kit', 'parts', 'color', 'standalone',
+      'summary', 'ocr_text', 'aliases', 'user_tags', 'blocked_tags', 'dhash', 'conf',
+      'has_thumb', 'has_preview', 'starred', 'send_count', 'last_sent_at_ms',
+      'tag_status', 'tag_attempts', 'tag_claimed_at', 'tag_worker', 'tag_model', 'tag_error', 'tagged_at',
+      '_idx', '_autoTags', 'owner_id', 'library_id', 'library_name', 'media_origin',
+    ]);
+    const extra = {};
+    for (const [k, v] of Object.entries(row)) {
+      if (!knownKeys.has(k) && v !== undefined) extra[k] = v;
+    }
+
+    this.db.prepare(`
+      INSERT INTO library_items (
+        library_id, id, sha256, scope, pool, folder, orig_name, ext, mime, media_kind,
+        size_bytes, duration_ms, w, h, cap, taken_at_ms, uploaded_at_ms, uploaded_at, uploaded_by,
+        cat, brand, model, year, kit, parts_json, color, standalone, summary, ocr_text,
+        aliases_json, user_tags_json, blocked_tags_json, dhash, conf,
+        has_thumb, has_preview, starred, send_count, last_sent_at_ms,
+        tag_status, tag_attempts, tag_claimed_at, tag_worker, tag_model, tag_error, tagged_at, extra_json
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?
+      )
+      ON CONFLICT(library_id, id) DO UPDATE SET
+        sha256 = excluded.sha256,
+        scope = excluded.scope,
+        pool = excluded.pool,
+        folder = excluded.folder,
+        orig_name = excluded.orig_name,
+        ext = excluded.ext,
+        mime = excluded.mime,
+        media_kind = excluded.media_kind,
+        size_bytes = excluded.size_bytes,
+        duration_ms = excluded.duration_ms,
+        w = excluded.w,
+        h = excluded.h,
+        cap = excluded.cap,
+        taken_at_ms = excluded.taken_at_ms,
+        uploaded_at_ms = excluded.uploaded_at_ms,
+        uploaded_at = excluded.uploaded_at,
+        uploaded_by = excluded.uploaded_by,
+        cat = excluded.cat,
+        brand = excluded.brand,
+        model = excluded.model,
+        year = excluded.year,
+        kit = excluded.kit,
+        parts_json = excluded.parts_json,
+        color = excluded.color,
+        standalone = excluded.standalone,
+        summary = excluded.summary,
+        ocr_text = excluded.ocr_text,
+        aliases_json = excluded.aliases_json,
+        user_tags_json = excluded.user_tags_json,
+        blocked_tags_json = excluded.blocked_tags_json,
+        dhash = excluded.dhash,
+        conf = excluded.conf,
+        has_thumb = excluded.has_thumb,
+        has_preview = excluded.has_preview,
+        starred = excluded.starred,
+        send_count = excluded.send_count,
+        last_sent_at_ms = excluded.last_sent_at_ms,
+        tag_status = excluded.tag_status,
+        tag_attempts = excluded.tag_attempts,
+        tag_claimed_at = excluded.tag_claimed_at,
+        tag_worker = excluded.tag_worker,
+        tag_model = excluded.tag_model,
+        tag_error = excluded.tag_error,
+        tagged_at = excluded.tagged_at,
+        extra_json = excluded.extra_json
+    `).run(
+      libId,
+      String(row.id),
+      String(row.sha256 || '').toLowerCase(),
+      String(row.scope || 'sample'),
+      String(row.pool || 'user_upload'),
+      String(row.folder || '未分类'),
+      String(row.orig_name || ''),
+      String(row.ext || 'jpg'),
+      String(row.mime || 'image/jpeg'),
+      String(row.media_kind || 'image'),
+      Number(row.size_bytes || 0),
+      Number(row.duration_ms || 0),
+      Number(row.w || 0),
+      Number(row.h || 0),
+      String(row.cap || ''),
+      takenAtMs,
+      uploadedAtMs,
+      uploadedAt,
+      String(row.uploaded_by || ''),
+      String(row.cat || ''),
+      String(row.brand || ''),
+      String(row.model || ''),
+      String(row.year || ''),
+      String(row.kit || ''),
+      JSON.stringify(Array.isArray(row.parts) ? row.parts : []),
+      String(row.color || ''),
+      row.standalone ? 1 : 0,
+      String(row.summary || ''),
+      String(row.ocr_text || ''),
+      JSON.stringify(Array.isArray(row.aliases) ? row.aliases : []),
+      JSON.stringify(Array.isArray(row.user_tags) ? row.user_tags : []),
+      JSON.stringify(Array.isArray(row.blocked_tags) ? row.blocked_tags : []),
+      String(row.dhash || ''),
+      Number(row.conf || 0),
+      row.has_thumb ? 1 : 0,
+      row.has_preview ? 1 : 0,
+      row.starred ? 1 : 0,
+      Number(row.send_count || 0),
+      Number(row.last_sent_at_ms || 0),
+      String(row.tag_status || 'done'),
+      Number(row.tag_attempts || 0),
+      String(row.tag_claimed_at || ''),
+      String(row.tag_worker || ''),
+      String(row.tag_model || ''),
+      String(row.tag_error || ''),
+      String(row.tagged_at || ''),
+      JSON.stringify(extra)
+    );
+    return this.getLibraryItem(libId, row.id);
+  }
+
+  deleteLibraryItem(libId, itemId) {
+    const existing = this.getLibraryItem(libId, itemId);
+    if (!existing) return null;
+    this.db.prepare('DELETE FROM library_items WHERE library_id = ? AND LOWER(id) = LOWER(?)').run(libId, String(itemId));
+    return existing;
+  }
+
+  deleteAllLibraryItems(libId) {
+    const existing = this.listLibraryItems(libId);
+    this.db.prepare('DELETE FROM library_items WHERE library_id = ?').run(libId);
+    return existing;
+  }
+
+  markItemMediaFlag(libId, itemId, { hasThumb, hasPreview } = {}) {
+    const cur = this.getLibraryItem(libId, itemId);
+    if (!cur) return false;
+    const nextThumb = hasThumb !== undefined ? (hasThumb ? 1 : 0) : (cur.has_thumb ? 1 : 0);
+    const nextPreview = hasPreview !== undefined ? (hasPreview ? 1 : 0) : (cur.has_preview ? 1 : 0);
+    this.db.prepare(
+      'UPDATE library_items SET has_thumb = ?, has_preview = ? WHERE library_id = ? AND LOWER(id) = LOWER(?)'
+    ).run(nextThumb, nextPreview, libId, String(itemId));
+    return true;
+  }
+
+  // ==================== Tagging Queue Queries (Videos Strictly Manual!) ====================
+
+  getTaggingStats(libsMap, leaseMs = 10 * 60 * 1000, nowMs = Date.now()) {
+    let pending = 0;
+    let processing = 0;
+    let done = 0;
+    let failed = 0;
+    let disabled = 0;
+    let manual = 0;
+    let recentTaggedAt = '';
+
+    const rows = this.db.prepare(
+      'SELECT library_id, media_kind, tag_status, tag_claimed_at, tag_attempts, tagged_at FROM library_items'
+    ).all();
+
+    for (const r of rows) {
+      const lib = libsMap[r.library_id];
+      const aiOn = lib ? lib.ai_auto_classify !== false : true;
+      const st = String(r.tag_status || 'done');
+      if (st === 'done') {
+        done++;
+        if (r.tagged_at && r.tagged_at > recentTaggedAt) recentTaggedAt = r.tagged_at;
+      } else if (st === 'manual' || r.media_kind === 'video') {
+        manual++;
+      } else if (st === 'failed') {
+        failed++;
+      } else if (st === 'disabled' || !aiOn) {
+        disabled++;
+      } else if (st === 'processing') {
+        const claimedMs = Date.parse(r.tag_claimed_at || '') || 0;
+        if (nowMs - claimedMs >= leaseMs && Number(r.tag_attempts || 0) < 3) {
+          pending++;
+        } else {
+          processing++;
+        }
+      } else {
+        pending++;
+      }
+    }
+    return { pending, processing, done, failed, disabled, manual, recent_tagged_at: recentTaggedAt };
+  }
+
+  claimPendingTaggingItems(libsMap, limit = 10, workerId = 'worker', leaseMs = 10 * 60 * 1000, nowMs = Date.now()) {
+    const maxItems = Math.max(1, Math.min(30, Number(limit) || 10));
+    const nowIso = new Date(nowMs).toISOString();
+
+    const rows = this.db.prepare(`
+      SELECT * FROM library_items
+      WHERE media_kind != 'video'
+        AND tag_status IN ('pending', 'processing')
+        AND tag_attempts < 3
+      ORDER BY uploaded_at_ms ASC, rowid ASC
+    `).all();
+
+    const picked = [];
+    for (const r of rows) {
+      if (picked.length >= maxItems) break;
+      const lib = libsMap[r.library_id];
+      if (!lib || lib.ai_auto_classify === false) continue;
+      if (r.tag_status === 'processing') {
+        const claimedMs = Date.parse(r.tag_claimed_at || '') || 0;
+        if (nowMs - claimedMs < leaseMs) continue;
+      }
+      picked.push({ row: r, lib });
+    }
+
+    const upd = this.db.prepare(`
+      UPDATE library_items
+      SET tag_status = 'processing', tag_claimed_at = ?, tag_worker = ?, tag_attempts = tag_attempts + 1
+      WHERE library_id = ? AND id = ?
+    `);
+    const touchedLibs = new Set();
+    for (const p of picked) {
+      upd.run(nowIso, String(workerId || 'worker').slice(0, 64), p.row.library_id, p.row.id);
+      touchedLibs.add(p.row.library_id);
+    }
+    return {
+      touchedLibs: [...touchedLibs],
+      claimed: picked.map(({ row: r, lib }) => ({
+        library_id: r.library_id,
+        library_name: lib.name,
+        owner_id: lib.owner_id,
+        tag_profile: lib.tag_profile || 'universal',
+        scope: r.scope || (lib.kind === 'legacy_private' ? 'private_family' : 'sample'),
+        id: r.id,
+        ext: r.ext || 'jpg',
+        mime: r.mime || 'image/jpeg',
+        media_kind: r.media_kind || 'image',
+        folder: r.folder || '',
+        orig_name: r.orig_name || '',
+        size_bytes: Number(r.size_bytes || 0),
+        duration_ms: Number(r.duration_ms || 0),
+        has_thumb: Boolean(r.has_thumb),
+        has_preview: Boolean(r.has_preview),
+        uploaded_at: r.uploaded_at || '',
+        media_url: `/api/tagging/media/${r.library_id}/${r.id}?variant=auto`,
+        thumb_url: `/api/tagging/media/${r.library_id}/${r.id}?variant=thumb`,
+        original_url: `/api/tagging/media/${r.library_id}/${r.id}?variant=original`,
+      })),
+    };
+  }
+
+  // ==================== 12 GB Chunked Resumable Upload Sessions ====================
+
+  createUploadSession({
+    userId,
+    targetLibIds,
+    origName,
+    folder,
+    ext,
+    mime,
+    mediaKind,
+    totalBytes,
+    chunkSize,
+    totalChunks,
+    expectedSha256 = '',
+    width = 0,
+    height = 0,
+    durationMs = 0,
+    takenAtMs = 0,
+    nowMs = Date.now(),
+  }) {
+    const sessionId = `up_${crypto.randomBytes(10).toString('hex')}`;
+    const tempFilePath = path.join(this.chunksDir, `${sessionId}.part`);
+    // Create empty file so random-offset chunk writes (`flags: 'r+'`) work reliably
+    fs.closeSync(fs.openSync(tempFilePath, 'w'));
+
+    this.db.prepare(`
+      INSERT INTO upload_sessions (
+        session_id, user_id, target_lib_ids_json, orig_name, folder, ext, mime, media_kind,
+        total_bytes, chunk_size, total_chunks, expected_sha256, width, height, duration_ms, taken_at_ms,
+        received_chunks_json, temp_file_path, status, created_at_ms, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, 'uploading', ?, ?)
+    `).run(
+      sessionId,
+      userId,
+      JSON.stringify(targetLibIds),
+      origName,
+      folder,
+      ext,
+      mime,
+      mediaKind,
+      Number(totalBytes),
+      Number(chunkSize),
+      Number(totalChunks),
+      String(expectedSha256 || '').toLowerCase(),
+      Number(width || 0),
+      Number(height || 0),
+      Number(durationMs || 0),
+      Number(takenAtMs || 0),
+      tempFilePath,
+      nowMs,
+      nowMs
+    );
+    return this.getUploadSession(sessionId);
+  }
+
+  _hydrateSession(r) {
+    if (!r) return null;
+    return {
+      ...r,
+      target_lib_ids: safeJsonParse(r.target_lib_ids_json, []),
+      received_chunks: safeJsonParse(r.received_chunks_json, []),
+      total_bytes: Number(r.total_bytes || 0),
+      chunk_size: Number(r.chunk_size || 0),
+      total_chunks: Number(r.total_chunks || 0),
+      width: Number(r.width || 0),
+      height: Number(r.height || 0),
+      duration_ms: Number(r.duration_ms || 0),
+      taken_at_ms: Number(r.taken_at_ms || 0),
+    };
+  }
+
+  getUploadSession(sessionId) {
+    const row = this.db.prepare('SELECT * FROM upload_sessions WHERE session_id = ?').get(String(sessionId || ''));
+    return this._hydrateSession(row);
+  }
+
+  findResumableUploadSession(userId, expectedSha256, totalBytes) {
+    const cleanSha = String(expectedSha256 || '').trim().toLowerCase();
+    if (!SAFE_SHA_RE.test(cleanSha)) return null;
+    const row = this.db.prepare(`
+      SELECT * FROM upload_sessions
+      WHERE user_id = ? AND expected_sha256 = ? AND total_bytes = ? AND status = 'uploading'
+      ORDER BY updated_at_ms DESC LIMIT 1
+    `).get(userId, cleanSha, Number(totalBytes));
+    const s = this._hydrateSession(row);
+    if (s && !fs.existsSync(s.temp_file_path)) {
+      this.abortUploadSession(s.session_id);
+      return null;
+    }
+    return s;
+  }
+
+  markChunkReceived(sessionId, chunkIndex, nowMs = Date.now()) {
+    const s = this.getUploadSession(sessionId);
+    if (!s || s.status !== 'uploading') return null;
+    const set = new Set(s.received_chunks);
+    set.add(Number(chunkIndex));
+    const arr = [...set].sort((a, b) => a - b);
+    this.db.prepare(
+      'UPDATE upload_sessions SET received_chunks_json = ?, updated_at_ms = ? WHERE session_id = ?'
+    ).run(JSON.stringify(arr), nowMs, sessionId);
+    return { ...s, received_chunks: arr };
+  }
+
+  completeUploadSession(sessionId, nowMs = Date.now()) {
+    this.db.prepare(
+      "UPDATE upload_sessions SET status = 'completed', updated_at_ms = ? WHERE session_id = ?"
+    ).run(nowMs, sessionId);
+  }
+
+  abortUploadSession(sessionId) {
+    const s = this.getUploadSession(sessionId);
+    if (s?.temp_file_path && fs.existsSync(s.temp_file_path)) {
+      try { fs.unlinkSync(s.temp_file_path); } catch {}
+    }
+    this.db.prepare('DELETE FROM upload_sessions WHERE session_id = ?').run(String(sessionId || ''));
+  }
+
+  purgeStaleUploadSessions(maxAgeMs = 24 * 60 * 60 * 1000, nowMs = Date.now()) {
+    const cutoff = nowMs - maxAgeMs;
+    const stale = this.db.prepare(
+      "SELECT session_id, temp_file_path FROM upload_sessions WHERE status = 'uploading' AND updated_at_ms < ?"
+    ).all(cutoff);
+    for (const s of stale) {
+      if (s.temp_file_path && fs.existsSync(s.temp_file_path)) {
+        try { fs.unlinkSync(s.temp_file_path); } catch {}
+      }
+      this.db.prepare('DELETE FROM upload_sessions WHERE session_id = ?').run(s.session_id);
+    }
+    return stale.length;
+  }
+
+  exportSnapshot() {
+    return {
+      exported_at: new Date().toISOString(),
+      schema_version: 3,
+      blobs: this.db.prepare('SELECT * FROM blobs').all(),
+      library_items: this.db.prepare('SELECT * FROM library_items').all().map((r) => ({
+        library_id: r.library_id,
+        ...this._rowFromDb(r),
+      })),
+      legacy_item_prefs: this.db.prepare('SELECT * FROM legacy_item_prefs').all(),
+      quick_tags: this.db.prepare('SELECT * FROM quick_tags').all(),
+    };
+  }
+}

@@ -54,8 +54,9 @@ async function api(p, opts = {}) {
   return { status: res.status, headers: res.headers, text, json };
 }
 
-// Tiny valid JPEG & MP4 payloads
+// Tiny valid JPEG, GIF & MP4 payloads
 const fakeJpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(200, 0x41), Buffer.from([0xff, 0xd9])]);
+const fakeGif = Buffer.concat([Buffer.from('GIF89a'), Buffer.alloc(150, 0x33)]);
 const fakeThumb = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(120, 0x42), Buffer.from([0xff, 0xd9])]);
 const fakeMp4 = Buffer.concat([Buffer.from('00000018667479706d70343200000000', 'hex'), Buffer.alloc(240, 0x55)]);
 
@@ -90,10 +91,11 @@ try {
     assert.ok(libAiOff);
   });
 
-  // 2. Upload meme JPG + car-part MP4 (+ thumb) into AI-on, and 1 JPG into AI-off
+  // 2. Upload meme JPG + car-part GIF (+ thumb) + manual-only MP4 into AI-on, and 1 JPG into AI-off
   let jpgId;
+  let gifId;
   let mp4Id;
-  await test('Upload image + video into AI-on library and image into AI-off library', async () => {
+  await test('Upload image + GIF + manual-only video into AI-on library and image into AI-off library', async () => {
     const shaJpg = crypto.createHash('sha256').update(fakeJpg).digest('hex');
     const rJpg = await api('/api/sync/upload', {
       method: 'POST',
@@ -112,6 +114,32 @@ try {
     assert.equal(rJpg.json.item.tag_status, 'pending');
     jpgId = rJpg.json.id;
 
+    const shaGif = crypto.createHash('sha256').update(fakeGif).digest('hex');
+    const rGif = await api('/api/sync/upload', {
+      method: 'POST',
+      headers: {
+        'X-API-Token': OWNER_TOKEN,
+        'X-Library-Ids': libAiOn.id,
+        'Content-Type': 'image/gif',
+        'X-Mime-Type': 'image/gif',
+        'X-File-Sha256': shaGif,
+        'X-Folder': encodeURIComponent('测试相册'),
+        'X-Filename': encodeURIComponent('headlight.gif'),
+      },
+      body: fakeGif,
+    });
+    assert.equal(rGif.status, 201);
+    assert.equal(rGif.json.item.tag_status, 'pending');
+    gifId = rGif.json.id;
+
+    const rTh = await api(`/api/sync/thumb?id=${gifId}&library_ids=${libAiOn.id}`, {
+      method: 'POST',
+      headers: { 'X-API-Token': OWNER_TOKEN, 'Content-Type': 'image/jpeg' },
+      body: fakeThumb,
+    });
+    assert.equal(rTh.status, 200);
+
+    // Upload MP4 -> V3 T3: video is strictly manual-only (tag_status='manual', never auto-claimed!)
     const shaMp4 = crypto.createHash('sha256').update(fakeMp4).digest('hex');
     const rMp4 = await api('/api/sync/upload', {
       method: 'POST',
@@ -121,21 +149,15 @@ try {
         'Content-Type': 'video/mp4',
         'X-Mime-Type': 'video/mp4',
         'X-File-Sha256': shaMp4,
-        'X-Folder': encodeURIComponent('测试相册'),
+        'X-Folder': encodeURIComponent('视频目录'),
         'X-Filename': encodeURIComponent('headlight.mp4'),
         'X-Duration-Ms': '9000',
       },
       body: fakeMp4,
     });
     assert.equal(rMp4.status, 201);
+    assert.equal(rMp4.json.item.tag_status, 'manual');
     mp4Id = rMp4.json.id;
-
-    const rTh = await api(`/api/sync/thumb?id=${mp4Id}&library_ids=${libAiOn.id}`, {
-      method: 'POST',
-      headers: { 'X-API-Token': OWNER_TOKEN, 'Content-Type': 'image/jpeg' },
-      body: fakeThumb,
-    });
-    assert.equal(rTh.status, 200);
 
     // Upload to AI-off library -> must stay tag_status='disabled' and NOT be claimable
     const fakeJpg2 = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(180, 0x43), Buffer.from([0xff, 0xd9])]);
@@ -168,10 +190,11 @@ try {
     const taggerStatus = await api('/api/tagging/status', { headers: { 'X-API-Token': TAGGER_TOKEN } });
     assert.equal(taggerStatus.status, 200);
     assert.equal(taggerStatus.json.pending, 2);
+    assert.equal(taggerStatus.json.manual, 1);
     assert.equal(taggerStatus.json.disabled, 1);
   });
 
-  // 4. Claim pending items, download media (original for small JPG, JPEG thumb for MP4), verify double-claim yields 0
+  // 4. Claim pending items, download media (original for small JPG, JPEG thumb for GIF), verify video is skipped
   await test('Claim batch + auto media variant download + lease exclusivity', async () => {
     const c1 = await api('/api/tagging/claim', {
       method: 'POST',
@@ -180,6 +203,7 @@ try {
     });
     assert.equal(c1.status, 200);
     assert.equal(c1.json.claimed, 2);
+    assert.equal(c1.json.items.some((x) => x.id === mp4Id), false);
 
     // Second immediate claim should return 0 (items are leased)
     const c2 = await api('/api/tagging/claim', {
@@ -190,19 +214,19 @@ try {
     assert.equal(c2.status, 200);
     assert.equal(c2.json.claimed, 0);
 
-    // Fetch auto media for JPG (returns full crisp 206B original) and MP4 (returns 126B JPEG thumb!)
+    // Fetch auto media for JPG (returns full crisp 206B original) and GIF (returns 126B JPEG thumb!)
     const mJpg = await fetch(`${baseUrl}/api/tagging/media/${libAiOn.id}/${jpgId}?variant=auto`, {
       headers: { 'X-API-Token': TAGGER_TOKEN },
     });
     assert.equal(mJpg.status, 200);
     assert.equal((await mJpg.arrayBuffer()).byteLength, fakeJpg.length);
 
-    const mMp4 = await fetch(`${baseUrl}/api/tagging/media/${libAiOn.id}/${mp4Id}?variant=auto`, {
+    const mGif = await fetch(`${baseUrl}/api/tagging/media/${libAiOn.id}/${gifId}?variant=auto`, {
       headers: { 'X-API-Token': TAGGER_TOKEN },
     });
-    assert.equal(mMp4.status, 200);
-    assert.equal(mMp4.headers.get('content-type'), 'image/jpeg');
-    assert.equal((await mMp4.arrayBuffer()).byteLength, fakeThumb.length);
+    assert.equal(mGif.status, 200);
+    assert.equal(mGif.headers.get('content-type'), 'image/jpeg');
+    assert.equal((await mGif.arrayBuffer()).byteLength, fakeThumb.length);
   });
 
   // 5. Lease expiration auto-reclaims stale 'processing' items (simulates worker crash!)
@@ -238,7 +262,7 @@ try {
           },
           {
             library_id: libAiOn.id,
-            id: mp4Id,
+            id: gifId,
             category: 'car_mod_sample',
             brand: '奔驰',
             model: 'G级',
@@ -246,7 +270,7 @@ try {
             color: '黑色',
             standalone: true,
             aliases: ['大G大灯', '车灯总成', '改装大灯'],
-            summary: '奔驰大G黑色圆形改装大灯总成未装车实物视频',
+            summary: '奔驰大G黑色圆形改装大灯总成未装车实物动图',
             confidence: 'high',
           },
         ],
@@ -265,13 +289,13 @@ try {
     assert.equal(sOcr.json.items[0].tag_status, 'done');
     assert.equal(sOcr.json.items[0].ocr_text, '如何装糖哄用户开心');
 
-    // Search by homophone car term on video! ("大鸡大灯" -> 大G + 大灯!)
+    // Search by homophone car term on GIF! ("大鸡大灯" -> 大G + 大灯!)
     const sCar = await api(`/api/search?q=${encodeURIComponent('大鸡大灯')}`, {
       headers: { 'X-API-Token': OWNER_TOKEN },
     });
     assert.equal(sCar.status, 200);
     assert.equal(sCar.json.total, 1);
-    assert.equal(sCar.json.items[0].id, mp4Id);
+    assert.equal(sCar.json.items[0].id, gifId);
     assert.equal(sCar.json.items[0].brand, '奔驰');
 
     // Search by original user album folder still works after AI overwrote summary!
@@ -300,7 +324,7 @@ try {
       ['紫发猫耳', jpgId],
       ['猫耳', jpgId],
       ['如何装糖哄用户开心', jpgId],
-      ['发一下大G大灯', mp4Id],
+      ['发一下大G大灯', gifId],
     ];
     for (const [sentence, expectedId] of positiveCases) {
       const r = await api(`/api/search?mode=sentence&q=${encodeURIComponent(sentence)}`, {

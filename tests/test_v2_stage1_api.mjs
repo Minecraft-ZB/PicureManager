@@ -122,7 +122,7 @@ try {
   // 1. Health
   const h = await reqJson('/health');
   assert.equal(h.status, 200);
-  assert.ok(h.json.version.startsWith('v2-stage'));
+  assert.ok(/^v[23]-stage/.test(h.json.version));
   assert.equal(h.json.sample_active, 2);
   assert.equal(h.json.private_active, 1);
 

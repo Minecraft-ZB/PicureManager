@@ -25,6 +25,9 @@ const PORT = Number(process.env.PORT || 8088);
 const API_TOKEN = (process.env.PM_API_TOKEN || '').trim();
 const STAFF_TOKEN = (process.env.PM_STAFF_TOKEN || '').trim();
 const TAGGER_TOKEN = (process.env.PM_TAGGER_TOKEN || '').trim();
+const COLD_TOKEN = (process.env.PM_COLD_TOKEN || '').trim();
+const COLD_BRIDGE_URL = (process.env.PM_COLD_BRIDGE_URL || '').trim().replace(/\/+$/, '');
+const COLD_BRIDGE_TOKEN = (process.env.PM_COLD_BRIDGE_TOKEN || COLD_TOKEN || '').trim();
 const VISION_API_URL = (process.env.PM_VISION_API_URL || '').trim();
 const VISION_API_KEY = (process.env.PM_VISION_API_KEY || '').trim();
 const VISION_MODEL = (process.env.PM_VISION_MODEL || '').trim();
@@ -35,8 +38,15 @@ const APK_ROOT = path.resolve(process.env.APK_ROOT || '/data/apk');
 const USERS_ROOT = path.resolve(process.env.USERS_ROOT || '/data/users');
 const CATALOG_PATH = path.resolve(process.env.CATALOG_PATH || '/data/catalog/search_catalog.json');
 const INDEX_HTML_PATH = path.join(__dirname, 'public', 'index.html');
-const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES || 100 * 1024 * 1024);
+const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES || 12 * 1024 * 1024 * 1024); // 12 GiB max single video/file
+const SINGLE_UPLOAD_MAX_BYTES = Number(process.env.PM_SINGLE_UPLOAD_MAX_BYTES || 128 * 1024 * 1024); // 128 MiB single-shot; larger uses chunked resumable
 const MAX_THUMB_BYTES = 1024 * 1024;
+const MAX_PREVIEW_BYTES = 5 * 1024 * 1024;
+const HYDRATE_MAX_BYTES = Number(process.env.PM_HYDRATE_MAX_BYTES || 512 * 1024 * 1024); // <=512 MiB hydrates to SSD; >512 MiB streams directly
+const DISK_RESERVE_BYTES = Number(process.env.PM_DISK_RESERVE_BYTES || 4 * 1024 * 1024 * 1024); // Keep >=4 GiB safety margin on SSD
+const DEFAULT_CHUNK_SIZE = 16 * 1024 * 1024; // 16 MiB chunks for resumable uploads
+const MIN_CHUNK_SIZE = 64 * 1024; // 64 KiB min (also convenient for unit tests)
+const MAX_CHUNK_SIZE = 32 * 1024 * 1024; // 32 MiB max per chunk
 
 if (!API_TOKEN || API_TOKEN.length < 8) {
   console.error('FATAL: PM_API_TOKEN must be set (>= 8 chars)');
@@ -336,6 +346,21 @@ function resolveAuth(req, urlObj) {
         rawSessionToken: '',
       };
     }
+    if (COLD_TOKEN && safeEq(tok, COLD_TOKEN)) {
+      return {
+        userId: 'cold_bridge',
+        role: 'cold',
+        isOwner: false,
+        isCold: true,
+        canAccessPrivate: false,
+        email: '',
+        displayName: 'Google云盘冷存桥',
+        quotaMaxItems: 0,
+        quotaMaxBytes: 0,
+        authType: 'cold_token',
+        rawSessionToken: '',
+      };
+    }
     if (STAFF_TOKEN && safeEq(tok, STAFF_TOKEN)) {
       return {
         userId: 'owner',
@@ -513,7 +538,9 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
   if (item.media_origin === 'lib') {
     thumbUrl = `/media/lib/${libId}/thumbs/${item.id}.jpg`;
     originalUrl = `/media/lib/${libId}/originals/${item.id}.${ext}`;
-    previewUrl = originalUrl;
+    previewUrl = mediaKind === 'image' && item.has_preview
+      ? `/media/lib/${libId}/previews/${item.id}.jpg`
+      : originalUrl;
   } else {
     const mediaPrefix = isPriv ? '/media/private' : '/media/samples';
     thumbUrl = `${mediaPrefix}/thumbs/${item.id}.jpg`;
@@ -546,6 +573,14 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
     standalone: Boolean(item.standalone),
     summary: item.summary || '',
     ocr_text: item.ocr_text || '',
+    user_tags: Array.isArray(item.user_tags) ? item.user_tags : [],
+    blocked_tags: Array.isArray(item.blocked_tags) ? item.blocked_tags : [],
+    starred: Boolean(item.starred),
+    send_count: Number(item.send_count || 0),
+    taken_at_ms: Number(item.taken_at_ms || 0),
+    has_preview: Boolean(item.has_preview),
+    hot_present: item.hot_present !== false,
+    cold_status: item.cold_status || 'hot_only',
     conf: item.conf || 0,
     w: item.w || 0,
     h: item.h || 0,
@@ -682,38 +717,236 @@ function serveValidatedFile(req, res, full, allowedRootDir, cacheControl = 'priv
   fs.createReadStream(resolvedFull).pipe(res);
 }
 
+function getAvailableDiskBytes(targetDir = USERS_ROOT) {
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync(targetDir);
+      return Number(st.bavail || 0) * Number(st.bsize || 0);
+    }
+  } catch {}
+  return Number.MAX_SAFE_INTEGER;
+}
+
+function ensureDiskHeadroomForUpload(incomingBytes) {
+  const avail = getAvailableDiskBytes(USERS_ROOT);
+  const neededFree = Number(incomingBytes || 0) + DISK_RESERVE_BYTES;
+  if (avail >= neededFree) return { ok: true, available_bytes: avail, pruned: 0 };
+  const deficit = neededFree - avail;
+  const pr = usersStore.pruneHotCache({ freeBytesNeeded: deficit, emergency: true });
+  const afterAvail = getAvailableDiskBytes(USERS_ROOT);
+  return { ok: afterAvail >= Number(incomingBytes || 0) + 512 * 1024 * 1024, available_bytes: afterAvail, pruned: pr.evicted };
+}
+
+function streamChunkToFileOffset(req, filePath, offset, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const out = fs.createWriteStream(filePath, { flags: 'r+', start: offset });
+    const hash = crypto.createHash('sha256');
+    let bytes = 0;
+    let settled = false;
+
+    function fail(err) {
+      if (settled) return;
+      settled = true;
+      try { out.destroy(); } catch {}
+      reject(err);
+    }
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      bytes += chunk.length;
+      if (bytes > maxBytes) {
+        const err = new Error('LIMIT_EXCEEDED');
+        err.code = 'LIMIT_EXCEEDED';
+        req.pause();
+        fail(err);
+        return;
+      }
+      hash.update(chunk);
+      if (!out.write(chunk)) {
+        req.pause();
+        out.once('drain', () => {
+          if (!settled) req.resume();
+        });
+      }
+    });
+
+    req.on('aborted', () => fail(new Error('CLIENT_ABORTED')));
+    req.on('error', fail);
+    out.on('error', fail);
+
+    req.on('end', () => {
+      if (settled) return;
+      out.end(() => {
+        if (settled) return;
+        settled = true;
+        resolve({ bytes, sha256: hash.digest('hex') });
+      });
+    });
+  });
+}
+
+function hashFileAsync(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
+    let bytes = 0;
+    stream.on('data', (chunk) => {
+      bytes += chunk.length;
+      hash.update(chunk);
+    });
+    stream.on('error', reject);
+    stream.on('end', () => resolve({ bytes, sha256: hash.digest('hex') }));
+  });
+}
+
+// Single-flight cold-hydration lock so parallel requests for the same evicted blob share one pull!
+const inflightHydrations = new Map();
+
+async function hydrateColdBlob(blob) {
+  if (!COLD_BRIDGE_URL) {
+    const err = new Error('冷存回源桥未配置（PM_COLD_BRIDGE_URL）');
+    err.statusCode = 503;
+    throw err;
+  }
+  const sha = blob.sha256;
+  if (inflightHydrations.has(sha)) {
+    return inflightHydrations.get(sha);
+  }
+  const promise = (async () => {
+    const dstPath = usersStore.db.getBlobFilePath(sha, blob.ext);
+    fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+    const tmpPath = `${dstPath}.hydrate_${process.pid}_${Date.now()}.tmp`;
+    ensureDiskHeadroomForUpload(Number(blob.size_bytes || 0));
+
+    const headers = {};
+    if (COLD_BRIDGE_TOKEN) headers['X-API-Token'] = COLD_BRIDGE_TOKEN;
+    const resp = await fetch(`${COLD_BRIDGE_URL}/blob/${sha}?key=${encodeURIComponent(blob.cold_key || '')}`, {
+      headers,
+    });
+    if (!resp.ok || !resp.body) {
+      const err = new Error(`冷存回源失败（HTTP ${resp.status}）`);
+      err.statusCode = 502;
+      throw err;
+    }
+
+    const out = fs.createWriteStream(tmpPath, { mode: 0o640 });
+    const hash = crypto.createHash('sha256');
+    try {
+      for await (const chunk of resp.body) {
+        const buf = Buffer.from(chunk);
+        hash.update(buf);
+        if (!out.write(buf)) {
+          await new Promise((r) => out.once('drain', r));
+        }
+      }
+      await new Promise((resolve, reject) => {
+        out.end((err) => (err ? reject(err) : resolve()));
+      });
+      const gotSha = hash.digest('hex');
+      if (gotSha !== sha) {
+        try { fs.unlinkSync(tmpPath); } catch {}
+        const err = new Error('冷存回源 SHA-256 校验失败');
+        err.statusCode = 502;
+        throw err;
+      }
+      fs.renameSync(tmpPath, dstPath);
+      usersStore.db.markBlobHotState(sha, true, dstPath, Date.now());
+      setImmediate(() => {
+        try { usersStore.pruneHotCache(); } catch {}
+      });
+      return dstPath;
+    } catch (err) {
+      try { out.destroy(); } catch {}
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+      throw err;
+    }
+  })();
+
+  inflightHydrations.set(sha, promise);
+  try {
+    return await promise;
+  } finally {
+    inflightHydrations.delete(sha);
+  }
+}
+
+async function proxyColdBlobStream(req, res, blob) {
+  if (!COLD_BRIDGE_URL) {
+    return sendJson(res, 503, { error: '超大冷视频回源桥未配置（PM_COLD_BRIDGE_URL）' });
+  }
+  const headers = {};
+  if (COLD_BRIDGE_TOKEN) headers['X-API-Token'] = COLD_BRIDGE_TOKEN;
+  if (req.headers.range) headers.Range = req.headers.range;
+  const upstream = await fetch(`${COLD_BRIDGE_URL}/blob/${blob.sha256}?key=${encodeURIComponent(blob.cold_key || '')}`, {
+    method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+    headers,
+  });
+  if (!upstream.ok && upstream.status !== 206) {
+    return sendJson(res, 502, { error: `冷存流式代理失败（HTTP ${upstream.status}）` });
+  }
+  const respHeaders = {
+    'Content-Type': blob.mime || EXT_MIME_MAP[blob.ext] || 'application/octet-stream',
+    'Accept-Ranges': 'bytes',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Storage-Tier': 'cold-stream',
+    'Cache-Control': 'private, max-age=86400',
+  };
+  for (const h of ['content-length', 'content-range']) {
+    const v = upstream.headers.get(h);
+    if (v) respHeaders[h] = v;
+  }
+  res.writeHead(upstream.status, respHeaders);
+  if (req.method === 'HEAD' || !upstream.body) {
+    return res.end();
+  }
+  try {
+    for await (const chunk of upstream.body) {
+      if (res.destroyed) break;
+      if (!res.write(Buffer.from(chunk))) {
+        await new Promise((r) => res.once('drain', r));
+      }
+    }
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+}
+
 function resolveTaggingMediaFile(libId, assetId, variant = 'auto') {
-  const root = usersStore.getCustomLibMediaRoot(libId);
-  if (!root) return null;
-  const row = usersStore.getCustomLibItems(libId).find((it) => it.id === assetId);
+  const row = usersStore.db.getLibraryItem(libId, assetId);
   if (!row) return null;
 
-  const thumbPath = path.join(root, 'thumbs', `${assetId}.jpg`);
-  const origPath = path.join(root, 'originals', `${assetId}.${row.ext}`);
-  const hasThumb = fs.existsSync(thumbPath);
-  const hasOrig = fs.existsSync(origPath);
+  const thRes = usersStore.resolveThumbFile(libId, assetId);
+  const pvRes = usersStore.resolvePreviewFile(libId, assetId);
+  const origRes = usersStore.resolveOriginalAsset(libId, assetId);
+  const hasThumb = Boolean(thRes?.filePath);
+  const hasPreview = Boolean(pvRes?.filePath);
+  const hasOrig = origRes.status === 'hot' && Boolean(origRes.filePath);
 
   if (variant === 'thumb') {
-    if (hasThumb) return { filePath: thumbPath, rootDir: root, mime: 'image/jpeg' };
-    if (hasOrig && row.media_kind !== 'video') return { filePath: origPath, rootDir: root, mime: row.mime || 'image/jpeg' };
+    if (hasThumb) return { filePath: thRes.filePath, rootDir: thRes.rootDir, mime: 'image/jpeg' };
+    if (hasPreview) return { filePath: pvRes.filePath, rootDir: pvRes.rootDir, mime: 'image/jpeg' };
+    if (hasOrig && row.media_kind !== 'video') return { filePath: origRes.filePath, rootDir: origRes.rootDir, mime: row.mime || 'image/jpeg' };
     return null;
   }
   if (variant === 'original') {
-    if (hasOrig) return { filePath: origPath, rootDir: root, mime: row.mime || 'application/octet-stream' };
+    if (hasOrig) return { filePath: origRes.filePath, rootDir: origRes.rootDir, mime: row.mime || 'application/octet-stream' };
     return null;
   }
 
-  // auto: crisp original for static images <= 4MB (maximizes OCR/detail accuracy), JPEG thumb for videos/GIFs/large files
+  // auto: crisp compressed 2048px preview OR original <= 4MB for static images; JPEG thumb for GIFs/large files
+  if (row.media_kind === 'image' && hasPreview) {
+    return { filePath: pvRes.filePath, rootDir: pvRes.rootDir, mime: 'image/jpeg' };
+  }
   const supportedDirectImage = row.media_kind === 'image' && ['jpg', 'jpeg', 'png', 'webp'].includes(String(row.ext || '').toLowerCase());
   if (supportedDirectImage && hasOrig) {
     try {
-      if (fs.statSync(origPath).size <= 4 * 1024 * 1024) {
-        return { filePath: origPath, rootDir: root, mime: row.mime || 'image/jpeg' };
+      if (fs.statSync(origRes.filePath).size <= 4 * 1024 * 1024) {
+        return { filePath: origRes.filePath, rootDir: origRes.rootDir, mime: row.mime || 'image/jpeg' };
       }
     } catch {}
   }
-  if (hasThumb) return { filePath: thumbPath, rootDir: root, mime: 'image/jpeg' };
-  if (hasOrig && row.media_kind !== 'video') return { filePath: origPath, rootDir: root, mime: row.mime || 'image/jpeg' };
+  if (hasThumb) return { filePath: thRes.filePath, rootDir: thRes.rootDir, mime: 'image/jpeg' };
+  if (hasOrig && row.media_kind !== 'video') return { filePath: origRes.filePath, rootDir: origRes.rootDir, mime: row.mime || 'image/jpeg' };
   return null;
 }
 
@@ -853,7 +1086,7 @@ fToken.addEventListener('submit', async (e) => {
 </html>`;
 
 export function createAppServer() {
-  return http.createServer(async (req, res) => {
+  const srv = http.createServer(async (req, res) => {
     try {
       const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
       const pathname = urlObj.pathname;
@@ -862,11 +1095,13 @@ export function createAppServer() {
         const legacy = getActiveLegacyCounts();
         return sendJson(res, 200, {
           status: 'ok',
-          version: 'v2-stage3-tagging',
+          version: 'v3-stage1-storage',
           loaded_at: state.loadedAt,
           sample_active: legacy.sample,
           private_active: legacy.private,
           max_upload_bytes: MAX_UPLOAD_BYTES,
+          single_upload_max_bytes: SINGLE_UPLOAD_MAX_BYTES,
+          cold_bridge_configured: Boolean(COLD_BRIDGE_URL),
         });
       }
 
@@ -960,6 +1195,10 @@ export function createAppServer() {
       // Least-privilege lock: dedicated PM_TAGGER_TOKEN may ONLY access /api/tagging/*
       if (auth.role === 'tagger' && !pathname.startsWith('/api/tagging/')) {
         return sendJson(res, 403, { error: 'Forbidden: tagger token is restricted to /api/tagging/*' });
+      }
+      // Least-privilege lock: dedicated PM_COLD_TOKEN may ONLY access /api/cold/*
+      if (auth.role === 'cold' && !pathname.startsWith('/api/cold/')) {
+        return sendJson(res, 403, { error: 'Forbidden: cold storage token is restricted to /api/cold/*' });
       }
 
       if (pathname === '/api/auth/me' && req.method === 'GET') {
@@ -1193,20 +1432,47 @@ export function createAppServer() {
           return serveMediaFile(req, res, root, sub, `${entry.item_id}.jpg`);
         }
         const trashDir = usersStore.getTrashItemDir(entry.trash_id);
-        if (!trashDir || !fs.existsSync(trashDir)) {
-          return sendJson(res, 404, { error: 'Trash file missing' });
-        }
+        const casSha = String(entry.cas_sha256 || entry.item?.sha256 || '').toLowerCase();
         if (kind === 'thumb') {
-          if (entry.thumb_filename && fs.existsSync(path.join(trashDir, entry.thumb_filename))) {
+          if (trashDir && entry.thumb_filename && fs.existsSync(path.join(trashDir, entry.thumb_filename))) {
             return serveValidatedFile(req, res, path.join(trashDir, entry.thumb_filename), trashDir, 'private, max-age=3600');
           }
-          if (entry.orig_filename && entry.item?.media_kind !== 'video' && fs.existsSync(path.join(trashDir, entry.orig_filename))) {
+          if (casSha) {
+            const ht = usersStore.db.getHotThumbPath(casSha);
+            if (ht && fs.existsSync(ht)) {
+              return serveValidatedFile(req, res, ht, usersStore.db.hotThumbsDir, 'private, max-age=3600');
+            }
+          }
+          if (trashDir && entry.orig_filename && entry.item?.media_kind !== 'video' && fs.existsSync(path.join(trashDir, entry.orig_filename))) {
             return serveValidatedFile(req, res, path.join(trashDir, entry.orig_filename), trashDir, 'private, max-age=3600');
+          }
+          if (casSha && entry.item?.media_kind !== 'video') {
+            const blob = usersStore.db.getBlob(casSha);
+            const bp = blob?.hot_path || (blob ? usersStore.db.getBlobFilePath(casSha, blob.ext) : '');
+            if (blob?.hot_present && bp && fs.existsSync(bp)) {
+              return serveValidatedFile(req, res, bp, usersStore.db.blobsDir, 'private, max-age=3600');
+            }
           }
           return sendJson(res, 404, { error: 'No thumbnail available' });
         }
-        if (entry.orig_filename && fs.existsSync(path.join(trashDir, entry.orig_filename))) {
+        if (trashDir && entry.orig_filename && fs.existsSync(path.join(trashDir, entry.orig_filename))) {
           return serveValidatedFile(req, res, path.join(trashDir, entry.orig_filename), trashDir, 'private, max-age=3600');
+        }
+        if (casSha) {
+          const blob = usersStore.db.getBlob(casSha);
+          if (blob) {
+            const bp = blob.hot_path || usersStore.db.getBlobFilePath(casSha, blob.ext);
+            if (blob.hot_present && bp && fs.existsSync(bp)) {
+              return serveValidatedFile(req, res, bp, usersStore.db.blobsDir, 'private, max-age=3600');
+            }
+            if (blob.cold_status === 'archived' && blob.cold_key && COLD_BRIDGE_URL) {
+              if (Number(blob.size_bytes || 0) > HYDRATE_MAX_BYTES) {
+                return proxyColdBlobStream(req, res, blob);
+              }
+              const hydrated = await hydrateColdBlob(blob);
+              return serveValidatedFile(req, res, hydrated, usersStore.db.blobsDir, 'private, max-age=3600');
+            }
+          }
         }
         return sendJson(res, 404, { error: 'Original file missing' });
       }
@@ -1325,19 +1591,23 @@ export function createAppServer() {
           return sendJson(res, 413, { ok: false, error: '仓库所属账号存储空间已满' });
         }
         const contentLen = Number(req.headers['content-length'] || 0);
-        if (contentLen > MAX_UPLOAD_BYTES) {
-          return sendJson(res, 413, { ok: false, error: `单个文件超过上限（最大 ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024)} MB）` });
+        const singleLimit = Math.min(SINGLE_UPLOAD_MAX_BYTES, MAX_UPLOAD_BYTES);
+        if (contentLen > singleLimit) {
+          return sendJson(res, 413, {
+            ok: false,
+            error: `超过单次直传上限（${Math.round(singleLimit / 1024 / 1024)} MB），请使用分片断点续传 /api/sync/chunk/init（最高支持 ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024 / 1024)} GB）`,
+          });
         }
         if (contentLen > 0 && contentLen > remainingQuota) {
           return sendJson(res, 413, { ok: false, error: '剩余存储空间不足以容纳此文件' });
         }
+        ensureDiskHeadroomForUpload(contentLen);
 
-        const primaryDir = usersStore.ensureCustomLibDirs(primaryLib.id);
-        const tmpPath = path.join(primaryDir, 'originals', `.tmp_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
+        const tmpPath = path.join(usersStore.db.chunksDir, `.single_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
 
         let streamed;
         try {
-          streamed = await streamRequestToTempFile(req, tmpPath, Math.min(MAX_UPLOAD_BYTES, remainingQuota));
+          streamed = await streamRequestToTempFile(req, tmpPath, Math.min(singleLimit, remainingQuota));
         } catch (err) {
           if (err?.code === 'LIMIT_EXCEEDED') {
             return sendJson(res, 413, { ok: false, error: '文件超出单文件限制或剩余空间' });
@@ -1355,12 +1625,13 @@ export function createAppServer() {
         }
 
         const assetId = streamed.sha256.slice(0, 16);
-        const primaryOrigPath = path.join(primaryDir, 'originals', `${assetId}.${fmt.ext}`);
-        if (fs.existsSync(primaryOrigPath)) {
-          try { fs.unlinkSync(tmpPath); } catch {}
-        } else {
-          fs.renameSync(tmpPath, primaryOrigPath);
-        }
+        const { blobPath } = usersStore.ingestFileIntoCas(tmpPath, {
+          sha256: streamed.sha256,
+          ext: fmt.ext,
+          mime: fmt.mime,
+          mediaKind: fmt.mediaKind,
+          sizeBytes: streamed.bytes,
+        });
 
         const capDate = takenAtMs > 946684800000
           ? new Date(takenAtMs).toISOString().slice(0, 10)
@@ -1379,18 +1650,14 @@ export function createAppServer() {
           w: width,
           h: height,
           cap: capDate,
+          taken_at_ms: takenAtMs > 946684800000 ? takenAtMs : 0,
         };
 
-        // Fan out to ALL selected upload target libraries via zero-extra-bandwidth hardlink/copy
+        // Fan out to ALL selected upload target libraries via 0-extra-byte CAS hardlink
         let allDedup = true;
         const resultItems = [];
-        for (let i = 0; i < targetLibs.length; i++) {
-          const lib = targetLibs[i];
-          if (i > 0) {
-            const libDir = usersStore.ensureCustomLibDirs(lib.id);
-            const dstOrigPath = path.join(libDir, 'originals', `${assetId}.${fmt.ext}`);
-            linkOrCopyFile(primaryOrigPath, dstOrigPath);
-          }
+        for (const lib of targetLibs) {
+          usersStore.linkBlobToLibrary(lib.id, assetId, fmt.ext, blobPath);
           const resUpsert = usersStore.upsertUploadedAsset(lib, auth.userId, assetPayload);
           if (!resUpsert.deduplicated) allDedup = false;
           resultItems.push(formatApiItem(auth, resUpsert.item));
@@ -1412,8 +1679,326 @@ export function createAppServer() {
           library_ids: targetIds,
           sha256: streamed.sha256,
           thumb_upload_url: `/api/sync/thumb?id=${assetId}&library_ids=${targetIds.join(',')}`,
+          preview_upload_url: fmt.mediaKind === 'image' ? `/api/sync/preview?id=${assetId}&library_ids=${targetIds.join(',')}` : '',
           item: resultItems[0],
           items: resultItems,
+        });
+      }
+
+      // ==================== 12 GB Resumable Chunked Upload Endpoints ====================
+
+      if (pathname === '/api/sync/chunk/init' && req.method === 'POST') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令不支持上传同步' });
+        }
+        const body = JSON.parse((await readBody(req, 65536)) || '{}');
+        const reqIds = Array.isArray(body.library_ids)
+          ? body.library_ids
+          : body.library_id
+            ? [body.library_id]
+            : [];
+        const targetLibs = usersStore.resolveWritableTargetLibs(auth, reqIds);
+        if (targetLibs.length === 0) {
+          return sendJson(res, 403, { ok: false, error: '尚未勾选可写的「上传仓库」，请先在仓库管理中勾选' });
+        }
+
+        const origName = String(body.filename || body.orig_name || 'upload.mp4').trim().slice(0, 180);
+        const folder = String(body.folder || '手机相册').trim().slice(0, 80) || '手机相册';
+        const mimeHdr = String(body.mime_type || body.mime || '').trim();
+        const totalBytes = Number(body.total_bytes || 0);
+        const expectedSha = String(body.expected_sha256 || body.sha256 || '').trim().toLowerCase();
+        const width = Math.max(0, Number(body.width || body.w || 0));
+        const height = Math.max(0, Number(body.height || body.h || 0));
+        const durationMs = Math.max(0, Number(body.duration_ms || 0));
+        const takenAtMs = Number(body.taken_at_ms || body.taken_at || 0);
+
+        const fmt = resolveSafeMediaFormat(origName, mimeHdr);
+        if (!fmt) {
+          return sendJson(res, 415, { ok: false, error: `不支持的媒体格式：${origName}` });
+        }
+        if (!Number.isFinite(totalBytes) || totalBytes <= 0) {
+          return sendJson(res, 400, { ok: false, error: '无效的文件大小 total_bytes' });
+        }
+        if (totalBytes > MAX_UPLOAD_BYTES) {
+          return sendJson(res, 413, { ok: false, error: `单个文件超过上限（最大 ${Math.round(MAX_UPLOAD_BYTES / 1024 / 1024 / 1024)} GB）` });
+        }
+
+        const primaryLib = targetLibs[0];
+        const ownerUsed = usersStore.getUserUsedBytes(primaryLib.owner_id);
+        const ownerQuota = usersStore.getUserQuotaBytes(primaryLib.owner_id);
+        if (totalBytes > Math.max(0, ownerQuota - ownerUsed)) {
+          return sendJson(res, 413, { ok: false, error: '剩余存储空间不足以容纳此文件' });
+        }
+
+        // Instant global CAS deduplication (0 bytes uploaded if SHA-256 already in blobs!)
+        if (/^[0-9a-f]{64}$/.test(expectedSha)) {
+          const existingBlob = usersStore.db.getBlob(expectedSha);
+          if (existingBlob && (existingBlob.hot_present || existingBlob.cold_status === 'archived')) {
+            const assetId = expectedSha.slice(0, 16);
+            const capDate = takenAtMs > 946684800000
+              ? new Date(takenAtMs).toISOString().slice(0, 10)
+              : new Date().toISOString().slice(0, 10);
+            const blobHotPath = existingBlob.hot_present
+              ? (existingBlob.hot_path || usersStore.db.getBlobFilePath(expectedSha, existingBlob.ext))
+              : '';
+            const assetPayload = {
+              id: assetId,
+              sha256: expectedSha,
+              folder,
+              orig_name: origName,
+              ext: existingBlob.ext || fmt.ext,
+              mime: existingBlob.mime || fmt.mime,
+              media_kind: existingBlob.media_kind || fmt.mediaKind,
+              size_bytes: Number(existingBlob.size_bytes || totalBytes),
+              duration_ms: durationMs,
+              w: width,
+              h: height,
+              cap: capDate,
+              taken_at_ms: takenAtMs > 946684800000 ? takenAtMs : 0,
+              has_thumb: Boolean(usersStore.db.getHotThumbPath(expectedSha) && fs.existsSync(usersStore.db.getHotThumbPath(expectedSha))),
+              has_preview: Boolean(usersStore.db.getHotPreviewPath(expectedSha) && fs.existsSync(usersStore.db.getHotPreviewPath(expectedSha))),
+            };
+            const resultItems = [];
+            for (const lib of targetLibs) {
+              if (blobHotPath && fs.existsSync(blobHotPath)) {
+                usersStore.linkBlobToLibrary(lib.id, assetId, assetPayload.ext, blobHotPath);
+              }
+              const resUp = usersStore.upsertUploadedAsset(lib, auth.userId, assetPayload);
+              resultItems.push(formatApiItem(auth, resUp.item));
+            }
+            const targetIds = targetLibs.map((l) => l.id);
+            return sendJson(res, 200, {
+              ok: true,
+              instant_dedup: true,
+              deduplicated: true,
+              id: assetId,
+              sha256: expectedSha,
+              library_ids: targetIds,
+              thumb_upload_url: `/api/sync/thumb?id=${assetId}&library_ids=${targetIds.join(',')}`,
+              preview_upload_url: fmt.mediaKind === 'image' ? `/api/sync/preview?id=${assetId}&library_ids=${targetIds.join(',')}` : '',
+              item: resultItems[0],
+              items: resultItems,
+            });
+          }
+
+          // Check if an incomplete resumable session already exists for this exact file!
+          const resumable = usersStore.db.findResumableUploadSession(auth.userId, expectedSha, totalBytes);
+          if (resumable) {
+            return sendJson(res, 200, {
+              ok: true,
+              resumed: true,
+              session_id: resumable.session_id,
+              chunk_size: resumable.chunk_size,
+              total_chunks: resumable.total_chunks,
+              received_chunks: resumable.received_chunks,
+              total_bytes: resumable.total_bytes,
+            });
+          }
+        }
+
+        const headroom = ensureDiskHeadroomForUpload(totalBytes);
+        if (!headroom.ok) {
+          return sendJson(res, 507, {
+            ok: false,
+            error: '广州热缓存磁盘暂满（正等待冷存归档释放空间），请稍后再试',
+          });
+        }
+
+        const reqChunk = Number(body.chunk_size || DEFAULT_CHUNK_SIZE);
+        const chunkSize = Math.max(MIN_CHUNK_SIZE, Math.min(MAX_CHUNK_SIZE, Number.isFinite(reqChunk) ? reqChunk : DEFAULT_CHUNK_SIZE));
+        const totalChunks = Math.ceil(totalBytes / chunkSize);
+
+        const sess = usersStore.db.createUploadSession({
+          userId: auth.userId,
+          targetLibIds: targetLibs.map((l) => l.id),
+          origName,
+          folder,
+          ext: fmt.ext,
+          mime: fmt.mime,
+          mediaKind: fmt.mediaKind,
+          totalBytes,
+          chunkSize,
+          totalChunks,
+          expectedSha256: /^[0-9a-f]{64}$/.test(expectedSha) ? expectedSha : '',
+          width,
+          height,
+          durationMs,
+          takenAtMs,
+        });
+        return sendJson(res, 201, {
+          ok: true,
+          resumed: false,
+          session_id: sess.session_id,
+          chunk_size: sess.chunk_size,
+          total_chunks: sess.total_chunks,
+          received_chunks: sess.received_chunks,
+          total_bytes: sess.total_bytes,
+        });
+      }
+
+      const mChunkPut = pathname.match(/^\/api\/sync\/chunk\/(up_[0-9a-f]{16,32})\/(\d+)$/i);
+      if (mChunkPut && req.method === 'PUT') {
+        const sessionId = mChunkPut[1];
+        const chunkIndex = Number(mChunkPut[2]);
+        const sess = usersStore.db.getUploadSession(sessionId);
+        if (!sess || sess.status !== 'uploading') {
+          return sendJson(res, 404, { ok: false, error: '上传会话不存在或已完成' });
+        }
+        if (sess.user_id !== auth.userId && !auth.isOwner) {
+          return sendJson(res, 403, { ok: false, error: '无权写入他人的上传会话' });
+        }
+        if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= sess.total_chunks) {
+          return sendJson(res, 400, { ok: false, error: `无效分片编号 ${chunkIndex}` });
+        }
+        if (!fs.existsSync(sess.temp_file_path)) {
+          usersStore.db.abortUploadSession(sessionId);
+          return sendJson(res, 410, { ok: false, error: '临时分片文件已失效，请重新初始化上传' });
+        }
+
+        const offset = chunkIndex * sess.chunk_size;
+        const expectedLen = chunkIndex === sess.total_chunks - 1
+          ? sess.total_bytes - offset
+          : sess.chunk_size;
+        const expectedChunkSha = String(req.headers['x-chunk-sha256'] || '').trim().toLowerCase();
+
+        let chunkRes;
+        try {
+          chunkRes = await streamChunkToFileOffset(req, sess.temp_file_path, offset, expectedLen + 1024);
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: `分片写入失败：${err.message}` });
+        }
+        if (chunkRes.bytes !== expectedLen) {
+          return sendJson(res, 400, { ok: false, error: `分片长度不符（期望 ${expectedLen}，实收 ${chunkRes.bytes}）` });
+        }
+        if (expectedChunkSha && /^[0-9a-f]{64}$/.test(expectedChunkSha) && expectedChunkSha !== chunkRes.sha256) {
+          return sendJson(res, 400, { ok: false, error: '分片 SHA-256 校验不一致，请重传该分片' });
+        }
+
+        const updated = usersStore.db.markChunkReceived(sessionId, chunkIndex);
+        return sendJson(res, 200, {
+          ok: true,
+          session_id: sessionId,
+          chunk_index: chunkIndex,
+          bytes: chunkRes.bytes,
+          chunk_sha256: chunkRes.sha256,
+          received_count: updated.received_chunks.length,
+          total_chunks: sess.total_chunks,
+        });
+      }
+
+      const mChunkComplete = pathname.match(/^\/api\/sync\/chunk\/(up_[0-9a-f]{16,32})\/complete$/i);
+      if (mChunkComplete && req.method === 'POST') {
+        const sessionId = mChunkComplete[1];
+        const sess = usersStore.db.getUploadSession(sessionId);
+        if (!sess || sess.status !== 'uploading') {
+          return sendJson(res, 404, { ok: false, error: '上传会话不存在或已完成' });
+        }
+        if (sess.user_id !== auth.userId && !auth.isOwner) {
+          return sendJson(res, 403, { ok: false, error: '无权完成他人的上传会话' });
+        }
+        if (sess.received_chunks.length < sess.total_chunks) {
+          const gotSet = new Set(sess.received_chunks);
+          const missing = [];
+          for (let i = 0; i < sess.total_chunks && missing.length < 20; i++) {
+            if (!gotSet.has(i)) missing.push(i);
+          }
+          return sendJson(res, 400, { ok: false, error: '仍有分片未上传完成', missing_chunks: missing });
+        }
+        if (!fs.existsSync(sess.temp_file_path)) {
+          usersStore.db.abortUploadSession(sessionId);
+          return sendJson(res, 410, { ok: false, error: '分片临时文件缺失' });
+        }
+
+        const hashed = await hashFileAsync(sess.temp_file_path);
+        if (hashed.bytes !== sess.total_bytes) {
+          usersStore.db.abortUploadSession(sessionId);
+          return sendJson(res, 400, { ok: false, error: `合并后文件大小不符（期望 ${sess.total_bytes}，实际 ${hashed.bytes}）` });
+        }
+        if (sess.expected_sha256 && sess.expected_sha256 !== hashed.sha256) {
+          usersStore.db.abortUploadSession(sessionId);
+          return sendJson(res, 400, { ok: false, error: '整文件 SHA-256 校验不一致，已清理临时文件请重试' });
+        }
+
+        const targetLibs = usersStore.resolveWritableTargetLibs(auth, sess.target_lib_ids);
+        if (targetLibs.length === 0) {
+          usersStore.db.abortUploadSession(sessionId);
+          return sendJson(res, 403, { ok: false, error: '目标上传仓库已无写权限' });
+        }
+
+        const assetId = hashed.sha256.slice(0, 16);
+        const { blobPath } = usersStore.ingestFileIntoCas(sess.temp_file_path, {
+          sha256: hashed.sha256,
+          ext: sess.ext,
+          mime: sess.mime,
+          mediaKind: sess.media_kind,
+          sizeBytes: hashed.bytes,
+        });
+        usersStore.db.completeUploadSession(sessionId);
+
+        const capDate = sess.taken_at_ms > 946684800000
+          ? new Date(sess.taken_at_ms).toISOString().slice(0, 10)
+          : new Date().toISOString().slice(0, 10);
+
+        const assetPayload = {
+          id: assetId,
+          sha256: hashed.sha256,
+          folder: sess.folder,
+          orig_name: sess.orig_name,
+          ext: sess.ext,
+          mime: sess.mime,
+          media_kind: sess.media_kind,
+          size_bytes: hashed.bytes,
+          duration_ms: sess.duration_ms,
+          w: sess.width,
+          h: sess.height,
+          cap: capDate,
+          taken_at_ms: sess.taken_at_ms > 946684800000 ? sess.taken_at_ms : 0,
+        };
+
+        let allDedup = true;
+        const resultItems = [];
+        for (const lib of targetLibs) {
+          usersStore.linkBlobToLibrary(lib.id, assetId, sess.ext, blobPath);
+          const resUp = usersStore.upsertUploadedAsset(lib, auth.userId, assetPayload);
+          if (!resUp.deduplicated) allDedup = false;
+          resultItems.push(formatApiItem(auth, resUp.item));
+        }
+
+        const targetIds = targetLibs.map((l) => l.id);
+        return sendJson(res, allDedup ? 200 : 201, {
+          ok: true,
+          deduplicated: allDedup,
+          id: assetId,
+          sha256: hashed.sha256,
+          library_id: targetIds[0],
+          library_ids: targetIds,
+          thumb_upload_url: `/api/sync/thumb?id=${assetId}&library_ids=${targetIds.join(',')}`,
+          preview_upload_url: sess.media_kind === 'image' ? `/api/sync/preview?id=${assetId}&library_ids=${targetIds.join(',')}` : '',
+          item: resultItems[0],
+          items: resultItems,
+        });
+      }
+
+      const mChunkSess = pathname.match(/^\/api\/sync\/chunk\/(up_[0-9a-f]{16,32})$/i);
+      if (mChunkSess && (req.method === 'GET' || req.method === 'DELETE')) {
+        const sessionId = mChunkSess[1];
+        const sess = usersStore.db.getUploadSession(sessionId);
+        if (!sess) return sendJson(res, 404, { ok: false, error: '上传会话不存在' });
+        if (sess.user_id !== auth.userId && !auth.isOwner) {
+          return sendJson(res, 403, { ok: false, error: '无权访问他人的上传会话' });
+        }
+        if (req.method === 'DELETE') {
+          usersStore.db.abortUploadSession(sessionId);
+          return sendJson(res, 200, { ok: true, aborted: true });
+        }
+        return sendJson(res, 200, {
+          ok: true,
+          session_id: sess.session_id,
+          status: sess.status,
+          chunk_size: sess.chunk_size,
+          total_chunks: sess.total_chunks,
+          received_chunks: sess.received_chunks,
+          total_bytes: sess.total_bytes,
         });
       }
 
@@ -1447,13 +2032,18 @@ export function createAppServer() {
           }
           const primaryThumb = path.join(primaryDir, 'thumbs', `${assetId}.jpg`);
           fs.renameSync(tmpThumb, primaryThumb);
+          const refRow = usersStore.db.getLibraryItem(targetLibs[0].id, assetId);
+          if (refRow?.sha256) {
+            const ht = usersStore.db.getHotThumbPath(refRow.sha256);
+            if (ht) linkOrCopyFile(primaryThumb, ht);
+          }
           usersStore.markAssetHasThumb(targetLibs[0].id, assetId);
           for (let i = 1; i < targetLibs.length; i++) {
             const libDir = usersStore.ensureCustomLibDirs(targetLibs[i].id);
             linkOrCopyFile(primaryThumb, path.join(libDir, 'thumbs', `${assetId}.jpg`));
             usersStore.markAssetHasThumb(targetLibs[i].id, assetId);
           }
-          if (DIRECT_VISION_ENABLED) {
+          if (DIRECT_VISION_ENABLED && refRow?.media_kind !== 'video') {
             for (const lib of targetLibs) {
               if (lib.ai_auto_classify !== false) {
                 setImmediate(() => maybeRunDirectVisionForItem(lib.id, assetId));
@@ -1469,6 +2059,179 @@ export function createAppServer() {
         } catch (err) {
           return sendJson(res, 400, { ok: false, error: `缩略图上传失败：${err.message}` });
         }
+      }
+
+      // Compressed 2048px HD display preview upload (always stays hot on Guangzhou SSD!)
+      if (pathname === '/api/sync/preview' && req.method === 'POST') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令不支持上传同步' });
+        }
+        const assetId = String(urlObj.searchParams.get('id') || '').trim().toLowerCase();
+        if (!/^[0-9a-f]{16}$/.test(assetId)) {
+          return sendJson(res, 400, { ok: false, error: 'Invalid asset id' });
+        }
+        const rawIds = String(
+          urlObj.searchParams.get('library_ids') ||
+            urlObj.searchParams.get('library_id') ||
+            req.headers['x-library-ids'] ||
+            req.headers['x-library-id'] ||
+            ''
+        ).trim();
+        const reqIds = rawIds ? rawIds.split(',').map((s) => s.trim()).filter(Boolean) : [];
+        const targetLibs = usersStore.resolveWritableTargetLibs(auth, reqIds);
+        if (targetLibs.length === 0) {
+          return sendJson(res, 403, { ok: false, error: 'Invalid or read-only target library' });
+        }
+        const primaryDir = usersStore.ensureCustomLibDirs(targetLibs[0].id);
+        const tmpPrev = path.join(primaryDir, 'previews', `.tmp_${assetId}_${Date.now()}`);
+        try {
+          const streamed = await streamRequestToTempFile(req, tmpPrev, MAX_PREVIEW_BYTES);
+          if (streamed.bytes < 64) {
+            try { fs.unlinkSync(tmpPrev); } catch {}
+            return sendJson(res, 400, { ok: false, error: 'Preview too small' });
+          }
+          const primaryPrev = path.join(primaryDir, 'previews', `${assetId}.jpg`);
+          fs.renameSync(tmpPrev, primaryPrev);
+          const refRow = usersStore.db.getLibraryItem(targetLibs[0].id, assetId);
+          if (refRow?.sha256) {
+            const hp = usersStore.db.getHotPreviewPath(refRow.sha256);
+            if (hp) linkOrCopyFile(primaryPrev, hp);
+          }
+          usersStore.markAssetHasPreview(targetLibs[0].id, assetId);
+          for (let i = 1; i < targetLibs.length; i++) {
+            const libDir = usersStore.ensureCustomLibDirs(targetLibs[i].id);
+            linkOrCopyFile(primaryPrev, path.join(libDir, 'previews', `${assetId}.jpg`));
+            usersStore.markAssetHasPreview(targetLibs[i].id, assetId);
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            id: assetId,
+            library_ids: targetLibs.map((l) => l.id),
+            bytes: streamed.bytes,
+            preview_url: `/media/lib/${targetLibs[0].id}/previews/${assetId}.jpg`,
+          });
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: `高清预览图上传失败：${err.message}` });
+        }
+      }
+
+      // ==================== Cold Storage Archiver Bridge API (/api/cold/*) ====================
+
+      if (pathname === '/api/cold/status' && req.method === 'GET') {
+        if (!auth.isOwner && !auth.isCold) {
+          return sendJson(res, 403, { error: 'Forbidden: owner or cold token required' });
+        }
+        const stats = usersStore.db.getHotCacheStats();
+        return sendJson(res, 200, {
+          ok: true,
+          cold_bridge_configured: Boolean(COLD_BRIDGE_URL),
+          hot_cache_max_bytes: usersStore.hotCacheMaxBytes,
+          hot_cache_low_bytes: usersStore.hotCacheLowBytes,
+          disk_available_bytes: getAvailableDiskBytes(USERS_ROOT),
+          ...stats,
+        });
+      }
+
+      if (pathname === '/api/cold/claim' && req.method === 'POST') {
+        if (!auth.isOwner && !auth.isCold) {
+          return sendJson(res, 403, { error: 'Forbidden: owner or cold token required' });
+        }
+        let body = {};
+        try {
+          const raw = await readBody(req, 16384);
+          if (raw.trim()) body = JSON.parse(raw);
+        } catch {
+          return sendJson(res, 400, { error: 'Invalid JSON body' });
+        }
+        const items = usersStore.db.claimBlobsForColdArchive(body.limit || 6, body.worker_id || 'sg-gdrive');
+        return sendJson(res, 200, { ok: true, claimed: items.length, items });
+      }
+
+      const mColdBlob = pathname.match(/^\/api\/cold\/blob\/([0-9a-f]{64})$/i);
+      if (mColdBlob && (req.method === 'GET' || req.method === 'HEAD')) {
+        if (!auth.isOwner && !auth.isCold) {
+          return sendJson(res, 403, { error: 'Forbidden: owner or cold token required' });
+        }
+        const blob = usersStore.db.getBlob(mColdBlob[1]);
+        if (!blob || !blob.hot_present) {
+          return sendJson(res, 404, { error: 'Hot blob not found' });
+        }
+        const bp = blob.hot_path || usersStore.db.getBlobFilePath(blob.sha256, blob.ext);
+        if (!bp || !fs.existsSync(bp)) {
+          return sendJson(res, 404, { error: 'Blob file missing on disk' });
+        }
+        return serveValidatedFile(req, res, bp, usersStore.db.blobsDir, 'private, no-store');
+      }
+
+      if (pathname === '/api/cold/ack' && req.method === 'POST') {
+        if (!auth.isOwner && !auth.isCold) {
+          return sendJson(res, 403, { error: 'Forbidden: owner or cold token required' });
+        }
+        const body = JSON.parse((await readBody(req, 65536)) || '{}');
+        const list = Array.isArray(body.results) ? body.results : [body];
+        let archived = 0;
+        let failed = 0;
+        const errors = [];
+        for (const entry of list) {
+          const r = usersStore.db.ackColdArchive(entry);
+          if (r.ok && r.cold_status === 'archived') archived++;
+          else if (r.ok) failed++;
+          else {
+            failed++;
+            errors.push(r.error || 'ack failed');
+          }
+        }
+        const pruneRes = archived > 0 ? usersStore.pruneHotCache() : { evicted: 0, freed_bytes: 0 };
+        return sendJson(res, errors.length > 0 && archived === 0 ? 400 : 200, {
+          ok: errors.length === 0,
+          archived,
+          failed,
+          errors,
+          pruned: pruneRes.evicted,
+          freed_bytes: pruneRes.freed_bytes,
+        });
+      }
+
+      if (pathname === '/api/cold/prune' && req.method === 'POST') {
+        if (!auth.isOwner && !auth.isCold) {
+          return sendJson(res, 403, { error: 'Forbidden: owner or cold token required' });
+        }
+        const body = JSON.parse((await readBody(req, 16384)) || '{}');
+        const resPrune = usersStore.pruneHotCache({
+          maxBytes: body.max_bytes !== undefined ? Number(body.max_bytes) : usersStore.hotCacheMaxBytes,
+          targetBytes: body.target_bytes !== undefined ? Number(body.target_bytes) : usersStore.hotCacheLowBytes,
+          freeBytesNeeded: Number(body.free_bytes_needed || 0),
+          emergency: Boolean(body.emergency),
+        });
+        return sendJson(res, 200, { ok: true, ...resPrune });
+      }
+
+      if (pathname === '/api/cold/deletions' && req.method === 'GET') {
+        if (!auth.isOwner && !auth.isCold) {
+          return sendJson(res, 403, { error: 'Forbidden: owner or cold token required' });
+        }
+        const items = usersStore.db.listBlobsPendingColdDelete(50);
+        return sendJson(res, 200, { ok: true, items });
+      }
+
+      if (pathname === '/api/cold/deletions/ack' && req.method === 'POST') {
+        if (!auth.isOwner && !auth.isCold) {
+          return sendJson(res, 403, { error: 'Forbidden: owner or cold token required' });
+        }
+        const body = JSON.parse((await readBody(req, 32768)) || '{}');
+        const shas = Array.isArray(body.sha256s) ? body.sha256s : body.sha256 ? [body.sha256] : [];
+        let acked = 0;
+        for (const s of shas) {
+          if (usersStore.db.ackColdDelete(s)) acked++;
+        }
+        return sendJson(res, 200, { ok: true, acked });
+      }
+
+      if (pathname === '/api/admin/export-snapshot' && req.method === 'GET') {
+        if (!auth.isOwner) {
+          return sendJson(res, 403, { error: 'Forbidden: owner required' });
+        }
+        return sendJson(res, 200, { ok: true, snapshot: usersStore.db.exportSnapshot() });
       }
 
         // ==================== Pluggable Async AI Tagging Worker Endpoints ====================
@@ -1761,29 +2524,70 @@ export function createAppServer() {
       // ==================== Authenticated Media Streaming (Strict Library ACL) ====================
 
       const mLibMedia = pathname.match(
-        /^\/media\/lib\/(lib_legacy_samples|lib_legacy_private|lib_[0-9a-f]{8,16})\/(thumbs|originals)\/([0-9a-f]{16,64}\.[a-z0-9]{2,5})$/i
+        /^\/media\/lib\/(lib_legacy_samples|lib_legacy_private|lib_[0-9a-f]{8,16})\/(thumbs|previews|originals)\/([0-9a-f]{16,64}\.[a-z0-9]{2,5})$/i
       );
       if (mLibMedia && (req.method === 'GET' || req.method === 'HEAD')) {
         const libId = mLibMedia[1];
-        const kind = mLibMedia[2];
+        const kind = mLibMedia[2].toLowerCase();
         const fname = mLibMedia[3];
         if (!usersStore.canUserReadLibrary(auth, libId)) {
           return sendJson(res, 403, { error: 'Forbidden: no access to this library' });
         }
-        const root = usersStore.getCustomLibMediaRoot(libId);
-        if (!root) return sendJson(res, 404, { error: 'Library not found' });
+        const aid = fname.replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
 
-        if (kind === 'thumbs' && !fs.existsSync(path.join(root, 'thumbs', fname))) {
-          const aid = fname.replace(/\.jpg$/i, '');
-          const origRow = usersStore.getCustomLibItems(libId).find((it) => it.id === aid);
-          if (origRow && origRow.media_kind !== 'video') {
-            const fallbackName = `${aid}.${origRow.ext}`;
-            if (fs.existsSync(path.join(root, 'originals', fallbackName))) {
-              return serveMediaFile(req, res, root, 'originals', fallbackName);
+        if (kind === 'thumbs') {
+          const th = usersStore.resolveThumbFile(libId, aid);
+          if (th) return serveValidatedFile(req, res, th.filePath, th.rootDir);
+          const pv = usersStore.resolvePreviewFile(libId, aid);
+          if (pv) return serveValidatedFile(req, res, pv.filePath, pv.rootDir);
+          const origRes = usersStore.resolveOriginalAsset(libId, aid);
+          if (origRes.status === 'hot' && origRes.row?.media_kind !== 'video') {
+            return serveValidatedFile(req, res, origRes.filePath, origRes.rootDir);
+          }
+          return sendJson(res, 404, { error: 'Thumbnail not found' });
+        }
+
+        if (kind === 'previews') {
+          const pv = usersStore.resolvePreviewFile(libId, aid);
+          if (pv) return serveValidatedFile(req, res, pv.filePath, pv.rootDir);
+          // Fallback cleanly to hot original if compressed preview not uploaded yet
+          const origRes = usersStore.resolveOriginalAsset(libId, aid);
+          if (origRes.status === 'hot') {
+            return serveValidatedFile(req, res, origRes.filePath, origRes.rootDir);
+          }
+          if (origRes.status === 'cold' && origRes.blob && COLD_BRIDGE_URL) {
+            if (Number(origRes.blob.size_bytes || 0) <= HYDRATE_MAX_BYTES) {
+              const hydrated = await hydrateColdBlob(origRes.blob);
+              return serveValidatedFile(req, res, hydrated, usersStore.db.blobsDir);
             }
+            return proxyColdBlobStream(req, res, origRes.blob);
+          }
+          return sendJson(res, 404, { error: 'Preview not found' });
+        }
+
+        // kind === 'originals': 100% lossless original (hot SSD or transparent Google Drive cold hydration / Range stream!)
+        const origRes = usersStore.resolveOriginalAsset(libId, aid);
+        if (origRes.status === 'hot') {
+          return serveValidatedFile(req, res, origRes.filePath, origRes.rootDir);
+        }
+        if (origRes.status === 'cold' && origRes.blob) {
+          if (!COLD_BRIDGE_URL) {
+            return sendJson(res, 503, { error: '原件位于云端冷存，回源服务暂未连通' });
+          }
+          try {
+            if (Number(origRes.blob.size_bytes || 0) > HYDRATE_MAX_BYTES) {
+              return await proxyColdBlobStream(req, res, origRes.blob);
+            }
+            const hydratedPath = await hydrateColdBlob(origRes.blob);
+            return serveValidatedFile(req, res, hydratedPath, usersStore.db.blobsDir);
+          } catch (err) {
+            return sendJson(res, err?.statusCode || 502, { error: err?.message || '冷存回源失败' });
           }
         }
-        return serveMediaFile(req, res, root, kind, fname);
+        // Final fallback for direct legacy disk files
+        const root = usersStore.getCustomLibMediaRoot(libId);
+        if (root) return serveMediaFile(req, res, root, 'originals', fname);
+        return sendJson(res, 404, { error: 'Original not found' });
       }
 
       // Legacy sample media: accessible to owner, staff, OR any user explicitly shared lib_legacy_samples!
@@ -1810,6 +2614,12 @@ export function createAppServer() {
       return sendJson(res, 500, { error: 'Internal server error' });
     }
   });
+  const origClose = srv.close.bind(srv);
+  srv.close = (...args) => {
+    usersStore.close();
+    return origClose(...args);
+  };
+  return srv;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

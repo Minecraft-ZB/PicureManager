@@ -218,12 +218,13 @@ try {
   });
   assert.equal(crossAccess.status, 403);
 
-  // Verify tagging_queue.jsonl recorded 3 jobs for Stage 3
+  // Verify tagging_queue.jsonl recorded 2 jobs (PNG + GIF; MP4 video is manual-only per V3 T3!)
   const queueLines = fs
     .readFileSync(path.join(usersDir, 'tagging_queue.jsonl'), 'utf8')
     .trim()
     .split('\n');
-  assert.equal(queueLines.length, 3);
+  assert.equal(queueLines.length, 2);
+  assert.equal(upMp4Json.item.tag_status, 'manual');
 
   console.log('ALL_V2_STAGE2_SYNC_TESTS_PASSED=9/9');
 } finally {

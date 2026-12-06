@@ -249,6 +249,7 @@ try {
   assert.equal(listDay30.total, 0);
   assert.equal(fs.existsSync(expTrashDir), false);
   assert.equal(expStore.getUserUsedBytes('owner'), 0);
+  expStore.close();
 
   console.log('ALL_V2_TRASH_TESTS_PASSED=8/8');
 } finally {

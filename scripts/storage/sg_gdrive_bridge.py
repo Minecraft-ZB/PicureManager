@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""
+V3 Stage-1B Cold Storage Archiver & On-Demand Google Drive Hydration Bridge (Singapore GCP).
+
+Runs two zero-bloat cooperating loops in one process:
+1. Archiver + Orphan GC background thread:
+   - Polls Guangzhou GET /api/cold/status every --poll-sec (0 Google Drive calls when idle)
+   - Claims pending blobs via POST /api/cold/claim, downloads from Guangzhou verifying SHA-256,
+     uploads to `gdrive:qubaobao-blobs/<p2>/<sha256>.<ext>` via rclone, verifies remote Size,
+     and acknowledges via POST /api/cold/ack (enabling Guangzhou 15GB LRU eviction safely)
+   - Garbage-collects deleted orphan blobs listed by GET /api/cold/deletions
+2. ThreadingHTTPServer (default 127.0.0.1:18099, reached from Guangzhou over encrypted SSH tunnel):
+   - GET|HEAD /blob/<sha256>?key=<p2>/<sha256>.<ext> (requires X-API-Token)
+   - Supports full 200 OK (for <=512MB hydration) AND HTTP 206 Partial Content Range streaming
+     via `rclone cat --offset --count` (constant ~256KB RAM even for 12GB cold videos!)
+
+Configuration via environment variables or --env-file (never hardcoded):
+  PM_SERVER_URL        Guangzhou API base URL
+  PM_COLD_TOKEN        Least-privilege token restricted to /api/cold/*
+  PM_COLD_BRIDGE_TOKEN Auth token required on incoming /blob/* hydration requests
+  PM_GDRIVE_REMOTE     default: gdrive:qubaobao-blobs
+  PM_BRIDGE_HOST       default: 127.0.0.1
+  PM_BRIDGE_PORT       default: 18099
+  PM_COLD_POLL_SEC     default: 20
+"""
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+SAFE_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+SAFE_KEY_RE = re.compile(r"^[0-9a-f]{2}/[0-9a-f]{64}\.[a-z0-9]{2,5}$")
+RANGE_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
+
+
+def load_env_file(env_path: Path):
+    if not env_path.exists():
+        return
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip().strip('"').strip("'")
+        if k and k not in os.environ:
+            os.environ[k] = v
+
+
+def http_json(url: str, token: str, method: str = "GET", payload=None, timeout: int = 30):
+    headers = {"X-API-Token": token, "User-Agent": "qbb-cold-bridge/1.0"}
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def rclone_stat(remote: str, key: str):
+    """Returns dict {Size, Name, ...} if remote file exists, else None."""
+    target = f"{remote.rstrip('/')}/{key}"
+    proc = subprocess.run(
+        ["rclone", "lsjson", "--files-only", target],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        arr = json.loads(proc.stdout or "[]")
+        if isinstance(arr, list) and len(arr) > 0:
+            return arr[0]
+    except Exception:
+        pass
+    return None
+
+
+def make_bridge_handler(remote: str, bridge_token: str):
+    class BridgeHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            print(f"[cold-http] {self.address_string()} {fmt % args}", flush=True)
+
+        def _check_auth(self) -> bool:
+            got = (self.headers.get("X-API-Token") or "").strip()
+            if not got:
+                auth = (self.headers.get("Authorization") or "").strip()
+                if auth.startswith("Bearer "):
+                    got = auth[7:].strip()
+            if not bridge_token or not hmac.compare_digest(got, bridge_token):
+                body = b'{"error":"forbidden"}'
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(body)
+                return False
+            return True
+
+        def do_HEAD(self):
+            self._handle_get(head_only=True)
+
+        def do_GET(self):
+            self._handle_get(head_only=False)
+
+        def _handle_get(self, head_only: bool):
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/health":
+                body = json.dumps({"ok": True, "remote": remote}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if not head_only:
+                    self.wfile.write(body)
+                return
+
+            if not self._check_auth():
+                return
+
+            m = re.match(r"^/blob/([0-9a-f]{64})$", parsed.path, re.IGNORECASE)
+            if not m:
+                self.send_error(404, "Not found")
+                return
+            sha = m.group(1).lower()
+            qs = urllib.parse.parse_qs(parsed.query)
+            key = (qs.get("key") or [""])[0].strip().lower()
+            if not SAFE_KEY_RE.match(key) or not key.startswith(f"{sha[:2]}/{sha}."):
+                self.send_error(400, "Invalid key")
+                return
+
+            meta = rclone_stat(remote, key)
+            if not meta:
+                self.send_error(404, "Blob not found in Google Drive")
+                return
+            total_size = int(meta.get("Size", 0))
+            if total_size <= 0:
+                self.send_error(404, "Empty remote blob")
+                return
+
+            range_hdr = (self.headers.get("Range") or "").strip()
+            start = 0
+            end = total_size - 1
+            is_partial = False
+            if range_hdr:
+                rm = RANGE_RE.match(range_hdr)
+                if rm:
+                    s_raw, e_raw = rm.group(1), rm.group(2)
+                    if not s_raw and e_raw:
+                        suffix = int(e_raw)
+                        start = max(0, total_size - suffix)
+                        end = total_size - 1
+                    else:
+                        start = int(s_raw) if s_raw else 0
+                        end = int(e_raw) if e_raw else total_size - 1
+                    if start > end or start >= total_size:
+                        self.send_response(416)
+                        self.send_header("Content-Range", f"bytes */{total_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    end = min(end, total_size - 1)
+                    is_partial = True
+
+            length = end - start + 1
+            self.send_response(206 if is_partial else 200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(length))
+            if is_partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+            self.end_headers()
+            if head_only:
+                return
+
+            target = f"{remote.rstrip('/')}/{key}"
+            cmd = ["rclone", "cat", "--offset", str(start), "--count", str(length), target]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                assert proc.stdout is not None
+                while True:
+                    chunk = proc.stdout.read(256 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                proc.terminate()
+            finally:
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    proc.kill()
+
+    return BridgeHandler
+
+
+def download_and_verify_from_gz(server_url: str, cold_token: str, item: dict, stage_dir: Path) -> Path:
+    sha = item["sha256"].lower()
+    expected_size = int(item.get("size_bytes", 0))
+    dl_url = f"{server_url.rstrip('/')}{item['download_url']}"
+    tmp_path = stage_dir / f"{sha}.{item.get('ext', 'bin')}.part"
+
+    req = urllib.request.Request(dl_url, headers={"X-API-Token": cold_token, "User-Agent": "qbb-cold-bridge/1.0"})
+    h = hashlib.sha256()
+    got_bytes = 0
+    with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_path, "wb") as out:
+        while True:
+            buf = resp.read(256 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+            out.write(buf)
+            got_bytes += len(buf)
+
+    got_sha = h.hexdigest()
+    if got_sha != sha:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"SHA-256 mismatch downloading {sha}: got {got_sha}")
+    if expected_size > 0 and got_bytes != expected_size:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError(f"Size mismatch downloading {sha}: expected {expected_size}, got {got_bytes}")
+    return tmp_path
+
+
+def run_archiver_once(server_url: str, cold_token: str, remote: str, worker_id: str, batch_size: int):
+    st = http_json(f"{server_url.rstrip('/')}/api/cold/status", cold_token)
+    pending = int(st.get("pending_archive_count", 0))
+    del_pending = int(st.get("delete_pending_count", 0))
+
+    if pending > 0:
+        claimed_resp = http_json(
+            f"{server_url.rstrip('/')}/api/cold/claim",
+            cold_token,
+            method="POST",
+            payload={"limit": batch_size, "worker_id": worker_id},
+        )
+        items = claimed_resp.get("items") or []
+        if items:
+            print(f"[cold-archiver] claimed {len(items)} blob(s) to archive -> {remote}", flush=True)
+            stage_dir = Path(tempfile.mkdtemp(prefix="qbb_cold_"))
+            try:
+                for it in items:
+                    sha = it["sha256"].lower()
+                    cold_key = it["cold_key"]
+                    size_bytes = int(it.get("size_bytes", 0))
+                    try:
+                        # Skip re-upload if already present with exact size in Google Drive!
+                        existing = rclone_stat(remote, cold_key)
+                        if existing and int(existing.get("Size", -1)) == size_bytes:
+                            print(f"[cold-archiver] already on gdrive ({cold_key}, {size_bytes}B), acking", flush=True)
+                        else:
+                            local_f = download_and_verify_from_gz(server_url, cold_token, it, stage_dir)
+                            target = f"{remote.rstrip('/')}/{cold_key}"
+                            up = subprocess.run(
+                                ["rclone", "copyto", str(local_f), target, "--retries", "3"],
+                                capture_output=True,
+                                text=True,
+                                timeout=1800,
+                            )
+                            local_f.unlink(missing_ok=True)
+                            if up.returncode != 0:
+                                raise RuntimeError(f"rclone copyto failed: {up.stderr.strip()[:200]}")
+                            verify = rclone_stat(remote, cold_key)
+                            if not verify or int(verify.get("Size", -1)) != size_bytes:
+                                raise RuntimeError("rclone remote size verify failed after upload")
+
+                        ack = http_json(
+                            f"{server_url.rstrip('/')}/api/cold/ack",
+                            cold_token,
+                            method="POST",
+                            payload={
+                                "sha256": sha,
+                                "status": "archived",
+                                "cold_key": cold_key,
+                                "verified_sha256": sha,
+                            },
+                        )
+                        print(
+                            f"[cold-archiver] archived {sha[:12]} ({size_bytes}B) -> pruned={ack.get('pruned', 0)}",
+                            flush=True,
+                        )
+                    except Exception as exc:
+                        print(f"[cold-archiver] ERROR archiving {sha[:12]}: {exc}", flush=True)
+                        try:
+                            http_json(
+                                f"{server_url.rstrip('/')}/api/cold/ack",
+                                cold_token,
+                                method="POST",
+                                payload={"sha256": sha, "status": "failed", "error": str(exc)[:200]},
+                            )
+                        except Exception:
+                            pass
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+    if del_pending > 0:
+        dels = http_json(f"{server_url.rstrip('/')}/api/cold/deletions", cold_token).get("items") or []
+        acked = []
+        for d in dels:
+            key = d.get("cold_key", "")
+            sha = d.get("sha256", "")
+            if SAFE_KEY_RE.match(key):
+                subprocess.run(
+                    ["rclone", "deletefile", f"{remote.rstrip('/')}/{key}"],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                acked.append(sha)
+        if acked:
+            http_json(
+                f"{server_url.rstrip('/')}/api/cold/deletions/ack",
+                cold_token,
+                method="POST",
+                payload={"sha256s": acked},
+            )
+            print(f"[cold-archiver] GC deleted {len(acked)} orphan blob(s) from {remote}", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="PictureManager V3 Google Drive Cold Bridge & Archiver")
+    ap.add_argument("--env-file", default="")
+    ap.add_argument("--once", action="store_true", help="Run one archive+GC cycle and exit")
+    args = ap.parse_args()
+
+    if args.env_file:
+        load_env_file(Path(args.env_file))
+
+    server_url = os.environ.get("PM_SERVER_URL", "").strip()
+    cold_token = os.environ.get("PM_COLD_TOKEN", "").strip()
+    bridge_token = os.environ.get("PM_COLD_BRIDGE_TOKEN", cold_token).strip()
+    remote = os.environ.get("PM_GDRIVE_REMOTE", "gdrive:qubaobao-blobs").strip()
+    host = os.environ.get("PM_BRIDGE_HOST", "127.0.0.1").strip()
+    port = int(os.environ.get("PM_BRIDGE_PORT", "18099"))
+    poll_sec = max(5, int(os.environ.get("PM_COLD_POLL_SEC", "20")))
+    batch_size = max(1, min(16, int(os.environ.get("PM_COLD_BATCH_SIZE", "4"))))
+    worker_id = os.environ.get("PM_COLD_WORKER_ID", "sg-gdrive-bridge").strip()
+
+    if not server_url or not cold_token:
+        print("FATAL: PM_SERVER_URL and PM_COLD_TOKEN must be set", file=sys.stderr)
+        sys.exit(1)
+
+    if args.once:
+        run_archiver_once(server_url, cold_token, remote, worker_id, batch_size)
+        return
+
+    def archiver_loop():
+        while True:
+            try:
+                run_archiver_once(server_url, cold_token, remote, worker_id, batch_size)
+            except Exception as exc:
+                print(f"[cold-archiver] poll warning: {exc}", flush=True)
+            time.sleep(poll_sec)
+
+    t = threading.Thread(target=archiver_loop, daemon=True)
+    t.start()
+
+    handler_cls = make_bridge_handler(remote, bridge_token)
+    httpd = ThreadingHTTPServer((host, port), handler_cls)
+    print(f"[cold-bridge] listening on {host}:{port} -> {remote} (poll={poll_sec}s)", flush=True)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

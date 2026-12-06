@@ -413,7 +413,7 @@ object SyncCenterDialog {
         val (vidSwitchRow, vidSw) = UiKit.createSwitchRow(
             ctx = ctx,
             title = "🎬 视频文件",
-            subtitle = "原画无损同步（≤ 100MB），可按格式细选",
+            subtitle = "原画无损同步（最高 12GB），可按格式细选",
             checked = allowVideo,
             accentColor = UiKit.Colors.ORANGE,
             isChild = true,

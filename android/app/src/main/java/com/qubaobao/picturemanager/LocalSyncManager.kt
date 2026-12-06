@@ -94,7 +94,8 @@ private data class LocalMediaEntry(
  *  - Automatically detects newly added images/GIFs/videos via MediaStore ContentObserver
  */
 object LocalSyncManager {
-    private const val MAX_FILE_BYTES = 100L * 1024L * 1024L // 100 MB per original file
+    private const val MAX_FILE_BYTES = 12L * 1024L * 1024L * 1024L // 12 GiB per original file (chunked resumable above 32 MiB)
+    private const val CHUNKED_UPLOAD_THRESHOLD_BYTES = 32L * 1024L * 1024L // 32 MiB
     private const val TEMP_DIR_EXCLUDE = "QuBaoBaoSend"
 
     private val syncExecutor = Executors.newSingleThreadExecutor()
@@ -152,6 +153,10 @@ object LocalSyncManager {
             rawExt == "gif" || mime == "image/gif" -> "gif"
             else -> rawExt
         }
+    }
+
+    private fun isGifEntry(filename: String, mimeType: String): Boolean {
+        return resolveNormalizedImageExt(filename, mimeType) == "gif"
     }
 
     private fun resolveNormalizedVideoExt(filename: String, mimeType: String): String {
@@ -440,6 +445,51 @@ object LocalSyncManager {
         }
     }
 
+    /**
+     * Generates a crisp 2048px compressed HD display preview JPEG (~250-350KB) for static images.
+     * Kept permanently hot on Guangzhou SSD for instant 120Hz full-screen preview even after the
+     * 100% lossless original is archived to cold Google Drive storage.
+     */
+    private fun generateHdPreviewJpeg(ctx: Context, entry: LocalMediaEntry): ByteArray? {
+        if (entry.isVideo || isGifEntry(entry.filename, entry.mimeType)) return null
+        var bmp: Bitmap? = null
+        try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(entry.contentUri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+            val w = bounds.outWidth
+            val h = bounds.outHeight
+            if (w <= 0 || h <= 0) return null
+            val maxSide = 2048
+            var sample = 1
+            while (w / (sample * 2) >= maxSide || h / (sample * 2) >= maxSide) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            ctx.contentResolver.openInputStream(entry.contentUri)?.use { bmp = BitmapFactory.decodeStream(it, null, opts) }
+            val src = bmp ?: return null
+            val scaled = if (src.width > maxSide || src.height > maxSide) {
+                val ratio = maxSide.toFloat() / maxOf(src.width, src.height).toFloat()
+                Bitmap.createScaledBitmap(
+                    src,
+                    (src.width * ratio).toInt().coerceAtLeast(1),
+                    (src.height * ratio).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                src
+            }
+            val bos = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.JPEG, 84, bos)
+            if (scaled !== src) scaled.recycle()
+            src.recycle()
+            val bytes = bos.toByteArray()
+            return if (bytes.size in 1024..(4 * 1024 * 1024)) bytes else null
+        } catch (_: Exception) {
+            try { bmp?.recycle() } catch (_: Exception) {}
+            return null
+        }
+    }
+
     private fun emit(progress: SyncProgress) {
         lastProgress = progress
         mainHandler.post { progressListener?.invoke(progress) }
@@ -620,29 +670,51 @@ object LocalSyncManager {
                         val bytesBeforeFile = uploadedBytes
                         var writtenForThisFile = 0L
                         emitLive("uploading", entry.filename, force = true)
-                        val res = ApiClient.uploadOriginalStream(
-                            ctx = appCtx,
-                            serverUrl = url,
-                            token = tok,
-                            contentUri = entry.contentUri,
-                            sha256 = sha,
-                            folder = entry.folder,
-                            filename = entry.filename,
-                            mimeType = entry.mimeType,
-                            width = entry.width,
-                            height = entry.height,
-                            durationMs = entry.durationMs,
-                            takenAtMs = entry.dateTakenMs,
-                            sizeBytes = entry.sizeBytes,
-                            libraryIds = targetLibIds,
-                            onBytesWritten = { delta ->
-                                writtenForThisFile += delta
-                                netBytesSent += delta
-                                uploadedBytes = bytesBeforeFile + writtenForThisFile.coerceAtMost(entry.sizeBytes)
-                                emitLive("uploading", entry.filename, force = false)
-                            },
-                            isCancelled = { cancelRequested.get() },
-                        )
+                        val onBytes: (Long) -> Unit = { delta ->
+                            writtenForThisFile += delta
+                            netBytesSent += delta
+                            uploadedBytes = bytesBeforeFile + writtenForThisFile.coerceAtMost(entry.sizeBytes)
+                            emitLive("uploading", entry.filename, force = false)
+                        }
+                        val res = if (entry.sizeBytes > CHUNKED_UPLOAD_THRESHOLD_BYTES) {
+                            ApiClient.uploadChunkedStream(
+                                ctx = appCtx,
+                                serverUrl = url,
+                                token = tok,
+                                contentUri = entry.contentUri,
+                                sha256 = sha,
+                                folder = entry.folder,
+                                filename = entry.filename,
+                                mimeType = entry.mimeType,
+                                width = entry.width,
+                                height = entry.height,
+                                durationMs = entry.durationMs,
+                                takenAtMs = entry.dateTakenMs,
+                                sizeBytes = entry.sizeBytes,
+                                libraryIds = targetLibIds,
+                                onBytesWritten = onBytes,
+                                isCancelled = { cancelRequested.get() },
+                            )
+                        } else {
+                            ApiClient.uploadOriginalStream(
+                                ctx = appCtx,
+                                serverUrl = url,
+                                token = tok,
+                                contentUri = entry.contentUri,
+                                sha256 = sha,
+                                folder = entry.folder,
+                                filename = entry.filename,
+                                mimeType = entry.mimeType,
+                                width = entry.width,
+                                height = entry.height,
+                                durationMs = entry.durationMs,
+                                takenAtMs = entry.dateTakenMs,
+                                sizeBytes = entry.sizeBytes,
+                                libraryIds = targetLibIds,
+                                onBytesWritten = onBytes,
+                                isCancelled = { cancelRequested.get() },
+                            )
+                        }
                         completed++
                         uploadedBytes = bytesBeforeFile + entry.sizeBytes
                         if (res.ok) {
@@ -651,9 +723,16 @@ object LocalSyncManager {
                                 skipped++
                             } else {
                                 uploaded++
+                                val outLibIds = res.libraryIds.ifEmpty { targetLibIds }
                                 val thumb = generateThumbnailJpeg(appCtx, entry)
                                 if (thumb != null && res.assetId.isNotBlank()) {
-                                    ApiClient.uploadThumbBytes(url, tok, res.assetId, thumb, res.libraryIds.ifEmpty { targetLibIds })
+                                    ApiClient.uploadThumbBytes(url, tok, res.assetId, thumb, outLibIds)
+                                }
+                                if (!entry.isVideo && !isGifEntry(entry.filename, entry.mimeType) && res.assetId.isNotBlank()) {
+                                    val hdPreview = generateHdPreviewJpeg(appCtx, entry)
+                                    if (hdPreview != null) {
+                                        ApiClient.uploadPreviewBytes(url, tok, res.assetId, hdPreview, outLibIds)
+                                    }
                                 }
                             }
                             emitLive("uploading", entry.filename, force = true)

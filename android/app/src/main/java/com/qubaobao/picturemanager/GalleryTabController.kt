@@ -228,11 +228,23 @@ class GalleryTabController(
         val cachedFile = File(activity.cacheDir, "share/orig_${item.id}.${item.ext}")
         vh.img.visibility = View.GONE
         vh.video.visibility = View.VISIBLE
+        // Huge videos (>100MB) or large cold-archived videos (>20MB) stream directly via HTTP Range 206!
+        val useRemoteStream = (!cachedFile.exists() || cachedFile.length() <= 0L) &&
+            (item.sizeBytes > 100L * 1024L * 1024L || (!item.hotPresent && item.sizeBytes > 20L * 1024L * 1024L))
+        if (useRemoteStream) {
+            val fullStreamUrl = "$url${item.originalUrl}"
+            if (vh.video.hasLoadedStream(fullStreamUrl)) {
+                vh.video.resumePlayback()
+            } else {
+                vh.video.playRemoteStream(fullStreamUrl, mapOf("X-API-Token" to tok))
+            }
+            return
+        }
         if (cachedFile.exists() && cachedFile.length() > 0L && vh.video.hasLoadedFile(cachedFile)) {
             vh.video.resumePlayback()
             return
         }
-        vh.video.showLoading("正在拉取原画视频...")
+        vh.video.showLoading(if (!item.hotPresent) "☁️ 正在从云端原图库拉取视频..." else "正在拉取原画视频...")
         thumbPool.execute {
             val file = ApiClient.ensureDiskFile(activity, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
             mainHandler.post {
@@ -1766,6 +1778,7 @@ class GalleryTabController(
         if (item.origName.isNotBlank()) rows.add("原文件名" to item.origName)
         rows.add("格式类型" to "${item.ext.uppercase(Locale.US)}（${item.mediaKind}）")
         if (item.sizeBytes > 0L) rows.add("文件大小" to "${item.formatSize()}（原图无损）")
+        rows.add("原件位置" to if (item.hotPresent) "⚡ 广州高速热盘（秒发）" else "☁️ Google云盘冷存（发图自动回源）")
         if (item.width > 0 && item.height > 0) rows.add("分辨率" to "${item.width} × ${item.height}")
         if (item.cap.isNotBlank()) rows.add("拍摄/入库" to item.cap)
         if (item.summary.isNotBlank()) rows.add("AI 摘要" to item.summary)
@@ -1775,7 +1788,8 @@ class GalleryTabController(
     private fun sendItemToWeChat(item: PictureItem) {
         val url = Prefs.getServerUrl(activity)
         val tok = Prefs.getApiToken(activity)
-        Toast.makeText(activity, "正在拉取原图准备发微信...", Toast.LENGTH_SHORT).show()
+        val pullHint = if (!item.hotPresent) "☁️ 正在从 Google 云盘拉取原图准备发微信..." else "正在拉取原图准备发微信..."
+        Toast.makeText(activity, pullHint, Toast.LENGTH_SHORT).show()
         ioPool.execute {
             val file = ApiClient.ensureDiskFile(activity, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
             mainHandler.post {
@@ -1904,9 +1918,11 @@ class GalleryTabController(
                 return
             }
 
+            // Full-screen preview uses always-hot 2048px compressed HD previewUrl (120Hz instant swipe);
+            // Send to WeChat / Download ALWAYS uses 100% lossless originalUrl!
             thumbPool.execute {
-                val file = ApiClient.ensureDiskFile(activity, url, tok, item.originalUrl, "share/orig_${item.id}.${item.ext}")
-                val hd = if (file != null) ApiClient.decodeBoundedBitmap(file, 2048) else null
+                val previewTarget = item.previewUrl.ifBlank { item.originalUrl }
+                val hd = ApiClient.loadBitmap(activity, url, tok, previewTarget, "p_${item.id}", "previews")
                 if (hd != null) {
                     mainHandler.post {
                         if (holder.img.tag == bindTag) {
