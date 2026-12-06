@@ -355,13 +355,14 @@ def run_archiver_once(server_url: str, cold_token: str, remote: str, worker_id: 
             key = d.get("cold_key", "")
             sha = d.get("sha256", "")
             if SAFE_KEY_RE.match(key):
-                subprocess.run(
-                    rclone_base_cmd() + ["deletefile", f"{remote.rstrip('/')}/{key}"],
+                proc = subprocess.run(
+                    rclone_base_cmd() + ["deletefile", f"{remote.rstrip('/')}/{key}", "--retries", "3"],
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=120,
                 )
-                acked.append(sha)
+                if proc.returncode == 0 or "not found" in (proc.stderr or "").lower():
+                    acked.append(sha)
         if acked:
             http_json(
                 f"{server_url.rstrip('/')}/api/cold/deletions/ack",
