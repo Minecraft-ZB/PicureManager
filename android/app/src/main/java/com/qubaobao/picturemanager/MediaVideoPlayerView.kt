@@ -69,35 +69,6 @@ class MediaVideoPlayerView(
     private var isDismissDragging = false
     private var movedBeyondSlop = false
 
-    private val progressUpdater = object : Runnable {
-        override fun run() {
-            if (isPrepared && !isSeeking) {
-                try {
-                    val cur = videoView.currentPosition.coerceAtLeast(0)
-                    val dur = durationMs.coerceAtLeast(videoView.duration.coerceAtLeast(0))
-                    if (dur > 0) {
-                        durationMs = dur
-                        seekBar.max = dur
-                        seekBar.progress = cur.coerceAtMost(dur)
-                        curTimeTv.text = formatTime(cur)
-                        totalTimeTv.text = formatTime(dur)
-                    }
-                    syncPlayIcons()
-                } catch (_: Exception) {
-                }
-            }
-            if (visibility == View.VISIBLE && isPrepared) {
-                mainHandler.postDelayed(this, 250L)
-            }
-        }
-    }
-
-    private val autoHideControls = Runnable {
-        if (isPrepared && isPlayingSafe() && !isSeeking) {
-            setControlsVisible(false)
-        }
-    }
-
     init {
         tag = "qbb_video_player"
         setBackgroundColor(Color.BLACK)
@@ -247,6 +218,35 @@ class MediaVideoPlayerView(
         addView(controlBar, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
             setMargins(dp(12), 0, dp(12), dp(bottomControlsOffsetDp))
         })
+    }
+
+    private val progressUpdater = object : Runnable {
+        override fun run() {
+            if (isPrepared && !isSeeking) {
+                try {
+                    val cur = videoView.currentPosition.coerceAtLeast(0)
+                    val dur = durationMs.coerceAtLeast(videoView.duration.coerceAtLeast(0))
+                    if (dur > 0) {
+                        durationMs = dur
+                        seekBar.max = dur
+                        seekBar.progress = cur.coerceAtMost(dur)
+                        curTimeTv.text = formatTime(cur)
+                        totalTimeTv.text = formatTime(dur)
+                    }
+                    syncPlayIcons()
+                } catch (_: Exception) {
+                }
+            }
+            if (visibility == View.VISIBLE && isPrepared) {
+                mainHandler.postDelayed(this, 250L)
+            }
+        }
+    }
+
+    private val autoHideControls = Runnable {
+        if (isPrepared && isPlayingSafe() && !isSeeking) {
+            setControlsVisible(false)
+        }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()

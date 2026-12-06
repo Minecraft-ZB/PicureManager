@@ -61,7 +61,7 @@ class SyncProgressCardView(
             textSize = 11.5f
             setTextColor(Color.parseColor("#FCA5A5"))
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(UiKit.dp(ctx, 10), UiKit.dp(4), UiKit.dp(10), UiKit.dp(4))
+            setPadding(UiKit.dp(ctx, 10), UiKit.dp(ctx, 4), UiKit.dp(ctx, 10), UiKit.dp(ctx, 4))
             background = UiKit.clickableBg(
                 ctx,
                 Color.parseColor("#7F1D1D"),
@@ -99,7 +99,7 @@ class SyncProgressCardView(
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
                 background = UiKit.roundedBg(ctx, Color.parseColor("#141B26"), Color.parseColor("#1F2A3C"), 10)
-                setPadding(UiKit.dp(ctx, 6), UiKit.dp(7), UiKit.dp(ctx, 6), UiKit.dp(7))
+                setPadding(UiKit.dp(ctx, 6), UiKit.dp(ctx, 7), UiKit.dp(ctx, 6), UiKit.dp(ctx, 7))
             }
             val valTv = TextView(ctx).apply {
                 text = "-"
@@ -114,7 +114,7 @@ class SyncProgressCardView(
                 text = label
                 textSize = 10.5f
                 setTextColor(Color.parseColor("#94A3B8"))
-                setPadding(0, UiKit.dp(2), 0, 0)
+                setPadding(0, UiKit.dp(ctx, 2), 0, 0)
                 maxLines = 1
                 gravity = Gravity.CENTER
             }
@@ -141,7 +141,7 @@ class SyncProgressCardView(
             setTextColor(Color.parseColor("#94A3B8"))
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.MIDDLE
-            setPadding(UiKit.dp(ctx, 2), UiKit.dp(8), UiKit.dp(ctx, 2), 0)
+            setPadding(UiKit.dp(ctx, 2), UiKit.dp(ctx, 8), UiKit.dp(ctx, 2), 0)
         }
         addView(detailTv)
     }

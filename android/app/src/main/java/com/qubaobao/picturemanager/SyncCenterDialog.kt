@@ -129,7 +129,7 @@ object SyncCenterDialog {
             textSize = 12f
             setTextColor(Color.parseColor("#7DD3FC"))
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(UiKit.dp(ctx, 2), UiKit.dp(4), 0, UiKit.dp(2))
+            setPadding(UiKit.dp(ctx, 2), UiKit.dp(ctx, 4), 0, UiKit.dp(ctx, 2))
         })
         val (autoRow, _) = UiKit.createSwitchRow(
             ctx = ctx,
