@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   buildItemSearchIndex,
+  buildSuggestedQuery,
   parseQuery,
   scoreItemAgainstQuery,
   searchWithSoftFallback,
@@ -130,6 +131,87 @@ await test('Lexicon 5: 多词软召回兜底（全命中排前 + 品牌车型守
   assert.ok(!results.some((r) => r.item.id === 'c_g_front'), 'Wrong brand must be excluded from soft fallback');
 });
 
+await test('Lexicon 6: 部位聚焦打分（奔驰大G前杠：纯前杠置顶，压制车顶箱/中网饰件/全套大包围）', async () => {
+  const focusPool = [
+    {
+      id: 'noise_roof_newer',
+      brand: '奔驰', model: 'G级', cap: '2026-12-01',
+      part_or_view: ['车顶行李箱', '车顶平台', '前杠护杠', '涉水喉'],
+      summary_zh: '黑色越野改装风格奔驰G级实拍，车顶装有平台及侧边帐，红圈标出车顶装备箱。',
+    },
+    {
+      id: 'noise_grille_newer',
+      brand: '奔驰', model: 'G级', cap: '2026-11-30',
+      part_or_view: ['碳纤维中网', '前杠饰件', '网格框'],
+      summary_zh: '黑色背景上平铺展示的奔驰G级碳纤维中网框架及配套格栅装饰盖板配件。',
+    },
+    {
+      id: 'full_kit_newer',
+      brand: '奔驰', model: 'G级', year: 'W465', cap: '2026-11-29',
+      part_or_view: ['前杠', '后杠', '中网', '轮眉', '大包围套件'],
+      summary_zh: '地板上整齐平铺的2025款奔驰G级W465升级巴博斯全套外观大包围零部件实拍。',
+    },
+    {
+      id: 'sub_acc_grille',
+      brand: '奔驰', model: 'G级', cap: '2026-11-28',
+      part_or_view: ['前杠格栅', '下中网', '散热网'],
+      summary_zh: '奔驰G63 AMG未装车黑色前杠蜂窝下格栅及两侧进气风口饰件。',
+    },
+    {
+      id: 'pure_front_older',
+      brand: '奔驰', model: 'G级', kit: 'AMG G63前杠', cap: '2024-06-11',
+      part_or_view: ['前杠包围', '直瀑中网', '前脸'],
+      summary_zh: '深蓝色奔驰G级改装AMG直瀑式中网及运动前保险杠的整车正面实拍图。',
+    },
+  ].map((it) => ({ ...it, _idx: buildItemSearchIndex(it) }));
+
+  const { results } = searchWithSoftFallback(focusPool, '奔驰大G前杠');
+  const order = results.map((r) => r.item.id);
+  assert.equal(order[0], 'pure_front_older', `Focused front bumper must rank #1, got ${JSON.stringify(order)}`);
+  assert.ok(order.indexOf('pure_front_older') < order.indexOf('full_kit_newer'), 'Dedicated front bumper must beat full body kit');
+  assert.ok(order.indexOf('full_kit_newer') < order.indexOf('noise_roof_newer'), 'Full kit must beat unrelated roof rack');
+  assert.ok(order.indexOf('sub_acc_grille') < order.indexOf('noise_grille_newer'), 'Front bumper grille must beat unrelated grille trim');
+});
+
+await test('Lexicon 7: 独立底盘号识别 + 斜杠双底盘组合 (w463/464, 464, w463a) + 金额防误触', async () => {
+  const pSlash = parseQuery('w463/464');
+  assert.equal(buildSuggestedQuery(pSlash), 'W463/W464');
+  assert.deepEqual(pSlash.orGroups, [['chassis_w463', 'chassis_w464']]);
+
+  const pCombo = parseQuery('奔驰大G w463/464 前杠');
+  assert.equal(buildSuggestedQuery(pCombo), '奔驰G级 W463/W464 前杠');
+
+  const pBare = parseQuery('464');
+  assert.equal(buildSuggestedQuery(pBare), 'W464');
+
+  const pPrice = parseQuery('今天一共464元');
+  assert.equal(pPrice.concepts.length, 0, 'Price 464元 must not trigger W464 chassis concept');
+
+  const chassisPool = [
+    { id: 'only_w463', brand: '奔驰', model: 'G级', year: 'W463', cap: '2026-01-03', part_or_view: ['前杠'], summary_zh: 'W463老款大G前杠' },
+    { id: 'only_w463a', brand: '奔驰', model: 'G级', year: 'W463A', cap: '2026-01-02', part_or_view: ['前杠'], summary_zh: 'W463A新款大G前杠' },
+    { id: 'both_463_464', brand: '奔驰', model: 'G级', year: 'W463/W464', cap: '2025-01-01', part_or_view: ['前杠'], summary_zh: 'W463老改新升级W464大G前杠' },
+    { id: 'only_w465', brand: '奔驰', model: 'G级', year: 'W465', cap: '2026-12-01', part_or_view: ['前杠'], summary_zh: '25款W465大G前杠' },
+  ].map((it) => ({ ...it, _idx: buildItemSearchIndex(it) }));
+
+  // Searching w463/464 ranks dual-match (W463/W464) #1, includes W463 & W463A(W464), excludes W465!
+  const slashRes = searchWithSoftFallback(chassisPool, 'w463/464');
+  assert.equal(slashRes.results[0].item.id, 'both_463_464');
+  const slashIds = slashRes.results.map((r) => r.item.id);
+  assert.ok(slashIds.includes('only_w463') && slashIds.includes('only_w463a'));
+  assert.ok(!slashIds.includes('only_w465'), 'w463/464 must not match W465-only item');
+
+  // Searching w463 strictly excludes W463A and W465
+  const w463Ids = searchWithSoftFallback(chassisPool, 'w463').results.map((r) => r.item.id);
+  assert.ok(w463Ids.includes('only_w463') && w463Ids.includes('both_463_464'));
+  assert.ok(!w463Ids.includes('only_w463a') && !w463Ids.includes('only_w465'));
+
+  // Searching w464 matches W463A and W463/W464
+  const w464Ids = searchWithSoftFallback(chassisPool, 'w464').results.map((r) => r.item.id);
+  assert.ok(w464Ids.includes('only_w463a') && w464Ids.includes('both_463_464'));
+  assert.ok(!w464Ids.includes('only_w463') && !w464Ids.includes('only_w465'));
+});
+
 // ==================== Part B: Backend Integration Tests (T1 / T2 / T5 / T6) ====================
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pm-v3-stage2-'));
@@ -159,10 +241,11 @@ fs.writeFileSync(
         folder: '奔驰大G',
         brand: '奔驰',
         model: 'G级',
+        year: 'W463/W464',
         kit: '巴博斯',
         parts: ['前杠', '尾灯'],
         aliases: ['误标尾灯', '前包围'],
-        summary: '历史样品库大G前杠与误标尾灯',
+        summary: '历史样品库W463改W464大G前杠与误标尾灯',
         cap: '2026-01-10',
       },
       {
@@ -573,6 +656,30 @@ try {
     });
     assert.equal(delRes.status, 200);
     assert.ok(!delRes.json.tags.some((t) => t.tag === '精品案例'));
+  });
+
+  await test('T7: 微信句式模式识别 w463/464 与 464 保留底盘号入框，同时拦截长句金额误触', async () => {
+    const r1 = await api(`/api/search?mode=sentence&q=${encodeURIComponent('w463/464')}`, {
+      headers: { 'X-API-Token': OWNER_TOKEN },
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.json.triggered, true);
+    assert.equal(r1.json.suggested_query, 'W463/W464');
+    assert.ok(r1.json.items.some((x) => x.id === LEGACY_ID_1));
+
+    const r2 = await api(`/api/search?mode=sentence&q=${encodeURIComponent('464')}`, {
+      headers: { 'X-API-Token': OWNER_TOKEN },
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.json.triggered, true);
+    assert.equal(r2.json.suggested_query, 'W464');
+
+    const rNoise = await api(`/api/search?mode=sentence&q=${encodeURIComponent('今天一共464元等会儿转你')}`, {
+      headers: { 'X-API-Token': OWNER_TOKEN },
+    });
+    assert.equal(rNoise.status, 200);
+    assert.equal(rNoise.json.triggered, false);
+    assert.equal(rNoise.json.suggested_query, '');
   });
 
   console.log(`\nALL ${passed} V3 STAGE 2 TESTS PASSED!`);

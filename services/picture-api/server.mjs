@@ -20,7 +20,7 @@ const fuzzyMod = await import(
     ? './fuzzy_search.mjs'
     : '../../src/search/fuzzy_search.mjs'
 );
-const { normalizeText, parseQuery, scoreItemAgainstQuery, searchWithSoftFallback } = fuzzyMod;
+const { buildSuggestedQuery, normalizeText, parseQuery, scoreItemAgainstQuery, searchWithSoftFallback } = fuzzyMod;
 
 const PORT = Number(process.env.PORT || 8088);
 const API_TOKEN = (process.env.PM_API_TOKEN || '').trim();
@@ -3095,15 +3095,34 @@ export function createAppServer() {
 
         const rawParsed = q ? parseQuery(q) : null;
         const NON_AUTO_CONCEPTS = new Set(['screenshot', 'private_photo']);
-        const parsed = isSentenceMode
-          ? (rawParsed && rawParsed.concepts.some((c) => !NON_AUTO_CONCEPTS.has(c.id))
-              ? {
-                  concepts: rawParsed.concepts.filter((c) => !NON_AUTO_CONCEPTS.has(c.id)),
-                  residuals: [],
-                  notes: rawParsed.notes.filter((n) => !n.includes('截图') && !n.includes('生活照')),
-                }
-              : null)
-          : rawParsed;
+        const compactSentenceLen = normalizeText(q).replace(/\s+/g, '').length;
+        let parsed = rawParsed;
+        if (isSentenceMode) {
+          const autoConcepts = rawParsed
+            ? rawParsed.concepts.filter((c) => !NON_AUTO_CONCEPTS.has(c.id))
+            : [];
+          const hasNonBareConcept = autoConcepts.some((c) => !c.isBareNumeric);
+          const hasChassisOrGroup = Boolean(rawParsed && Array.isArray(rawParsed.orGroups) && rawParsed.orGroups.length > 0);
+          // Guard lone bare 3-digit chassis numbers inside long casual sentences (e.g. "今天一共464顺丰发出")
+          const bareNumOnlyLongSentence =
+            autoConcepts.length > 0 &&
+            !hasNonBareConcept &&
+            !hasChassisOrGroup &&
+            compactSentenceLen > 10;
+          if (autoConcepts.length > 0 && !bareNumOnlyLongSentence) {
+            const keptIds = new Set(autoConcepts.map((c) => c.id));
+            parsed = {
+              concepts: autoConcepts,
+              orGroups: (rawParsed.orGroups || [])
+                .map((g) => g.filter((id) => keptIds.has(id)))
+                .filter((g) => g.length >= 2),
+              residuals: [],
+              notes: rawParsed.notes.filter((n) => !n.includes('截图') && !n.includes('生活照')),
+            };
+          } else {
+            parsed = null;
+          }
+        }
 
         if (isSentenceMode) {
           const isColorOnly = Boolean(
@@ -3184,12 +3203,7 @@ export function createAppServer() {
           matched = sortMatchedEntries(matched, effectiveSort === 'relevance' ? 'latest' : effectiveSort, t0);
         }
 
-        const rawSuggestedTerms = parsed
-          ? parsed.concepts.map((c) => c.canonical.split('/')[0])
-          : [];
-        const suggestedQuery = rawSuggestedTerms
-          .filter((t, i) => !rawSuggestedTerms.some((other, j) => j !== i && other.length > t.length && other.includes(t)))
-          .join(' ');
+        const suggestedQuery = parsed ? buildSuggestedQuery(parsed) : '';
 
         const page = matched.slice(offset, offset + limit).map(({ item, score, reasons }) =>
           formatApiItem(auth, item, score, reasons)
