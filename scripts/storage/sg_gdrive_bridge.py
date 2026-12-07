@@ -30,14 +30,17 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -110,6 +113,77 @@ class SamplesPackIndex:
             return len(self._entries)
 
 
+def is_safe_rel_path(raw: str) -> bool:
+    s = str(raw or "").replace("\\", "/").strip()
+    if not s or s.startswith("/") or "\x00" in s:
+        return False
+    parts = s.split("/")
+    return all(p not in ("", ".", "..") for p in parts)
+
+
+class PrivateRelIndex:
+    """Thread-safe, mtime-cached lookup for legacy private family originals (sha256 -> (rel_path, size))."""
+
+    def __init__(self, index_paths: list):
+        self._paths = [Path(p) for p in index_paths if p]
+        self._lock = threading.Lock()
+        self._loaded_path = None
+        self._loaded_mtime = -1.0
+        self._entries = {}
+
+    def _refresh_locked(self):
+        chosen = None
+        chosen_mtime = -1.0
+        for p in self._paths:
+            try:
+                st = p.stat()
+                if st.st_size > 0:
+                    chosen = p
+                    chosen_mtime = st.st_mtime
+                    break
+            except OSError:
+                continue
+        if chosen is None:
+            return
+        if chosen == self._loaded_path and chosen_mtime == self._loaded_mtime:
+            return
+        try:
+            raw = json.loads(chosen.read_text(encoding="utf-8"))
+            entries_raw = raw.get("entries") if isinstance(raw, dict) else None
+            parsed = {}
+            if isinstance(entries_raw, dict):
+                for sha, rec in entries_raw.items():
+                    s = str(sha).strip().lower()
+                    if not SAFE_SHA_RE.match(s):
+                        continue
+                    if isinstance(rec, list) and len(rec) >= 1:
+                        rel = str(rec[0]).replace("\\", "/").strip()
+                        size = int(rec[1]) if len(rec) >= 2 else 0
+                    elif isinstance(rec, dict):
+                        rel = str(rec.get("rel_path", "")).replace("\\", "/").strip()
+                        size = int(rec.get("size", 0))
+                    else:
+                        continue
+                    if is_safe_rel_path(rel):
+                        parsed[s] = (rel, max(0, size))
+            self._entries = parsed
+            self._loaded_path = chosen
+            self._loaded_mtime = chosen_mtime
+            print(f"[cold-bridge] loaded private index: {len(parsed)} entries from {chosen}", flush=True)
+        except Exception as exc:
+            print(f"[cold-bridge] private index load warning ({chosen}): {exc}", flush=True)
+
+    def lookup(self, sha: str):
+        with self._lock:
+            self._refresh_locked()
+            return self._entries.get(sha)
+
+    def count(self) -> int:
+        with self._lock:
+            self._refresh_locked()
+            return len(self._entries)
+
+
 def load_env_file(env_path: Path):
     if not env_path.exists():
         return
@@ -137,7 +211,7 @@ def http_json(url: str, token: str, method: str = "GET", payload=None, timeout: 
 
 def rclone_base_cmd() -> list:
     bind_addr = os.environ.get("PM_RCLONE_BIND", "0.0.0.0").strip()
-    cmd = ["rclone", "--drive-pacer-min-sleep", "200ms"]
+    cmd = ["rclone", "--drive-pacer-min-sleep", "50ms"]
     if bind_addr:
         cmd.extend(["--bind", bind_addr])
     return cmd
@@ -163,13 +237,18 @@ def rclone_stat(remote: str, key: str):
     return None
 
 
-def make_bridge_handler(remote: str, bridge_token: str, pack_index=None):
+def make_bridge_handler(remote: str, bridge_token: str, pack_index=None, private_index=None):
     if pack_index is None:
         default_idx_paths = [
             os.environ.get("PM_SAMPLES_PACK_INDEX", "/opt/apps/picturemanager/cold_bridge/samples_pack_index.json").strip(),
             str(Path(os.environ.get("PM_GDRIVE_SAMPLES_MOUNT_DIR", "/mnt/gdrive/qubaobao-samples").strip()) / "packs" / "samples_pack_index.json"),
         ]
         pack_index = SamplesPackIndex(default_idx_paths)
+    if private_index is None:
+        default_priv_paths = [
+            os.environ.get("PM_PRIVATE_REL_INDEX", "/opt/apps/picturemanager/cold_bridge/private_rel_index.json").strip(),
+        ]
+        private_index = PrivateRelIndex(default_priv_paths)
 
     class BridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -208,6 +287,7 @@ def make_bridge_handler(remote: str, bridge_token: str, pack_index=None):
                         "ok": True,
                         "remote": remote,
                         "samples_pack_entries": pack_index.count(),
+                        "private_index_entries": private_index.count(),
                     }
                 ).encode("utf-8")
                 self.send_response(200)
@@ -239,6 +319,9 @@ def make_bridge_handler(remote: str, bridge_token: str, pack_index=None):
             elif bucket == "samples":
                 target_remote = os.environ.get("PM_GDRIVE_SAMPLES_REMOTE", "gdrive:qubaobao-samples").strip()
                 mount_root = os.environ.get("PM_GDRIVE_SAMPLES_MOUNT_DIR", "/mnt/gdrive/qubaobao-samples").strip()
+            elif bucket == "private":
+                target_remote = os.environ.get("PM_GDRIVE_PRIVATE_REMOTE", "gdrive:qubaobao-private").strip()
+                mount_root = os.environ.get("PM_GDRIVE_PRIVATE_MOUNT_DIR", "/mnt/gdrive/qubaobao-private").strip()
             else:
                 self.send_error(400, "Invalid bucket")
                 return
@@ -249,8 +332,35 @@ def make_bridge_handler(remote: str, bridge_token: str, pack_index=None):
             base_offset = 0
             total_size = 0
             pack_hit = pack_index.lookup(sha) if bucket == "samples" else None
+            priv_hit = private_index.lookup(sha) if bucket == "private" else None
 
-            if pack_hit is not None:
+            if bucket == "private":
+                if priv_hit is None:
+                    self.send_error(404, "Private original not indexed")
+                    return
+                priv_rel, _ = priv_hit
+                remote_rel_key = priv_rel
+                if mount_root:
+                    root_resolved = Path(mount_root).resolve()
+                    cand = (Path(mount_root) / remote_rel_key).resolve()
+                    try:
+                        cand.relative_to(root_resolved)
+                        st_f = cand.stat()
+                        if st_f.st_size > 0:
+                            mount_file = cand
+                            total_size = int(st_f.st_size)
+                    except (OSError, ValueError):
+                        mount_file = None
+                if mount_file is None:
+                    meta = rclone_stat(target_remote, remote_rel_key)
+                    if not meta:
+                        self.send_error(404, "Private original not found in Google Drive")
+                        return
+                    total_size = int(meta.get("Size", 0))
+                    if total_size <= 0:
+                        self.send_error(404, "Empty remote private blob")
+                        return
+            elif pack_hit is not None:
                 pack_name, p_offset, p_size = pack_hit
                 remote_rel_key = f"packs/{pack_name}"
                 base_offset = p_offset
@@ -489,10 +599,90 @@ def run_archiver_once(server_url: str, cold_token: str, remote: str, worker_id: 
             print(f"[cold-archiver] GC deleted {len(acked)} orphan blob(s) from {remote}", flush=True)
 
 
+def run_gz_backup_once(server_url: str, cold_token: str, backup_remote: str, keep_count: int = 30) -> str:
+    """Download online SQLite+JSON snapshot from Guangzhou, verify SQLite integrity, upload to Google Drive, prune old."""
+    dl_url = f"{server_url.rstrip('/')}/api/cold/backup"
+    req = urllib.request.Request(dl_url, headers={"X-API-Token": cold_token, "User-Agent": "qbb-cold-bridge/1.0"})
+    stage_dir = Path(tempfile.mkdtemp(prefix="pm_gz_bak_"))
+    try:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        fname = f"txgz-backup-{stamp}.tar.gz"
+        local_tar = stage_dir / fname
+        h = hashlib.sha256()
+        with urllib.request.urlopen(req, timeout=180) as resp, open(local_tar, "wb") as out:
+            expected_sha = (resp.headers.get("X-Backup-Sha256") or "").strip().lower()
+            while True:
+                buf = resp.read(256 * 1024)
+                if not buf:
+                    break
+                h.update(buf)
+                out.write(buf)
+        got_sha = h.hexdigest()
+        if expected_sha and got_sha != expected_sha:
+            raise RuntimeError(f"Backup SHA-256 mismatch: expected={expected_sha[:12]} got={got_sha[:12]}")
+
+        # Verify tar.gz contains a healthy SQLite database before archiving to Google Drive
+        extract_dir = stage_dir / "verify"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(local_tar, "r:gz") as tf:
+            names = tf.getnames()
+            if "metadata.sqlite" not in names:
+                raise RuntimeError("Backup archive missing metadata.sqlite")
+            tf.extract("metadata.sqlite", path=extract_dir)
+        sqlite_path = extract_dir / "metadata.sqlite"
+        conn = sqlite3.connect(str(sqlite_path))
+        try:
+            row = conn.execute("PRAGMA integrity_check;").fetchone()
+            if not row or str(row[0]).lower() != "ok":
+                raise RuntimeError(f"SQLite integrity_check failed: {row}")
+        finally:
+            conn.close()
+
+        target = f"{backup_remote.rstrip('/')}/{fname}"
+        up = subprocess.run(
+            rclone_base_cmd() + ["copyto", str(local_tar), target, "--no-traverse", "--retries", "5"],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        if up.returncode != 0:
+            raise RuntimeError(f"rclone copyto backup failed: {up.stderr.strip()[:200]}")
+
+        size_bytes = local_tar.stat().st_size
+        print(f"[cold-backup] OK uploaded {fname} ({size_bytes} B, sha256={got_sha[:12]}) -> {backup_remote}", flush=True)
+
+        # Prune oldest backups beyond keep_count
+        if keep_count > 0:
+            ls_proc = subprocess.run(
+                rclone_base_cmd() + ["lsjson", "--files-only", backup_remote],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if ls_proc.returncode == 0:
+                arr = json.loads(ls_proc.stdout or "[]")
+                baks = sorted(
+                    [f["Name"] for f in arr if isinstance(f, dict) and str(f.get("Name", "")).startswith("txgz-backup-")],
+                    reverse=True,
+                )
+                for old_name in baks[keep_count:]:
+                    subprocess.run(
+                        rclone_base_cmd() + ["deletefile", f"{backup_remote.rstrip('/')}/{old_name}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    print(f"[cold-backup] pruned old backup: {old_name}", flush=True)
+        return fname
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description="PictureManager V3 Google Drive Cold Bridge & Archiver")
     ap.add_argument("--env-file", default="")
     ap.add_argument("--once", action="store_true", help="Run one archive+GC cycle and exit")
+    ap.add_argument("--backup-now", action="store_true", help="Run one verified Guangzhou SQLite backup to Drive and exit")
     args = ap.parse_args()
 
     if args.env_file:
@@ -502,6 +692,9 @@ def main():
     cold_token = os.environ.get("PM_COLD_TOKEN", "").strip()
     bridge_token = os.environ.get("PM_COLD_BRIDGE_TOKEN", cold_token).strip()
     remote = os.environ.get("PM_GDRIVE_REMOTE", "gdrive:qubaobao-blobs").strip()
+    backup_remote = os.environ.get("PM_GDRIVE_BACKUP_REMOTE", "gdrive:qubaobao-backups").strip()
+    backup_interval_sec = max(3600, int(float(os.environ.get("PM_BACKUP_INTERVAL_HOURS", "24")) * 3600))
+    backup_keep_count = max(3, int(os.environ.get("PM_BACKUP_KEEP_COUNT", "30")))
     host = os.environ.get("PM_BRIDGE_HOST", "127.0.0.1").strip()
     port = int(os.environ.get("PM_BRIDGE_PORT", "18099"))
     poll_sec = max(5, int(os.environ.get("PM_COLD_POLL_SEC", "20")))
@@ -512,16 +705,42 @@ def main():
         print("FATAL: PM_SERVER_URL and PM_COLD_TOKEN must be set", file=sys.stderr)
         sys.exit(1)
 
+    if args.backup_now:
+        run_gz_backup_once(server_url, cold_token, backup_remote, keep_count=backup_keep_count)
+        return
+
     if args.once:
         run_archiver_once(server_url, cold_token, remote, worker_id, batch_size)
         return
 
+    backup_stamp_file = Path(
+        os.environ.get("PM_BACKUP_STAMP_FILE", "/opt/apps/picturemanager/cold_bridge/.last_gz_backup_ts")
+    )
+
+    def should_run_scheduled_backup() -> bool:
+        try:
+            if backup_stamp_file.exists():
+                last_ts = float(backup_stamp_file.read_text(encoding="utf-8").strip() or "0")
+                return (time.time() - last_ts) >= backup_interval_sec
+        except Exception:
+            pass
+        return True
+
     def archiver_loop():
+        last_backup_attempt = 0.0
         while True:
             try:
                 run_archiver_once(server_url, cold_token, remote, worker_id, batch_size)
             except Exception as exc:
                 print(f"[cold-archiver] poll warning: {exc}", flush=True)
+            try:
+                if should_run_scheduled_backup() and (time.time() - last_backup_attempt >= 300):
+                    last_backup_attempt = time.time()
+                    run_gz_backup_once(server_url, cold_token, backup_remote, keep_count=backup_keep_count)
+                    backup_stamp_file.parent.mkdir(parents=True, exist_ok=True)
+                    backup_stamp_file.write_text(str(time.time()), encoding="utf-8")
+            except Exception as exc:
+                print(f"[cold-backup] scheduled backup warning: {exc}", flush=True)
             time.sleep(poll_sec)
 
     t = threading.Thread(target=archiver_loop, daemon=True)
@@ -529,7 +748,7 @@ def main():
 
     handler_cls = make_bridge_handler(remote, bridge_token)
     httpd = ThreadingHTTPServer((host, port), handler_cls)
-    print(f"[cold-bridge] listening on {host}:{port} -> {remote} (poll={poll_sec}s)", flush=True)
+    print(f"[cold-bridge] listening on {host}:{port} -> {remote} (poll={poll_sec}s, daily_backup={backup_remote})", flush=True)
     httpd.serve_forever()
 
 

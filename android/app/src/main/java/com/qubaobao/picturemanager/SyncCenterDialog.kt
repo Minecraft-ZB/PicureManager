@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
+import android.net.Uri
+import android.os.Build
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -49,12 +51,14 @@ object SyncCenterDialog {
     class Handle(
         val dialog: AlertDialog,
         val updateFolders: (List<LocalFolderSummary>) -> Unit,
+        val refreshCleanupUi: () -> Unit = {},
     )
 
     fun show(
         ctx: Context,
         initialFolders: List<LocalFolderSummary>?,
         uploadTargetName: String,
+        onRequestTrashUris: ((List<Uri>, () -> Unit) -> Unit)? = null,
         onSaved: (startSyncNow: Boolean) -> Unit,
     ): Handle {
         val draftFolders = LinkedHashSet(Prefs.getSyncFolders(ctx))
@@ -65,6 +69,10 @@ object SyncCenterDialog {
         var allowVideo = Prefs.isSyncVideoEnabled(ctx)
         var autoSyncEnabled = Prefs.isAutoSyncEnabled(ctx)
         var wifiOnlyEnabled = Prefs.isWifiOnlySync(ctx)
+        var autoCleanEnabled = Prefs.isAutoCleanAfterTagEnabled(ctx)
+        var autoCleanMode = Prefs.getAutoCleanMode(ctx)
+        var autoCleanRequireCloud = Prefs.isAutoCleanRequireCloudArchive(ctx)
+        var autoCleanIncludeManual = Prefs.isAutoCleanIncludeManual(ctx)
         var searchQuery = ""
         var onlySelectedMode = false
         var isScanningAlbums = initialFolders == null
@@ -177,6 +185,273 @@ object SyncCenterDialog {
         ).apply { topMargin = UiKit.dp(ctx, 2); bottomMargin = UiKit.dp(ctx, 4) })
 
         bodyCol.addView(ruleCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = UiKit.dp(ctx, 12) })
+
+        // ---------- Card 1.5: Post-Tagging Auto Clean / Hide Local Photos ----------
+        val cleanCard = UiKit.createGroupedCard(ctx, padH = 14, padV = 8)
+        val cleanHdrRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(UiKit.dp(ctx, 2), UiKit.dp(ctx, 2), UiKit.dp(ctx, 2), UiKit.dp(ctx, 2))
+        }
+        cleanHdrRow.addView(TextView(ctx).apply {
+            text = "云端打标后清理/隐藏本地"
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setTypeface(typeface, Typeface.BOLD)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        val cleanBadge = TextView(ctx).apply {
+            textSize = 11f
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(UiKit.dp(ctx, 8), UiKit.dp(ctx, 3), UiKit.dp(ctx, 8), UiKit.dp(ctx, 3))
+        }
+        cleanHdrRow.addView(cleanBadge)
+        cleanCard.addView(cleanHdrRow)
+
+        val cleanChildGroup = UiKit.createNestedSubGroup(ctx, UiKit.Colors.ORANGE)
+        val cleanChildCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+
+        val modeHintTv = TextView(ctx).apply {
+            textSize = 11.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(UiKit.dp(ctx, 2), UiKit.dp(ctx, 6), UiKit.dp(ctx, 2), UiKit.dp(ctx, 6))
+        }
+
+        val allFilesPermBtn = TextView(ctx).apply {
+            text = "🛡️ 开启「所有文件访问」以支持后台静默隐藏/清除 ›"
+            textSize = 12f
+            setTextColor(Color.parseColor("#64D2FF"))
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(UiKit.dp(ctx, 10), UiKit.dp(ctx, 8), UiKit.dp(ctx, 10), UiKit.dp(ctx, 8))
+            background = UiKit.clickableBg(
+                ctx, Color.parseColor("#11233A"), Color.parseColor("#1A3556"), UiKit.Colors.BLUE, 10
+            )
+            UiKit.attachSpringPress(this, 0.97f)
+            setOnClickListener {
+                UiKit.hapticTick(it)
+                LocalSyncManager.openAllFilesAccessSettings(ctx)
+            }
+        }
+
+        val cleanStatusTv = TextView(ctx).apply {
+            textSize = 11.5f
+            setTextColor(UiKit.Colors.TEXT_TERTIARY)
+            setPadding(UiKit.dp(ctx, 2), UiKit.dp(ctx, 6), UiKit.dp(ctx, 2), UiKit.dp(ctx, 4))
+        }
+
+        val cleanActionsRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, UiKit.dp(ctx, 4), 0, UiKit.dp(ctx, 6))
+        }
+
+        fun makeCleanMiniBtn(label: String, bgHex: String, strokeHex: String, textHex: String, onClick: () -> Unit): TextView {
+            return TextView(ctx).apply {
+                text = label
+                textSize = 11.5f
+                setTextColor(Color.parseColor(textHex))
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(UiKit.dp(ctx, 10), UiKit.dp(ctx, 6), UiKit.dp(ctx, 10), UiKit.dp(ctx, 6))
+                background = UiKit.clickableBg(
+                    ctx, Color.parseColor(bgHex), UiKit.Colors.SURFACE_CARD_PRESSED, Color.parseColor(strokeHex), 9
+                )
+                UiKit.attachSpringPress(this, 0.95f)
+                setOnClickListener {
+                    UiKit.hapticTick(it)
+                    onClick()
+                }
+            }
+        }
+
+        var refreshCleanupCardUiRef: (() -> Unit)? = null
+        var deleteConfirmedInSession = autoCleanMode == Prefs.AUTO_CLEAN_MODE_DELETE
+
+        val modeSegmentContainer = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+        fun rebuildModeSegment() {
+            modeSegmentContainer.removeAllViews()
+            val initIdx = if (autoCleanMode == Prefs.AUTO_CLEAN_MODE_DELETE) 1 else 0
+            val seg = UiKit.createSegmentedControl(
+                ctx = ctx,
+                options = listOf("🙈 仅隐藏（相册隐身）", "🗑️ 彻底清除（释放空间）"),
+                initialSelected = initIdx,
+            ) { idx ->
+                if (idx == 0) {
+                    autoCleanMode = Prefs.AUTO_CLEAN_MODE_HIDE
+                    refreshCleanupCardUiRef?.invoke()
+                } else {
+                    if (deleteConfirmedInSession) {
+                        autoCleanMode = Prefs.AUTO_CLEAN_MODE_DELETE
+                        refreshCleanupCardUiRef?.invoke()
+                    } else {
+                        UiKit.showConfirmDialog(
+                            ctx = ctx,
+                            title = "切换为「彻底清除」模式？",
+                            message = "该模式会在云端校验原图落盘且 AI 打标完成后，直接删除手机本地原文件以释放空间（删除后仅云端保留）。\n\n如果希望先零风险试用，建议保持「仅隐藏」模式。",
+                            confirmLabel = "确认使用彻底清除",
+                            cancelLabel = "保持隐藏模式",
+                            destructive = true,
+                            onCancel = { rebuildModeSegment() },
+                        ) {
+                            deleteConfirmedInSession = true
+                            autoCleanMode = Prefs.AUTO_CLEAN_MODE_DELETE
+                            refreshCleanupCardUiRef?.invoke()
+                        }
+                    }
+                }
+            }
+            modeSegmentContainer.addView(seg)
+        }
+        rebuildModeSegment()
+
+        val (cloudGuardRow, _) = UiKit.createSwitchRow(
+            ctx = ctx,
+            title = "等待 20TB 云盘双备份后执行",
+            subtitle = "开启后除 AI 打标完成外，还须确认已校验归档至 Google 云盘（最安全）",
+            checked = autoCleanRequireCloud,
+            accentColor = UiKit.Colors.TEAL,
+            isChild = true,
+        ) { autoCleanRequireCloud = it }
+
+        val (includeManualRow, _) = UiKit.createSwitchRow(
+            ctx = ctx,
+            title = "同步处理视频与仅手动打标图库",
+            subtitle = "关闭时仅清理已完成 AI 自动打标的图片，不自动动视频",
+            checked = autoCleanIncludeManual,
+            accentColor = UiKit.Colors.ORANGE,
+            isChild = true,
+        ) { autoCleanIncludeManual = it }
+
+        cleanChildCol.addView(modeSegmentContainer, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = UiKit.dp(ctx, 6) })
+        cleanChildCol.addView(modeHintTv)
+        cleanChildCol.addView(cloudGuardRow)
+        cleanChildCol.addView(includeManualRow)
+        cleanChildCol.addView(allFilesPermBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = UiKit.dp(ctx, 4) })
+        cleanChildCol.addView(cleanStatusTv)
+        cleanChildCol.addView(cleanActionsRow)
+
+        cleanChildGroup.addView(cleanChildCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        UiKit.setSectionExpanded(cleanChildGroup, autoCleanEnabled, animate = false)
+
+        fun refreshCleanupCardUi() {
+            val isDelete = autoCleanMode == Prefs.AUTO_CLEAN_MODE_DELETE
+            if (!autoCleanEnabled) {
+                cleanBadge.text = "已关闭"
+                cleanBadge.setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                cleanBadge.background = UiKit.roundedBg(ctx, UiKit.Colors.SURFACE_INSET, UiKit.Colors.SEPARATOR, 8)
+            } else if (isDelete) {
+                cleanBadge.text = "打标后清除"
+                cleanBadge.setTextColor(Color.parseColor("#FF9F9A"))
+                cleanBadge.background = UiKit.roundedBg(ctx, Color.parseColor("#3D1518"), UiKit.Colors.RED, 8)
+            } else {
+                cleanBadge.text = "打标后隐藏"
+                cleanBadge.setTextColor(Color.parseColor("#FFD60A"))
+                cleanBadge.background = UiKit.roundedBg(ctx, Color.parseColor("#3D2E0A"), UiKit.Colors.ORANGE, 8)
+            }
+
+            modeHintTv.text = if (isDelete) {
+                "说明：确认云端原图无损落盘且打标完成后，清除手机本地文件释放空间。"
+            } else {
+                "说明：确认打标完成后移入隐藏区（.QuBaoBaoHidden + .nomedia），系统相册与微信立刻隐身，随时可一键还原。"
+            }
+
+            val needPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !LocalSyncManager.hasAllFilesAccess()
+            allFilesPermBtn.visibility = if (needPerm) View.VISIBLE else View.GONE
+
+            val hiddenStats = LocalSyncManager.getHiddenMediaStats(ctx)
+            val pendingCnt = LocalSyncManager.getPendingCleanupCount(ctx)
+            val trashCnt = LocalSyncManager.lastPendingTrashUris.size
+            val lastNote = Prefs.getLastAutoCleanSummary(ctx)
+            val parts = mutableListOf<String>()
+            parts.add("待核验 $pendingCnt 张")
+            if (hiddenStats.count > 0) {
+                parts.add("已隐藏 ${hiddenStats.count} 张 (${LocalSyncManager.formatBytes(hiddenStats.totalBytes)})")
+            }
+            if (trashCnt > 0) parts.add("待移回收站 $trashCnt 张")
+            cleanStatusTv.text = if (lastNote.isNotBlank()) {
+                "${parts.joinToString(" · ")}\n最近：$lastNote"
+            } else {
+                parts.joinToString(" · ")
+            }
+
+            cleanActionsRow.removeAllViews()
+            val checkNowBtn = makeCleanMiniBtn("🔍 立即检查", "#1B2A44", "#0A84FF", "#8EC5FF") {
+                // Persist current cleanup toggles first so check uses exact selected mode/guards
+                Prefs.setAutoCleanAfterTagEnabled(ctx, autoCleanEnabled)
+                Prefs.setAutoCleanMode(ctx, autoCleanMode)
+                Prefs.setAutoCleanRequireCloudArchive(ctx, autoCleanRequireCloud)
+                Prefs.setAutoCleanIncludeManual(ctx, autoCleanIncludeManual)
+                Prefs.setSyncFolders(ctx, draftFolders)
+                Toast.makeText(ctx, "正在向云端核验已打标图片...", Toast.LENGTH_SHORT).show()
+                LocalSyncManager.runAutoCleanupCheck(ctx, scanExistingSynced = true) { out ->
+                    Toast.makeText(ctx, out.summary, Toast.LENGTH_LONG).show()
+                    refreshCleanupCardUi()
+                }
+            }
+            cleanActionsRow.addView(checkNowBtn, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = UiKit.dp(ctx, 8) })
+
+            if (hiddenStats.count > 0) {
+                val restoreBtn = makeCleanMiniBtn("↩️ 恢复相册", "#103220", "#30D158", "#A7F3D0") {
+                    LocalSyncManager.restoreAllHiddenMedia(ctx) { restored, failed ->
+                        val msg = if (failed == 0) "✅ 已恢复 $restored 张隐藏图片回原相册" else "已恢复 $restored 张，失败 $failed 张"
+                        Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                        refreshCleanupCardUi()
+                    }
+                }
+                val purgeBtn = makeCleanMiniBtn("🧹 清空隐藏", "#3D1518", "#FF453A", "#FF9F9A") {
+                    UiKit.showConfirmDialog(
+                        ctx = ctx,
+                        title = "清空隐藏区释放空间？",
+                        message = "将永久删除本地隐藏区内的 ${hiddenStats.count} 张照片（释放 ${LocalSyncManager.formatBytes(hiddenStats.totalBytes)}），云端副本不受影响。",
+                        confirmLabel = "确认清空",
+                        destructive = true,
+                    ) {
+                        LocalSyncManager.purgeAllHiddenMedia(ctx) { deleted, freed ->
+                            Toast.makeText(ctx, "✅ 已清空 $deleted 张，释放 ${LocalSyncManager.formatBytes(freed)}", Toast.LENGTH_LONG).show()
+                            refreshCleanupCardUi()
+                        }
+                    }
+                }
+                cleanActionsRow.addView(restoreBtn, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { rightMargin = UiKit.dp(ctx, 8) })
+                cleanActionsRow.addView(purgeBtn)
+            } else if (trashCnt > 0 && onRequestTrashUris != null) {
+                val trashBatchBtn = makeCleanMiniBtn("🗑️ 移入回收站($trashCnt)", "#3D2E0A", "#FF9F0A", "#FFD60A") {
+                    onRequestTrashUris(LocalSyncManager.lastPendingTrashUris) {
+                        LocalSyncManager.markTrashRequestCompleted(ctx)
+                        refreshCleanupCardUi()
+                    }
+                }
+                cleanActionsRow.addView(trashBatchBtn)
+            }
+        }
+        refreshCleanupCardUiRef = ::refreshCleanupCardUi
+
+        val (cleanMasterRow, _) = UiKit.createSwitchRow(
+            ctx = ctx,
+            title = "🧹 上传并打标后自动清理本地",
+            subtitle = "仅处理已勾选相册内校验入库且打标完成的原图，默认关闭",
+            checked = autoCleanEnabled,
+            accentColor = UiKit.Colors.ORANGE,
+        ) { checked ->
+            autoCleanEnabled = checked
+            UiKit.setSectionExpanded(cleanChildGroup, checked, animate = true)
+            refreshCleanupCardUi()
+        }
+        cleanCard.addView(cleanMasterRow)
+        cleanCard.addView(cleanChildGroup, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = UiKit.dp(ctx, 2); bottomMargin = UiKit.dp(ctx, 4) })
+        refreshCleanupCardUi()
+
+        bodyCol.addView(cleanCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = UiKit.dp(ctx, 12) })
 
@@ -567,11 +842,18 @@ object SyncCenterDialog {
             Prefs.setSyncFolders(ctx, draftFolders)
             Prefs.setAutoSyncEnabled(ctx, autoSyncEnabled)
             Prefs.setWifiOnlySync(ctx, wifiOnlyEnabled)
+            Prefs.setAutoCleanAfterTagEnabled(ctx, autoCleanEnabled)
+            Prefs.setAutoCleanMode(ctx, autoCleanMode)
+            Prefs.setAutoCleanRequireCloudArchive(ctx, autoCleanRequireCloud)
+            Prefs.setAutoCleanIncludeManual(ctx, autoCleanIncludeManual)
             Prefs.setSyncImagesEnabled(ctx, allowImages)
             Prefs.setSyncGifEnabled(ctx, allowGif)
             Prefs.setSyncVideoEnabled(ctx, allowVideo)
             Prefs.setSyncImageFormats(ctx, draftImgFormats)
             Prefs.setSyncVideoFormats(ctx, draftVideoFormats)
+            if (autoCleanEnabled) {
+                LocalSyncManager.scheduleCleanupPoll(ctx, delayMs = 15_000L)
+            }
         }
 
         val saveOnlyBtn = UiKit.createButton(
@@ -827,12 +1109,19 @@ object SyncCenterDialog {
             LocalSyncManager.progressListener = prevListener
         }
 
-        return Handle(dlg) { fresh ->
-            if (!dlg.isShowing) return@Handle
-            val wasScanning = isScanningAlbums
-            isScanningAlbums = false
-            currentFolders = fresh
-            renderAlbumList(fadeIn = wasScanning)
-        }
+        return Handle(
+            dialog = dlg,
+            updateFolders = { fresh ->
+                if (!dlg.isShowing) return@Handle
+                val wasScanning = isScanningAlbums
+                isScanningAlbums = false
+                currentFolders = fresh
+                renderAlbumList(fadeIn = wasScanning)
+                refreshCleanupCardUi()
+            },
+            refreshCleanupUi = {
+                if (dlg.isShowing) refreshCleanupCardUi()
+            },
+        )
     }
 }

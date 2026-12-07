@@ -1,6 +1,7 @@
 package com.qubaobao.picturemanager
 
 import android.content.Context
+import org.json.JSONObject
 
 object Prefs {
     private const val NAME = "qubaobao_prefs"
@@ -24,7 +25,19 @@ object Prefs {
     private const val KEY_AUTO_CLEAR_ON_CHAT_SWITCH = "auto_clear_on_chat_switch"
     private const val KEY_AUTO_CLEAR_ON_TIMEOUT = "auto_clear_on_timeout"
     private const val KEY_AUTO_CLEAR_SEARCH_SECONDS = "auto_clear_search_seconds"
+    private const val KEY_AUTO_CLEAN_AFTER_TAG = "auto_clean_after_tag_enabled"
+    private const val KEY_AUTO_CLEAN_MODE = "auto_clean_mode"
+    private const val KEY_AUTO_CLEAN_REQUIRE_CLOUD = "auto_clean_require_cloud_archive"
+    private const val KEY_AUTO_CLEAN_INCLUDE_MANUAL = "auto_clean_include_manual"
+    private const val KEY_LAST_AUTO_CLEAN_SUMMARY = "last_auto_clean_summary"
     private const val SYNC_CACHE_PREFS = "qubaobao_sync_cache"
+    private const val AUTOCLEAN_LEDGER_PREFS = "qubaobao_autoclean_ledger"
+    private const val KEY_PENDING_CLEANUP_JSON = "pending_cleanup_json"
+    private const val KEY_HIDDEN_FILES_JSON = "hidden_files_json"
+
+    const val AUTO_CLEAN_MODE_HIDE = "hide"
+    const val AUTO_CLEAN_MODE_DELETE = "delete"
+    private val ledgerLock = Any()
 
     const val DEFAULT_AUTO_CLEAR_SEARCH_SECONDS = 10
     const val MIN_AUTO_CLEAR_SEARCH_SECONDS = 1
@@ -275,6 +288,18 @@ object Prefs {
             .contains(fingerprintKey)
     }
 
+    fun getSyncedShaForSuffix(ctx: Context, entryCacheKey: String): String? {
+        val all = ctx.getSharedPreferences(SYNC_CACHE_PREFS, Context.MODE_PRIVATE).all
+        val suffix = "|$entryCacheKey"
+        for ((k, v) in all) {
+            if (k.endsWith(suffix)) {
+                val sha = (v as? String)?.trim()?.lowercase().orEmpty()
+                if (sha.length == 64) return sha
+            }
+        }
+        return null
+    }
+
     fun markLocalMediaSynced(ctx: Context, fingerprintKey: String, sha256: String) {
         ctx.getSharedPreferences(SYNC_CACHE_PREFS, Context.MODE_PRIVATE)
             .edit()
@@ -284,6 +309,94 @@ object Prefs {
 
     fun clearLocalSyncCache(ctx: Context) {
         ctx.getSharedPreferences(SYNC_CACHE_PREFS, Context.MODE_PRIVATE).edit().clear().apply()
+    }
+
+    fun isAutoCleanAfterTagEnabled(ctx: Context): Boolean =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CLEAN_AFTER_TAG, false)
+
+    fun setAutoCleanAfterTagEnabled(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_AUTO_CLEAN_AFTER_TAG, enabled).apply()
+    }
+
+    fun getAutoCleanMode(ctx: Context): String {
+        val raw = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getString(KEY_AUTO_CLEAN_MODE, AUTO_CLEAN_MODE_HIDE)
+            ?.trim()
+            .orEmpty()
+        return if (raw == AUTO_CLEAN_MODE_DELETE) AUTO_CLEAN_MODE_DELETE else AUTO_CLEAN_MODE_HIDE
+    }
+
+    fun setAutoCleanMode(ctx: Context, mode: String) {
+        val clean = if (mode == AUTO_CLEAN_MODE_DELETE) AUTO_CLEAN_MODE_DELETE else AUTO_CLEAN_MODE_HIDE
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putString(KEY_AUTO_CLEAN_MODE, clean).apply()
+    }
+
+    fun isAutoCleanRequireCloudArchive(ctx: Context): Boolean =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CLEAN_REQUIRE_CLOUD, true)
+
+    fun setAutoCleanRequireCloudArchive(ctx: Context, required: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_AUTO_CLEAN_REQUIRE_CLOUD, required).apply()
+    }
+
+    fun isAutoCleanIncludeManual(ctx: Context): Boolean =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CLEAN_INCLUDE_MANUAL, false)
+
+    fun setAutoCleanIncludeManual(ctx: Context, include: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_AUTO_CLEAN_INCLUDE_MANUAL, include).apply()
+    }
+
+    fun getLastAutoCleanSummary(ctx: Context): String =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getString(KEY_LAST_AUTO_CLEAN_SUMMARY, "").orEmpty()
+
+    fun setLastAutoCleanSummary(ctx: Context, summary: String) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putString(KEY_LAST_AUTO_CLEAN_SUMMARY, summary).apply()
+    }
+
+    fun getPendingCleanupReceipts(ctx: Context): JSONObject = synchronized(ledgerLock) {
+        val raw = ctx.getSharedPreferences(AUTOCLEAN_LEDGER_PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_PENDING_CLEANUP_JSON, "{}")
+            .orEmpty()
+        try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+    }
+
+    fun upsertPendingCleanupReceipt(ctx: Context, sha256: String, record: JSONObject) = synchronized(ledgerLock) {
+        val cleanSha = sha256.trim().lowercase()
+        if (cleanSha.length != 64) return@synchronized
+        val sp = ctx.getSharedPreferences(AUTOCLEAN_LEDGER_PREFS, Context.MODE_PRIVATE)
+        val obj = try { JSONObject(sp.getString(KEY_PENDING_CLEANUP_JSON, "{}").orEmpty()) } catch (_: Exception) { JSONObject() }
+        obj.put(cleanSha, record)
+        sp.edit().putString(KEY_PENDING_CLEANUP_JSON, obj.toString()).apply()
+    }
+
+    fun removePendingCleanupReceipts(ctx: Context, sha256s: Collection<String>) = synchronized(ledgerLock) {
+        if (sha256s.isEmpty()) return@synchronized
+        val sp = ctx.getSharedPreferences(AUTOCLEAN_LEDGER_PREFS, Context.MODE_PRIVATE)
+        val obj = try { JSONObject(sp.getString(KEY_PENDING_CLEANUP_JSON, "{}").orEmpty()) } catch (_: Exception) { JSONObject() }
+        for (s in sha256s) obj.remove(s.trim().lowercase())
+        sp.edit().putString(KEY_PENDING_CLEANUP_JSON, obj.toString()).apply()
+    }
+
+    fun getHiddenLocalFiles(ctx: Context): JSONObject = synchronized(ledgerLock) {
+        val raw = ctx.getSharedPreferences(AUTOCLEAN_LEDGER_PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_HIDDEN_FILES_JSON, "{}")
+            .orEmpty()
+        try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+    }
+
+    fun recordHiddenLocalFile(ctx: Context, hiddenPath: String, record: JSONObject) = synchronized(ledgerLock) {
+        if (hiddenPath.isBlank()) return@synchronized
+        val sp = ctx.getSharedPreferences(AUTOCLEAN_LEDGER_PREFS, Context.MODE_PRIVATE)
+        val obj = try { JSONObject(sp.getString(KEY_HIDDEN_FILES_JSON, "{}").orEmpty()) } catch (_: Exception) { JSONObject() }
+        obj.put(hiddenPath, record)
+        sp.edit().putString(KEY_HIDDEN_FILES_JSON, obj.toString()).apply()
+    }
+
+    fun removeHiddenLocalFiles(ctx: Context, hiddenPaths: Collection<String>) = synchronized(ledgerLock) {
+        if (hiddenPaths.isEmpty()) return@synchronized
+        val sp = ctx.getSharedPreferences(AUTOCLEAN_LEDGER_PREFS, Context.MODE_PRIVATE)
+        val obj = try { JSONObject(sp.getString(KEY_HIDDEN_FILES_JSON, "{}").orEmpty()) } catch (_: Exception) { JSONObject() }
+        for (p in hiddenPaths) obj.remove(p)
+        sp.edit().putString(KEY_HIDDEN_FILES_JSON, obj.toString()).apply()
     }
 
     fun saveAccountSession(ctx: Context, token: String, email: String, displayName: String, isOwner: Boolean) {

@@ -3,21 +3,29 @@ package com.qubaobao.picturemanager
 import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.database.ContentObserver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Size
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -70,6 +78,23 @@ data class SyncProgress(
         }
 }
 
+data class AutoCleanupOutcome(
+    val processedCount: Int,
+    val hiddenCount: Int,
+    val deletedCount: Int,
+    val freedBytes: Long,
+    val pendingTagCount: Int,
+    val pendingArchiveCount: Int,
+    val needsTrashUris: List<Uri>,
+    val needsAllFilesPermission: Boolean,
+    val summary: String,
+)
+
+data class HiddenMediaStats(
+    val count: Int,
+    val totalBytes: Long,
+)
+
 private data class LocalMediaEntry(
     val contentUri: Uri,
     val folder: String,
@@ -82,6 +107,7 @@ private data class LocalMediaEntry(
     val width: Int,
     val height: Int,
     val durationMs: Long,
+    val filePath: String = "",
 ) {
     fun cacheKey(): String = "${contentUri}|$sizeBytes|$dateModifiedSec"
 }
@@ -89,19 +115,31 @@ private data class LocalMediaEntry(
 /**
  * Lossless Multi-Format Local Media Scanner & Auto-Upload Watcher:
  *  - Strictly whitelist-driven (0 folders synced until user explicitly selects folders)
- *  - Unconditionally excludes temporary WeChat-send directory "QuBaoBaoSend"
+ *  - Unconditionally excludes temporary WeChat-send directory "QuBaoBaoSend" and hidden vault ".QuBaoBaoHidden"
  *  - Uploads 100% lossless originals (JPG/PNG/WebP/HEIC/GIF/MP4/MOV) + lightweight ~25KB JPEG thumbs
  *  - Automatically detects newly added images/GIFs/videos via MediaStore ContentObserver
+ *  - Optional post-tagging auto-clean/hide engine: verifies cloud storage + AI tagging completion before hiding/deleting
  */
 object LocalSyncManager {
     private const val MAX_FILE_BYTES = 12L * 1024L * 1024L * 1024L // 12 GiB per original file (chunked resumable above 32 MiB)
     private const val CHUNKED_UPLOAD_THRESHOLD_BYTES = 32L * 1024L * 1024L // 32 MiB
     private const val TEMP_DIR_EXCLUDE = "QuBaoBaoSend"
+    private const val HIDDEN_VAULT_NAME = ".QuBaoBaoHidden"
 
     private val syncExecutor = Executors.newSingleThreadExecutor()
+    private val cleanupExecutor = Executors.newSingleThreadExecutor()
     private val isSyncing = AtomicBoolean(false)
+    private val isCleaning = AtomicBoolean(false)
     private val cancelRequested = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var cleanupPollRunnable: Runnable? = null
+
+    @Volatile
+    var lastPendingTrashUris: List<Uri> = emptyList()
+        private set
+
+    @Volatile
+    var cleanupOutcomeListener: ((AutoCleanupOutcome) -> Unit)? = null
 
     @Volatile
     var lastProgress: SyncProgress = SyncProgress(false, "未同步")
@@ -231,8 +269,59 @@ object LocalSyncManager {
         if (bucket.isBlank() || bucket.startsWith(".")) return true
         if (bucket.contains(TEMP_DIR_EXCLUDE, ignoreCase = true)) return true
         if (relPath.contains(TEMP_DIR_EXCLUDE, ignoreCase = true)) return true
+        if (bucket.contains(HIDDEN_VAULT_NAME, ignoreCase = true)) return true
+        if (relPath.contains(HIDDEN_VAULT_NAME, ignoreCase = true)) return true
         return false
     }
+
+    fun hasAllFilesAccess(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+    }
+
+    fun openAllFilesAccessSettings(ctx: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        try {
+            val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                data = Uri.parse("package:${ctx.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            ctx.startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                ctx.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                })
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun hiddenVaultDir(): File {
+        val pics = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+        return File(pics, HIDDEN_VAULT_NAME)
+    }
+
+    fun getHiddenMediaStats(ctx: Context): HiddenMediaStats {
+        val obj = Prefs.getHiddenLocalFiles(ctx)
+        val keys = obj.keys()
+        var cnt = 0
+        var total = 0L
+        val stale = mutableListOf<String>()
+        while (keys.hasNext()) {
+            val pathKey = keys.next()
+            val f = File(pathKey)
+            if (f.exists() && f.isFile) {
+                cnt++
+                total += f.length()
+            } else {
+                stale.add(pathKey)
+            }
+        }
+        if (stale.isNotEmpty()) Prefs.removeHiddenLocalFiles(ctx, stale)
+        return HiddenMediaStats(cnt, total)
+    }
+
+    fun getPendingCleanupCount(ctx: Context): Int = Prefs.getPendingCleanupReceipts(ctx).length()
 
     fun scanLocalFolders(ctx: Context): List<LocalFolderSummary> {
         if (!hasMediaPermissions(ctx)) return emptyList()
@@ -308,6 +397,8 @@ object LocalSyncManager {
         fun queryOne(collection: Uri, isVideo: Boolean) {
             if (isVideo && (!allowVideo || allowedVideoExts.isEmpty())) return
             if (!isVideo && !allowImages && !allowGif) return
+            @Suppress("DEPRECATION")
+            val dataColName = MediaStore.MediaColumns.DATA
             val proj = mutableListOf(
                 MediaStore.MediaColumns._ID,
                 MediaStore.MediaColumns.BUCKET_DISPLAY_NAME,
@@ -317,7 +408,8 @@ object LocalSyncManager {
                 MediaStore.MediaColumns.DATE_MODIFIED,
                 MediaStore.MediaColumns.DATE_TAKEN,
                 MediaStore.MediaColumns.WIDTH,
-                MediaStore.MediaColumns.HEIGHT
+                MediaStore.MediaColumns.HEIGHT,
+                dataColName
             )
             if (isVideo) proj.add(MediaStore.Video.VideoColumns.DURATION)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -336,6 +428,7 @@ object LocalSyncManager {
                     val dtCol = c.getColumnIndex(MediaStore.MediaColumns.DATE_TAKEN)
                     val wCol = c.getColumnIndex(MediaStore.MediaColumns.WIDTH)
                     val hCol = c.getColumnIndex(MediaStore.MediaColumns.HEIGHT)
+                    val dCol = c.getColumnIndex(dataColName)
                     val durCol = if (isVideo) c.getColumnIndex(MediaStore.Video.VideoColumns.DURATION) else -1
                     val rCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH) else -1
                     val pCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) c.getColumnIndex(MediaStore.MediaColumns.IS_PENDING) else -1
@@ -361,7 +454,8 @@ object LocalSyncManager {
                         val w = if (wCol >= 0) c.getInt(wCol) else 0
                         val h = if (hCol >= 0) c.getInt(hCol) else 0
                         val dur = if (durCol >= 0) c.getLong(durCol) else 0L
-                        out.add(LocalMediaEntry(uri, bucket, name, mime, isVideo, size, dmSec, dtMs, w, h, dur))
+                        val fpath = if (dCol >= 0) c.getString(dCol).orEmpty().trim() else ""
+                        out.add(LocalMediaEntry(uri, bucket, name, mime, isVideo, size, dmSec, dtMs, w, h, dur, fpath))
                     }
                 }
             } catch (_: Exception) {
@@ -701,6 +795,7 @@ object LocalSyncManager {
                         val scopedKey = "$targetLibKey|${entry.cacheKey()}"
                         if (sha.lowercase() in serverExisting) {
                             Prefs.markLocalMediaSynced(appCtx, scopedKey, sha)
+                            recordPendingCleanupReceipt(appCtx, entry, sha)
                             skipped++
                             completed++
                             uploadedBytes += entry.sizeBytes
@@ -762,6 +857,7 @@ object LocalSyncManager {
                         uploadedBytes = bytesBeforeFile + entry.sizeBytes
                         if (res.ok) {
                             Prefs.markLocalMediaSynced(appCtx, scopedKey, sha)
+                            recordPendingCleanupReceipt(appCtx, entry, sha)
                             if (res.deduplicated) {
                                 skipped++
                             } else {
@@ -841,7 +937,418 @@ object LocalSyncManager {
             } finally {
                 cancelRequested.set(false)
                 isSyncing.set(false)
+                if (Prefs.isAutoCleanAfterTagEnabled(appCtx)) {
+                    scheduleCleanupPoll(appCtx, delayMs = 20_000L)
+                }
             }
+        }
+    }
+
+    private fun recordPendingCleanupReceipt(ctx: Context, entry: LocalMediaEntry, sha256: String) {
+        if (shouldExcludeFolder(entry.folder, entry.filePath)) return
+        val rec = JSONObject()
+            .put("uri", entry.contentUri.toString())
+            .put("path", entry.filePath)
+            .put("folder", entry.folder)
+            .put("filename", entry.filename)
+            .put("mime", entry.mimeType)
+            .put("size", entry.sizeBytes)
+            .put("mtime", entry.dateModifiedSec)
+            .put("is_video", entry.isVideo)
+            .put("added_ms", System.currentTimeMillis())
+        Prefs.upsertPendingCleanupReceipt(ctx, sha256, rec)
+    }
+
+    private fun safeFolderSegment(raw: String): String {
+        val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().trim('.')
+        return cleaned.ifBlank { "Album" }.take(60)
+    }
+
+    private fun moveFileSafely(src: File, dst: File): Boolean {
+        dst.parentFile?.mkdirs()
+        if (src.renameTo(dst)) return true
+        val tmp = File(dst.parentFile, "${dst.name}.tmp_${System.nanoTime()}")
+        try {
+            FileInputStream(src).use { inp ->
+                FileOutputStream(tmp).use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.fd.sync()
+                }
+            }
+            if (tmp.length() != src.length()) {
+                tmp.delete()
+                return false
+            }
+            if (!tmp.renameTo(dst)) {
+                tmp.delete()
+                return false
+            }
+            src.delete()
+            return true
+        } catch (_: Exception) {
+            tmp.delete()
+            return false
+        }
+    }
+
+    private fun uniqueFileInDir(dir: File, filename: String): File {
+        val cleanName = filename.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "media.bin" }
+        var cand = File(dir, cleanName)
+        if (!cand.exists()) return cand
+        val dot = cleanName.lastIndexOf('.')
+        val stem = if (dot > 0) cleanName.substring(0, dot) else cleanName
+        val ext = if (dot > 0) cleanName.substring(dot) else ""
+        for (i in 1..999) {
+            cand = File(dir, "${stem}_$i$ext")
+            if (!cand.exists()) return cand
+        }
+        return File(dir, "${stem}_${System.currentTimeMillis()}$ext")
+    }
+
+    private fun removeFromMediaStore(ctx: Context, uri: Uri?, oldPath: String) {
+        if (uri != null) {
+            try {
+                ctx.contentResolver.delete(uri, null, null)
+            } catch (_: Exception) {
+            }
+        }
+        if (oldPath.isNotBlank()) {
+            try {
+                MediaScannerConnection.scanFile(ctx, arrayOf(oldPath), null, null)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun ensureNomediaFile(dir: File) {
+        dir.mkdirs()
+        val nomedia = File(dir, ".nomedia")
+        if (!nomedia.exists()) {
+            try { nomedia.createNewFile() } catch (_: Exception) {}
+        }
+    }
+
+    fun scheduleCleanupPoll(ctx: Context, delayMs: Long = 30_000L) {
+        val appCtx = ctx.applicationContext
+        cleanupPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (!Prefs.isAutoCleanAfterTagEnabled(appCtx)) {
+            cleanupPollRunnable = null
+            return
+        }
+        if (Prefs.getPendingCleanupReceipts(appCtx).length() == 0) {
+            cleanupPollRunnable = null
+            return
+        }
+        val r = Runnable {
+            runAutoCleanupCheck(appCtx, scanExistingSynced = false) { out ->
+                if (Prefs.isAutoCleanAfterTagEnabled(appCtx) &&
+                    (out.pendingTagCount > 0 || out.pendingArchiveCount > 0) &&
+                    Prefs.getPendingCleanupReceipts(appCtx).length() > 0
+                ) {
+                    scheduleCleanupPoll(appCtx, delayMs = 60_000L)
+                }
+            }
+        }
+        cleanupPollRunnable = r
+        mainHandler.postDelayed(r, delayMs)
+    }
+
+    fun runAutoCleanupCheck(
+        ctx: Context,
+        scanExistingSynced: Boolean = false,
+        onDone: ((AutoCleanupOutcome) -> Unit)? = null,
+    ) {
+        val appCtx = ctx.applicationContext
+        if (!Prefs.isConfigured(appCtx) || !hasMediaPermissions(appCtx)) {
+            val empty = AutoCleanupOutcome(0, 0, 0, 0L, 0, 0, emptyList(), false, "未配置或未授权相册权限")
+            mainHandler.post { onDone?.invoke(empty) }
+            return
+        }
+        if (!isCleaning.compareAndSet(false, true)) return
+
+        cleanupExecutor.execute {
+            try {
+                val whitelist = Prefs.getSyncFolders(appCtx)
+                if (scanExistingSynced && whitelist.isNotEmpty()) {
+                    // Hydrate pending ledger with already-synced files inside current whitelisted albums
+                    val entries = queryWhitelistedEntries(appCtx, whitelist)
+                    val existingLedger = Prefs.getPendingCleanupReceipts(appCtx)
+                    for (e in entries) {
+                        val sha = Prefs.getSyncedShaForSuffix(appCtx, e.cacheKey()) ?: continue
+                        if (!existingLedger.has(sha)) {
+                            recordPendingCleanupReceipt(appCtx, e, sha)
+                        }
+                    }
+                }
+
+                val receiptsObj = Prefs.getPendingCleanupReceipts(appCtx)
+                val allShas = mutableListOf<String>()
+                val keysIt = receiptsObj.keys()
+                while (keysIt.hasNext()) {
+                    allShas.add(keysIt.next())
+                }
+
+                if (allShas.isEmpty()) {
+                    lastPendingTrashUris = emptyList()
+                    val out = AutoCleanupOutcome(0, 0, 0, 0L, 0, 0, emptyList(), false, "当前没有待处理的已同步本地图片")
+                    mainHandler.post {
+                        cleanupOutcomeListener?.invoke(out)
+                        onDone?.invoke(out)
+                    }
+                    return@execute
+                }
+
+                val url = Prefs.getServerUrl(appCtx)
+                val tok = Prefs.getApiToken(appCtx)
+                val mode = Prefs.getAutoCleanMode(appCtx)
+                val requireCloud = Prefs.isAutoCleanRequireCloudArchive(appCtx)
+                val includeManual = Prefs.isAutoCleanIncludeManual(appCtx)
+                val hasAllFiles = hasAllFilesAccess()
+
+                val eligibleSet = LinkedHashSet<String>()
+                val pendingReasons = LinkedHashMap<String, String>()
+                for (i in allShas.indices step 200) {
+                    val sub = allShas.subList(i, minOf(i + 200, allShas.size))
+                    val res = ApiClient.checkCleanupEligible(url, tok, sub, requireCloud, includeManual)
+                    eligibleSet.addAll(res.eligibleShas)
+                    pendingReasons.putAll(res.pendingReasons)
+                }
+
+                var hiddenCount = 0
+                var deletedCount = 0
+                var freedBytes = 0L
+                var needsAllFilesPerm = false
+                val needsTrashUris = mutableListOf<Uri>()
+                val completedShas = mutableListOf<String>()
+                val staleShas = mutableListOf<String>()
+
+                for (sha in eligibleSet) {
+                    val rec = receiptsObj.optJSONObject(sha) ?: continue
+                    val rawPath = rec.optString("path").trim()
+                    val rawUri = rec.optString("uri").trim()
+                    val folder = rec.optString("folder").trim()
+                    val filename = rec.optString("filename").trim()
+                    val mime = rec.optString("mime").trim()
+                    val expectedSize = rec.optLong("size", 0L)
+                    val contentUri = if (rawUri.isNotBlank()) try { Uri.parse(rawUri) } catch (_: Exception) { null } else null
+
+                    if (folder.isNotBlank() && whitelist.isNotEmpty() && folder !in whitelist) {
+                        // Never touch a folder removed from whitelist!
+                        staleShas.add(sha)
+                        continue
+                    }
+
+                    val origFile = if (rawPath.isNotBlank()) File(rawPath) else null
+                    if (origFile != null && !origFile.exists()) {
+                        // Already removed or moved by user
+                        staleShas.add(sha)
+                        continue
+                    }
+                    if (origFile != null && expectedSize > 0L && origFile.length() != expectedSize) {
+                        // Local file was modified since upload -> never touch!
+                        staleShas.add(sha)
+                        continue
+                    }
+
+                    if (mode == Prefs.AUTO_CLEAN_MODE_HIDE) {
+                        if (!hasAllFiles || origFile == null) {
+                            needsAllFilesPerm = true
+                            continue
+                        }
+                        val vaultRoot = hiddenVaultDir()
+                        ensureNomediaFile(vaultRoot)
+                        val subDir = File(vaultRoot, safeFolderSegment(folder))
+                        subDir.mkdirs()
+                        val dst = uniqueFileInDir(subDir, filename.ifBlank { origFile.name })
+                        if (moveFileSafely(origFile, dst)) {
+                            removeFromMediaStore(appCtx, contentUri, origFile.absolutePath)
+                            Prefs.recordHiddenLocalFile(
+                                appCtx,
+                                dst.absolutePath,
+                                JSONObject()
+                                    .put("orig_path", origFile.absolutePath)
+                                    .put("folder", folder)
+                                    .put("filename", origFile.name)
+                                    .put("mime", mime)
+                                    .put("size", dst.length())
+                                    .put("hidden_ms", System.currentTimeMillis())
+                            )
+                            hiddenCount++
+                            completedShas.add(sha)
+                        }
+                    } else {
+                        // Delete mode (reclaim phone storage)
+                        if (hasAllFiles && origFile != null) {
+                            val sz = origFile.length()
+                            if (origFile.delete() || !origFile.exists()) {
+                                removeFromMediaStore(appCtx, contentUri, origFile.absolutePath)
+                                deletedCount++
+                                freedBytes += sz
+                                completedShas.add(sha)
+                            }
+                        } else if (contentUri != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                needsTrashUris.add(contentUri)
+                            } else {
+                                needsAllFilesPerm = true
+                            }
+                        }
+                    }
+                }
+
+                // Prune stale receipts for files no longer on disk or excluded
+                for ((sha, reason) in pendingReasons) {
+                    if (reason == "not_uploaded" || reason == "manual_tag_excluded") {
+                        val rec = receiptsObj.optJSONObject(sha)
+                        val p = rec?.optString("path").orEmpty()
+                        if (p.isNotBlank() && !File(p).exists()) staleShas.add(sha)
+                    }
+                }
+                if (completedShas.isNotEmpty()) Prefs.removePendingCleanupReceipts(appCtx, completedShas)
+                if (staleShas.isNotEmpty()) Prefs.removePendingCleanupReceipts(appCtx, staleShas)
+
+                var pendingTag = 0
+                var pendingArchive = 0
+                for ((_, reason) in pendingReasons) {
+                    if (reason == "tagging_pending") pendingTag++
+                    else if (reason == "awaiting_cloud_archive") pendingArchive++
+                }
+
+                lastPendingTrashUris = needsTrashUris.take(100)
+                val processed = hiddenCount + deletedCount
+                val summary = when {
+                    hiddenCount > 0 -> "🙈 已自动隐藏 $hiddenCount 张（从相册隐身，随时可恢复）"
+                    deletedCount > 0 -> "🧹 已自动清除 $deletedCount 张，释放 ${formatBytes(freedBytes)}"
+                    needsTrashUris.isNotEmpty() -> "🗑️ 有 ${needsTrashUris.size} 张已达标，可一键移入系统回收站（或开启所有文件权限静默清除）"
+                    needsAllFilesPerm -> "🛡️ 需开启「所有文件访问」权限才能在后台静默隐藏本地图片"
+                    pendingTag > 0 || pendingArchive > 0 -> "⏳ 等待中：${pendingTag} 张待打标 · ${pendingArchive} 张待云盘归档"
+                    else -> "✅ 已检查完毕，暂无新的可清理图片"
+                }
+                if (processed > 0) {
+                    Prefs.setLastAutoCleanSummary(appCtx, summary)
+                }
+                val out = AutoCleanupOutcome(
+                    processedCount = processed,
+                    hiddenCount = hiddenCount,
+                    deletedCount = deletedCount,
+                    freedBytes = freedBytes,
+                    pendingTagCount = pendingTag,
+                    pendingArchiveCount = pendingArchive,
+                    needsTrashUris = lastPendingTrashUris,
+                    needsAllFilesPermission = needsAllFilesPerm,
+                    summary = summary,
+                )
+                mainHandler.post {
+                    cleanupOutcomeListener?.invoke(out)
+                    onDone?.invoke(out)
+                }
+            } catch (e: Exception) {
+                val out = AutoCleanupOutcome(0, 0, 0, 0L, 0, 0, emptyList(), false, "检查失败：${e.message?.take(48)}")
+                mainHandler.post {
+                    cleanupOutcomeListener?.invoke(out)
+                    onDone?.invoke(out)
+                }
+            } finally {
+                isCleaning.set(false)
+            }
+        }
+    }
+
+    fun markTrashRequestCompleted(ctx: Context) {
+        val appCtx = ctx.applicationContext
+        cleanupExecutor.execute {
+            val receipts = Prefs.getPendingCleanupReceipts(appCtx)
+            val gone = mutableListOf<String>()
+            val it = receipts.keys()
+            while (it.hasNext()) {
+                val sha = it.next()
+                val p = receipts.optJSONObject(sha)?.optString("path").orEmpty()
+                if (p.isNotBlank() && !File(p).exists()) gone.add(sha)
+            }
+            if (gone.isNotEmpty()) Prefs.removePendingCleanupReceipts(appCtx, gone)
+            lastPendingTrashUris = emptyList()
+        }
+    }
+
+    fun restoreAllHiddenMedia(ctx: Context, onDone: (restored: Int, failed: Int) -> Unit) {
+        val appCtx = ctx.applicationContext
+        cleanupExecutor.execute {
+            val hiddenObj = Prefs.getHiddenLocalFiles(appCtx)
+            val keys = mutableListOf<String>()
+            val it = hiddenObj.keys()
+            while (it.hasNext()) keys.add(it.next())
+
+            var restored = 0
+            var failed = 0
+            val doneKeys = mutableListOf<String>()
+            val scanPaths = mutableListOf<String>()
+
+            for (hiddenPath in keys) {
+                val rec = hiddenObj.optJSONObject(hiddenPath) ?: continue
+                val src = File(hiddenPath)
+                if (!src.exists()) {
+                    doneKeys.add(hiddenPath)
+                    continue
+                }
+                val origPath = rec.optString("orig_path").trim()
+                val targetDir = if (origPath.isNotBlank()) {
+                    File(origPath).parentFile ?: Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                } else {
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                }
+                val origName = if (origPath.isNotBlank()) File(origPath).name else src.name
+                val dst = uniqueFileInDir(targetDir, origName)
+                if (moveFileSafely(src, dst)) {
+                    restored++
+                    doneKeys.add(hiddenPath)
+                    scanPaths.add(dst.absolutePath)
+                } else {
+                    failed++
+                }
+            }
+
+            if (doneKeys.isNotEmpty()) Prefs.removeHiddenLocalFiles(appCtx, doneKeys)
+            if (scanPaths.isNotEmpty()) {
+                try {
+                    MediaScannerConnection.scanFile(appCtx, scanPaths.toTypedArray(), null, null)
+                } catch (_: Exception) {
+                }
+            }
+            mainHandler.post { onDone(restored, failed) }
+        }
+    }
+
+    fun purgeAllHiddenMedia(ctx: Context, onDone: (deleted: Int, freedBytes: Long) -> Unit) {
+        val appCtx = ctx.applicationContext
+        cleanupExecutor.execute {
+            val hiddenObj = Prefs.getHiddenLocalFiles(appCtx)
+            val keys = mutableListOf<String>()
+            val it = hiddenObj.keys()
+            while (it.hasNext()) keys.add(it.next())
+
+            var deleted = 0
+            var freed = 0L
+            val doneKeys = mutableListOf<String>()
+            for (hiddenPath in keys) {
+                val f = File(hiddenPath)
+                if (!f.exists()) {
+                    doneKeys.add(hiddenPath)
+                    continue
+                }
+                val sz = f.length()
+                if (f.delete() || !f.exists()) {
+                    deleted++
+                    freed += sz
+                    doneKeys.add(hiddenPath)
+                }
+            }
+            if (doneKeys.isNotEmpty()) Prefs.removeHiddenLocalFiles(appCtx, doneKeys)
+            mainHandler.post { onDone(deleted, freed) }
         }
     }
 
@@ -851,6 +1358,9 @@ object LocalSyncManager {
      */
     fun registerObserver(ctx: Context) {
         val appCtx = ctx.applicationContext
+        if (Prefs.isAutoCleanAfterTagEnabled(appCtx)) {
+            scheduleCleanupPoll(appCtx, delayMs = 25_000L)
+        }
         if (imgObserver != null || vidObserver != null) return
         val onChange = {
             if (Prefs.isAutoSyncEnabled(appCtx) && Prefs.getSyncFolders(appCtx).isNotEmpty()) {
@@ -879,6 +1389,8 @@ object LocalSyncManager {
         val appCtx = ctx.applicationContext
         debounceRunnable?.let { mainHandler.removeCallbacks(it) }
         debounceRunnable = null
+        cleanupPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        cleanupPollRunnable = null
         imgObserver?.let {
             try { appCtx.contentResolver.unregisterContentObserver(it) } catch (_: Exception) {}
         }

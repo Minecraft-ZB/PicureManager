@@ -69,6 +69,25 @@ def main():
         loose_dir.mkdir(parents=True, exist_ok=True)
         (loose_dir / f"{sha_d}.jpg").write_bytes(loose_d)
 
+        # Private family mount & relative-path index
+        private_mount = td_path / "mnt_private"
+        priv_album = private_mount / "FamilyAlbum"
+        priv_album.mkdir(parents=True, exist_ok=True)
+        priv_img = b"\xff\xd8\xff\xe0" + os.urandom(42_000) + b"\xff\xd9"
+        sha_priv = hashlib.sha256(priv_img).hexdigest()
+        (priv_album / "IMG_001.jpg").write_bytes(priv_img)
+        priv_idx_path = td_path / "private_rel_index.json"
+        priv_idx_path.write_text(
+            json.dumps({
+                "version": 1,
+                "entries": {
+                    sha_priv: ["FamilyAlbum/IMG_001.jpg", len(priv_img)],
+                    "f" * 64: ["../etc/passwd", 10],  # path traversal must be ignored
+                },
+            }),
+            encoding="utf-8",
+        )
+
         # Initial index with pack 0 only
         idx_data = {
             "version": 1,
@@ -81,10 +100,15 @@ def main():
 
         os.environ["PM_GDRIVE_SAMPLES_MOUNT_DIR"] = str(samples_mount)
         os.environ["PM_SAMPLES_PACK_INDEX"] = str(idx_path)
+        os.environ["PM_GDRIVE_PRIVATE_MOUNT_DIR"] = str(private_mount)
+        os.environ["PM_PRIVATE_REL_INDEX"] = str(priv_idx_path)
 
         token = "test-bridge-token-packfile"
         pack_idx = bridge.SamplesPackIndex([str(idx_path)])
-        handler_cls = bridge.make_bridge_handler("gdrive:qubaobao-blobs", token, pack_index=pack_idx)
+        priv_idx = bridge.PrivateRelIndex([str(priv_idx_path)])
+        handler_cls = bridge.make_bridge_handler(
+            "gdrive:qubaobao-blobs", token, pack_index=pack_idx, private_index=priv_idx
+        )
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
         port = httpd.server_address[1]
         t = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -166,7 +190,21 @@ def main():
             )
             assert st == 400, f"expected 400 for invalid bucket, got {st}"
 
-            print("PASS: test_packfile_bridge (7/7 assertions passed)")
+            # 8. Private bucket hydration + path traversal entry filtered out
+            st, _, got_priv = http_req(
+                f"{base}/blob/{sha_priv}?key={sha_priv[:2]}/{sha_priv}.jpg&bucket=private", token=token
+            )
+            assert st == 200 and got_priv == priv_img, f"private original mismatch st={st}"
+            bad_sha = "f" * 64
+            st, _, _ = http_req(
+                f"{base}/blob/{bad_sha}?key={bad_sha[:2]}/{bad_sha}.jpg&bucket=private", token=token
+            )
+            assert st == 404, f"expected 404 for traversal entry, got {st}"
+            st, _, body = http_req(f"{base}/health")
+            h2 = json.loads(body.decode("utf-8"))
+            assert h2["private_index_entries"] == 1, f"expected 1 valid private entry, got {h2}"
+
+            print("PASS: test_packfile_bridge (8/8 assertions passed)")
         finally:
             httpd.shutdown()
             httpd.server_close()

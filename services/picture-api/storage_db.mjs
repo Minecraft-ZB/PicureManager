@@ -1403,6 +1403,101 @@ export class StorageDb {
     return bumped;
   }
 
+  createOnlineSnapshot(destPath) {
+    const resolved = path.resolve(String(destPath || ''));
+    if (!resolved) throw new Error('Invalid snapshot destination path');
+    fs.mkdirSync(path.dirname(resolved), { recursive: true });
+    try {
+      if (fs.existsSync(resolved)) fs.unlinkSync(resolved);
+    } catch {}
+    // Flush WAL frames and atomically write a self-contained single-file SQLite snapshot
+    try {
+      this.db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+    } catch {}
+    const escaped = resolved.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escaped}';`);
+    return resolved;
+  }
+
+  checkCleanupEligible(libIds, sha256s, { requireColdArchived = true, includeManual = false } = {}) {
+    const cleanLibs = [...new Set((Array.isArray(libIds) ? libIds : []).map((x) => String(x || '').trim()).filter(Boolean))];
+    const cleanShas = [...new Set(
+      (Array.isArray(sha256s) ? sha256s : [])
+        .map((x) => String(x || '').trim().toLowerCase())
+        .filter((s) => SAFE_SHA_RE.test(s))
+    )].slice(0, 500);
+
+    if (cleanLibs.length === 0 || cleanShas.length === 0) {
+      return { eligible: [], pending: cleanShas.map((sha256) => ({ sha256, reason: 'not_uploaded' })) };
+    }
+
+    const libPlaceholders = cleanLibs.map(() => '?').join(',');
+    const stmt = this.db.prepare(`
+      SELECT
+        li.library_id, li.id, li.sha256, li.tag_status, li.media_kind, li.summary, li.size_bytes,
+        b.hot_present, b.cold_status, b.size_bytes AS blob_size_bytes
+      FROM library_items li
+      LEFT JOIN blobs b ON b.sha256 = LOWER(li.sha256)
+      WHERE li.library_id IN (${libPlaceholders}) AND LOWER(li.sha256) = ?
+    `);
+
+    const eligible = [];
+    const pending = [];
+
+    for (const sha of cleanShas) {
+      const rows = stmt.all(...cleanLibs, sha);
+      if (!rows || rows.length === 0) {
+        pending.push({ sha256: sha, reason: 'not_uploaded' });
+        continue;
+      }
+
+      // Pick the best active row (prefer done tag_status + archived blob)
+      let matched = null;
+      let bestPendingReason = 'tagging_pending';
+      for (const r of rows) {
+        const tagStatus = String(r.tag_status || 'pending').toLowerCase();
+        const blobSize = Number(r.blob_size_bytes || r.size_bytes || 0);
+        const hotPresent = r.hot_present === null || r.hot_present === undefined ? true : Boolean(r.hot_present);
+        const coldStatus = String(r.cold_status || 'hot_only').toLowerCase();
+
+        if (blobSize <= 0 || (!hotPresent && coldStatus !== 'archived')) {
+          bestPendingReason = 'storage_unverified';
+          continue;
+        }
+        const tagOk =
+          tagStatus === 'done' ||
+          (includeManual && (tagStatus === 'manual' || tagStatus === 'disabled'));
+        if (!tagOk) {
+          bestPendingReason =
+            tagStatus === 'manual' || tagStatus === 'disabled' ? 'manual_tag_excluded' : 'tagging_pending';
+          continue;
+        }
+        if (requireColdArchived && coldStatus !== 'archived') {
+          bestPendingReason = 'awaiting_cloud_archive';
+          continue;
+        }
+        matched = {
+          sha256: sha,
+          library_id: r.library_id,
+          item_id: r.id,
+          tag_status: tagStatus,
+          cold_status: coldStatus,
+          media_kind: r.media_kind || 'image',
+          summary: r.summary || '',
+        };
+        break;
+      }
+
+      if (matched) {
+        eligible.push(matched);
+      } else {
+        pending.push({ sha256: sha, reason: bestPendingReason });
+      }
+    }
+
+    return { eligible, pending };
+  }
+
   exportSnapshot() {
     return {
       exported_at: new Date().toISOString(),

@@ -1404,6 +1404,50 @@ object ApiClient {
         }
     }
 
+    data class CleanupEligibleResult(
+        val eligibleShas: Set<String>,
+        val pendingReasons: Map<String, String>,
+    )
+
+    fun checkCleanupEligible(
+        serverUrl: String,
+        token: String,
+        sha256s: List<String>,
+        requireColdArchived: Boolean,
+        includeManual: Boolean,
+    ): CleanupEligibleResult {
+        if (sha256s.isEmpty()) return CleanupEligibleResult(emptySet(), emptyMap())
+        val arr = JSONArray()
+        for (s in sha256s) arr.put(s.trim().lowercase())
+        val payload = JSONObject()
+            .put("sha256s", arr)
+            .put("require_cold_archived", requireColdArchived)
+            .put("include_manual", includeManual)
+        val (code, j) = postJson("$serverUrl/api/sync/cleanup-eligible", token, payload)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "清理校验失败（HTTP $code）" })
+        }
+        val eligible = LinkedHashSet<String>()
+        val eArr = j.optJSONArray("eligible")
+        if (eArr != null) {
+            for (i in 0 until eArr.length()) {
+                val sha = eArr.optJSONObject(i)?.optString("sha256").orEmpty().trim().lowercase()
+                if (sha.length == 64) eligible.add(sha)
+            }
+        }
+        val pending = LinkedHashMap<String, String>()
+        val pArr = j.optJSONArray("pending")
+        if (pArr != null) {
+            for (i in 0 until pArr.length()) {
+                val obj = pArr.optJSONObject(i) ?: continue
+                val sha = obj.optString("sha256").trim().lowercase()
+                val reason = obj.optString("reason").trim()
+                if (sha.length == 64) pending[sha] = reason
+            }
+        }
+        return CleanupEligibleResult(eligible, pending)
+    }
+
     fun resetSendStats(serverUrl: String, token: String, libraryId: String = "", itemId: String = ""): Int {
         val payload = JSONObject()
         if (libraryId.isNotBlank()) payload.put("library_id", libraryId)

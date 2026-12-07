@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.os.Process
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -31,6 +32,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -86,6 +89,20 @@ class MainActivity : AppCompatActivity() {
     private var pendingUpdateInfo: AppUpdateInfo? = null
     private var isUpdating: Boolean = false
     private var resumeUpdateAfterInstallPerm: Boolean = false
+    private var activeSyncDialogHandle: SyncCenterDialog.Handle? = null
+    private var pendingTrashDoneCallback: (() -> Unit)? = null
+
+    private val trashRequestLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult()
+    ) { res ->
+        val cb = pendingTrashDoneCallback
+        pendingTrashDoneCallback = null
+        if (res.resultCode == RESULT_OK) {
+            Toast.makeText(this, "✅ 已将选中照片移入系统相册回收站", Toast.LENGTH_SHORT).show()
+            cb?.invoke()
+            activeSyncDialogHandle?.refreshCleanupUi?.invoke()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -127,6 +144,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissionBadges()
         renderSyncButtonUi()
+        activeSyncDialogHandle?.refreshCleanupUi?.invoke()
         if (Prefs.isConfigured(this)) {
             refreshAccountProfileAsync()
         }
@@ -1785,6 +1803,18 @@ class MainActivity : AppCompatActivity() {
             ctx = this,
             initialFolders = LocalSyncManager.cachedFolders,
             uploadTargetName = uploadTargetName,
+            onRequestTrashUris = { uris, onDone ->
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && uris.isNotEmpty()) {
+                    try {
+                        pendingTrashDoneCallback = onDone
+                        val pi = MediaStore.createTrashRequest(contentResolver, uris, true)
+                        trashRequestLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                    } catch (e: Exception) {
+                        pendingTrashDoneCallback = null
+                        Toast.makeText(this, "调起系统回收站失败：${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
         ) { startSyncNow ->
             renderSyncButtonUi()
             if (startSyncNow) {
@@ -1794,6 +1824,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "✅ 已保存同步设置（已选 ${Prefs.getSyncFolders(this).size} 个相册）", Toast.LENGTH_SHORT).show()
             }
         }
+        activeSyncDialogHandle = handle
 
         ioExecutor.execute {
             val folders = LocalSyncManager.scanLocalFolders(this)

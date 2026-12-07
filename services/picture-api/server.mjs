@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import {
   EXT_MIME_MAP,
@@ -747,9 +748,10 @@ function formatApiItem(auth, item, score = 0, reasons = []) {
     const mediaPrefix = isPriv ? '/media/private' : '/media/samples';
     thumbUrl = `${mediaPrefix}/thumbs/${item.id}.jpg`;
     previewUrl = `${mediaPrefix}/previews/${item.id}.jpg`;
-    if (!isPriv && item.sha256 && COLD_BRIDGE_URL) {
-      originalUrl = `/media/samples/originals/${item.id}.${ext}`;
-      const cachedPath = getLegacyOrigCachePath(item.sha256, ext);
+    if (item.sha256 && COLD_BRIDGE_URL) {
+      const bucket = isPriv ? 'private' : 'samples';
+      originalUrl = `${mediaPrefix}/originals/${item.id}.${ext}`;
+      const cachedPath = getLegacyOrigCachePath(item.sha256, ext, bucket);
       legacyOrigHot = Boolean(cachedPath && fs.existsSync(cachedPath));
     } else {
       originalUrl = previewUrl;
@@ -1025,25 +1027,30 @@ function hashFileAsync(filePath) {
 // Single-flight cold-hydration lock so parallel requests for the same evicted blob share one pull!
 const inflightHydrations = new Map();
 const LEGACY_ORIG_CACHE_DIR = path.join(USERS_ROOT, 'legacy_orig_cache');
+const PRIVATE_ORIG_CACHE_DIR = path.join(USERS_ROOT, 'private_orig_cache');
 const LEGACY_ORIG_CACHE_MAX_BYTES = Math.max(
   128 * 1024 * 1024,
   Number(process.env.PM_LEGACY_ORIG_CACHE_MAX_BYTES || 2 * 1024 * 1024 * 1024)
 );
 
-function getLegacyOrigCachePath(sha256, ext = 'jpg') {
+function getLegacyCacheRoot(bucket = 'samples') {
+  return bucket === 'private' ? PRIVATE_ORIG_CACHE_DIR : LEGACY_ORIG_CACHE_DIR;
+}
+
+function getLegacyOrigCachePath(sha256, ext = 'jpg', bucket = 'samples') {
   const cleanSha = String(sha256 || '').trim().toLowerCase();
   const cleanExt = String(ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
   if (!/^[0-9a-f]{64}$/.test(cleanSha)) return null;
-  return path.join(LEGACY_ORIG_CACHE_DIR, cleanSha.slice(0, 2), `${cleanSha}.${cleanExt}`);
+  return path.join(getLegacyCacheRoot(bucket), cleanSha.slice(0, 2), `${cleanSha}.${cleanExt}`);
 }
 
-function pruneLegacyOrigCache(maxBytes = LEGACY_ORIG_CACHE_MAX_BYTES) {
-  if (!fs.existsSync(LEGACY_ORIG_CACHE_DIR)) return 0;
+function pruneLegacyOrigCache(cacheRoot = LEGACY_ORIG_CACHE_DIR, maxBytes = LEGACY_ORIG_CACHE_MAX_BYTES) {
+  if (!fs.existsSync(cacheRoot)) return 0;
   const files = [];
   let total = 0;
   try {
-    for (const sub of fs.readdirSync(LEGACY_ORIG_CACHE_DIR)) {
-      const subDir = path.join(LEGACY_ORIG_CACHE_DIR, sub);
+    for (const sub of fs.readdirSync(cacheRoot)) {
+      const subDir = path.join(cacheRoot, sub);
       let stDir;
       try { stDir = fs.statSync(subDir); } catch { continue; }
       if (!stDir.isDirectory()) continue;
@@ -1077,11 +1084,13 @@ function pruneLegacyOrigCache(maxBytes = LEGACY_ORIG_CACHE_MAX_BYTES) {
   return removed;
 }
 
-async function hydrateLegacySampleOriginal(item) {
+async function hydrateLegacyOriginal(item, bucket = 'samples') {
+  const safeBucket = bucket === 'private' ? 'private' : 'samples';
   const sha = String(item?.sha256 || '').trim().toLowerCase();
   const ext = String(item?.ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
   if (!/^[0-9a-f]{64}$/.test(sha) || !COLD_BRIDGE_URL) return null;
-  const dstPath = getLegacyOrigCachePath(sha, ext);
+  const cacheRoot = getLegacyCacheRoot(safeBucket);
+  const dstPath = getLegacyOrigCachePath(sha, ext, safeBucket);
   if (!dstPath) return null;
   if (fs.existsSync(dstPath)) {
     try {
@@ -1090,7 +1099,7 @@ async function hydrateLegacySampleOriginal(item) {
     } catch {}
     return dstPath;
   }
-  const lockKey = `legacy:${sha}`;
+  const lockKey = `legacy:${safeBucket}:${sha}`;
   if (inflightHydrations.has(lockKey)) {
     return inflightHydrations.get(lockKey);
   }
@@ -1100,7 +1109,7 @@ async function hydrateLegacySampleOriginal(item) {
     if (COLD_BRIDGE_TOKEN) headers['X-API-Token'] = COLD_BRIDGE_TOKEN;
     let resp;
     try {
-      resp = await fetch(`${COLD_BRIDGE_URL}/blob/${sha}?key=${encodeURIComponent(key)}&bucket=samples`, {
+      resp = await fetch(`${COLD_BRIDGE_URL}/blob/${sha}?key=${encodeURIComponent(key)}&bucket=${safeBucket}`, {
         headers,
         signal: AbortSignal.timeout(30000),
       });
@@ -1108,9 +1117,10 @@ async function hydrateLegacySampleOriginal(item) {
       return null;
     }
     if (!resp.ok || !resp.body) return null;
-    fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+    fs.mkdirSync(cacheRoot, { recursive: true, mode: safeBucket === 'private' ? 0o700 : 0o750 });
+    fs.mkdirSync(path.dirname(dstPath), { recursive: true, mode: safeBucket === 'private' ? 0o700 : 0o750 });
     const tmpPath = `${dstPath}.hydrate_${process.pid}_${Date.now()}.tmp`;
-    const out = fs.createWriteStream(tmpPath, { mode: 0o640 });
+    const out = fs.createWriteStream(tmpPath, { mode: safeBucket === 'private' ? 0o600 : 0o640 });
     const hash = crypto.createHash('sha256');
     try {
       for await (const chunk of resp.body) {
@@ -1128,7 +1138,7 @@ async function hydrateLegacySampleOriginal(item) {
       }
       fs.renameSync(tmpPath, dstPath);
       setImmediate(() => {
-        try { pruneLegacyOrigCache(); } catch {}
+        try { pruneLegacyOrigCache(cacheRoot); } catch {}
       });
       return dstPath;
     } catch {
@@ -1143,6 +1153,65 @@ async function hydrateLegacySampleOriginal(item) {
     return await promise;
   } finally {
     inflightHydrations.delete(lockKey);
+  }
+}
+
+function makeUstarHeader(relName, size) {
+  const hdr = Buffer.alloc(512, 0);
+  const nameBuf = Buffer.from(String(relName), 'utf8');
+  if (nameBuf.length > 100) throw new Error(`Tar name too long: ${relName}`);
+  nameBuf.copy(hdr, 0);
+  hdr.write('0000600\0', 100, 'ascii');
+  hdr.write('0000000\0', 108, 'ascii');
+  hdr.write('0000000\0', 116, 'ascii');
+  hdr.write(size.toString(8).padStart(11, '0') + '\0', 124, 'ascii');
+  hdr.write(Math.floor(Date.now() / 1000).toString(8).padStart(11, '0') + '\0', 136, 'ascii');
+  hdr.fill(0x20, 148, 156);
+  hdr.write('0', 156, 'ascii');
+  hdr.write('ustar\0', 257, 'ascii');
+  hdr.write('00', 263, 'ascii');
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += hdr[i];
+  hdr.write(sum.toString(8).padStart(6, '0') + '\0 ', 148, 'ascii');
+  return hdr;
+}
+
+function buildUsersBackupTarGz() {
+  const tmpSnap = path.join(USERS_ROOT, `.backup_snap_${process.pid}_${Date.now()}.sqlite`);
+  try {
+    usersStore.db.createOnlineSnapshot(tmpSnap);
+    const parts = [];
+    const manifest = {
+      created_at: new Date().toISOString(),
+      schema_version: 3,
+      files: [],
+    };
+    const addBuffer = (relName, buf) => {
+      parts.push(makeUstarHeader(relName, buf.length));
+      parts.push(buf);
+      const rem = buf.length % 512;
+      if (rem !== 0) parts.push(Buffer.alloc(512 - rem, 0));
+      manifest.files.push({
+        name: relName,
+        size: buf.length,
+        sha256: crypto.createHash('sha256').update(buf).digest('hex'),
+      });
+    };
+
+    addBuffer('metadata.sqlite', fs.readFileSync(tmpSnap));
+    for (const jsonName of ['users.json', 'libraries.json', 'invites.json', 'trash.json']) {
+      const fp = path.join(USERS_ROOT, jsonName);
+      if (fs.existsSync(fp)) {
+        addBuffer(jsonName, fs.readFileSync(fp));
+      }
+    }
+    addBuffer('backup_meta.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'));
+    parts.push(Buffer.alloc(1024, 0));
+    const gz = zlib.gzipSync(Buffer.concat(parts), { level: 6 });
+    const sha256 = crypto.createHash('sha256').update(gz).digest('hex');
+    return { buffer: gz, sha256, manifest };
+  } finally {
+    try { if (fs.existsSync(tmpSnap)) fs.unlinkSync(tmpSnap); } catch {}
   }
 }
 
@@ -2736,11 +2805,73 @@ export function createAppServer() {
         return sendJson(res, 200, { ok: true, acked });
       }
 
+      if (pathname === '/api/cold/backup' && req.method === 'GET') {
+        if (!auth.isOwner && !auth.isCold) {
+          return sendJson(res, 403, { error: 'Forbidden: owner or cold token required' });
+        }
+        const snap = buildUsersBackupTarGz();
+        const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
+        res.writeHead(200, {
+          'Content-Type': 'application/gzip',
+          'Content-Length': snap.buffer.length,
+          'Content-Disposition': `attachment; filename="txgz-backup-${stamp}.tar.gz"`,
+          'X-Backup-Sha256': snap.sha256,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(snap.buffer);
+      }
+
+      if (pathname === '/api/admin/backup' && req.method === 'GET') {
+        if (!auth.isOwner) {
+          return sendJson(res, 403, { error: 'Forbidden: owner required' });
+        }
+        const snap = buildUsersBackupTarGz();
+        const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 15);
+        res.writeHead(200, {
+          'Content-Type': 'application/gzip',
+          'Content-Length': snap.buffer.length,
+          'Content-Disposition': `attachment; filename="picturemanager-backup-${stamp}.tar.gz"`,
+          'X-Backup-Sha256': snap.sha256,
+          'Cache-Control': 'no-store',
+        });
+        return res.end(snap.buffer);
+      }
+
       if (pathname === '/api/admin/export-snapshot' && req.method === 'GET') {
         if (!auth.isOwner) {
           return sendJson(res, 403, { error: 'Forbidden: owner required' });
         }
         return sendJson(res, 200, { ok: true, snapshot: usersStore.db.exportSnapshot() });
+      }
+
+      // Check which locally synced files are safely cloud-stored & AI-tagged for optional local auto-clean/hide
+      if (pathname === '/api/sync/cleanup-eligible' && req.method === 'POST') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令不支持本地清理校验' });
+        }
+        let body = {};
+        try {
+          body = JSON.parse((await readBody(req, 256 * 1024)) || '{}');
+        } catch {
+          return sendJson(res, 400, { ok: false, error: 'Invalid JSON body' });
+        }
+        const shas = Array.isArray(body.sha256s) ? body.sha256s : [];
+        const requireColdArchived = body.require_cold_archived !== false;
+        const includeManual = Boolean(body.include_manual);
+        const accessibleLibs = usersStore
+          .listAccessibleLibraries(auth, getActiveLegacyCounts())
+          .filter((l) => l.permission === 'owner' || l.permission === 'write')
+          .map((l) => l.id);
+        const checkRes = usersStore.db.checkCleanupEligible(accessibleLibs, shas, {
+          requireColdArchived,
+          includeManual,
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          require_cold_archived: requireColdArchived,
+          include_manual: includeManual,
+          ...checkRes,
+        });
       }
 
         // ==================== Pluggable Async AI Tagging Worker Endpoints ====================
@@ -3140,7 +3271,7 @@ export function createAppServer() {
           const aid = sFile.replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
           const legacyMeta = findLegacyItemMeta(LIB_LEGACY_SAMPLES, aid);
           if (legacyMeta?.sha256) {
-            const hydrated = await hydrateLegacySampleOriginal(legacyMeta);
+            const hydrated = await hydrateLegacyOriginal(legacyMeta, 'samples');
             if (hydrated) {
               return serveValidatedFile(req, res, hydrated, LEGACY_ORIG_CACHE_DIR);
             }
@@ -3152,12 +3283,25 @@ export function createAppServer() {
       }
 
       // Legacy private family media: follows owner's shareable toggle & explicit shares cleanly
-      const mPrivate = pathname.match(/^\/media\/private\/(thumbs|previews)\/([0-9a-f]{16}\.jpg)$/i);
+      const mPrivate = pathname.match(/^\/media\/private\/(thumbs|previews|originals)\/([0-9a-f]{16}\.[a-z0-9]{2,5})$/i);
       if (mPrivate && (req.method === 'GET' || req.method === 'HEAD')) {
         if (!canAccessPrivate || !usersStore.canUserReadLibrary(auth, LIB_LEGACY_PRIVATE)) {
           return sendJson(res, 403, { error: 'Private media forbidden' });
         }
-        return serveMediaFile(req, res, PRIVATE_ROOT, mPrivate[1], mPrivate[2]);
+        const pKind = mPrivate[1].toLowerCase();
+        const pFile = mPrivate[2];
+        if (pKind === 'originals') {
+          const aid = pFile.replace(/\.[a-z0-9]{2,5}$/i, '').toLowerCase();
+          const legacyMeta = findLegacyItemMeta(LIB_LEGACY_PRIVATE, aid);
+          if (legacyMeta?.sha256) {
+            const hydrated = await hydrateLegacyOriginal(legacyMeta, 'private');
+            if (hydrated) {
+              return serveValidatedFile(req, res, hydrated, PRIVATE_ORIG_CACHE_DIR);
+            }
+          }
+          return serveMediaFile(req, res, PRIVATE_ROOT, 'previews', `${aid}.jpg`);
+        }
+        return serveMediaFile(req, res, PRIVATE_ROOT, pKind, pFile);
       }
 
       return sendJson(res, 404, { error: 'Not found' });

@@ -417,6 +417,7 @@ object UiKit {
         confirmLabel: String = "确认",
         cancelLabel: String = "取消",
         destructive: Boolean = false,
+        onCancel: (() -> Unit)? = null,
         onConfirm: () -> Unit,
     ): AlertDialog {
         val card = LinearLayout(ctx).apply {
@@ -438,6 +439,7 @@ object UiKit {
             setPadding(0, dp(ctx, 8), 0, dp(ctx, 18))
         })
         var dlgRef: AlertDialog? = null
+        var confirmed = false
         val row = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
         val cancelBtn = createButton(ctx, cancelLabel, "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) {
             dlgRef?.dismiss()
@@ -451,14 +453,21 @@ object UiKit {
             "#FFFFFF",
             12
         ) {
+            confirmed = true
             dlgRef?.dismiss()
             onConfirm()
         }
         row.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(ctx, 44), 1f).apply { rightMargin = dp(ctx, 10) })
         row.addView(okBtn, LinearLayout.LayoutParams(0, dp(ctx, 44), 1.15f))
         card.addView(row)
-        dlgRef = showDarkCardDialog(ctx, card, widthRatio = 0.88f)
-        return dlgRef
+        val dlg = showDarkCardDialog(ctx, card, widthRatio = 0.88f)
+        dlgRef = dlg
+        if (onCancel != null) {
+            dlg.setOnDismissListener {
+                if (!confirmed) onCancel()
+            }
+        }
+        return dlg
     }
 
     fun showInfoDialog(
