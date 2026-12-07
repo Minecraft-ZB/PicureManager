@@ -3061,7 +3061,7 @@ class GalleryTabController(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        val customNameEt = UiKit.createDarkInput(activity, "输入新相册名，如：大G参考 或 大G/前杠")
+        val customNameEt = UiKit.createDarkInput(activity, "新相册名（如：大G参考）")
         val createConfirmBtn = TextView(activity).apply {
             text = "确定"
             textSize = 12.5f
@@ -3104,7 +3104,12 @@ class GalleryTabController(
 
         fun updateChosenSummary() {
             val friendly = MediaDownloader.friendlyAlbumName(selectedRelPath)
-            chosenSummaryTv.text = "📁 保存目标：$friendly（$selectedRelPath）"
+            val leaf = selectedRelPath.substringAfterLast('/')
+            chosenSummaryTv.text = if (friendly.equals(leaf, ignoreCase = true) || friendly.startsWith(leaf, ignoreCase = true)) {
+                "📁 保存至：$selectedRelPath"
+            } else {
+                "📁 保存至：$friendly · $selectedRelPath"
+            }
         }
 
         fun renderTargets() {
