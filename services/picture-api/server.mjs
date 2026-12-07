@@ -352,6 +352,23 @@ function sortMatchedEntries(entries, sortMode, nowMs = Date.now()) {
     );
     return arr;
   }
+  if (sortMode === 'oldest') {
+    arr.sort((a, b) =>
+      getItemSortTimeMs(a.item) - getItemSortTimeMs(b.item) ||
+      Number(a.item.uploaded_at_ms || 0) - Number(b.item.uploaded_at_ms || 0) ||
+      (a.item.cap || '').localeCompare(b.item.cap || '') ||
+      String(a.item.id || '').localeCompare(String(b.item.id || ''))
+    );
+    return arr;
+  }
+  if (sortMode === 'uploaded') {
+    arr.sort((a, b) =>
+      Number(b.item.uploaded_at_ms || 0) - Number(a.item.uploaded_at_ms || 0) ||
+      getItemSortTimeMs(b.item) - getItemSortTimeMs(a.item) ||
+      String(b.item.id || '').localeCompare(String(a.item.id || ''))
+    );
+    return arr;
+  }
   if (sortMode === 'frequent') {
     arr.sort((a, b) => {
       const ba = computeDecayedSendBoost(a.item.send_count, a.item.last_sent_at_ms, nowMs);
@@ -368,6 +385,13 @@ function sortMatchedEntries(entries, sortMode, nowMs = Date.now()) {
   if (sortMode === 'size') {
     arr.sort((a, b) =>
       Number(b.item.size_bytes || 0) - Number(a.item.size_bytes || 0) ||
+      getItemSortTimeMs(b.item) - getItemSortTimeMs(a.item)
+    );
+    return arr;
+  }
+  if (sortMode === 'size_asc') {
+    arr.sort((a, b) =>
+      Number(a.item.size_bytes || 0) - Number(b.item.size_bytes || 0) ||
       getItemSortTimeMs(b.item) - getItemSortTimeMs(a.item)
     );
     return arr;
@@ -3041,7 +3065,7 @@ export function createAppServer() {
           : ['sample', 'private', 'all'].includes(rawScope) ? rawScope : 'sample';
         const standaloneOnly = urlObj.searchParams.get('standalone') === '1';
         const rawSort = (urlObj.searchParams.get('sort') || '').trim().toLowerCase();
-        const validSorts = new Set(['latest', 'frequent', 'size', 'relevance', 'starred']);
+        const validSorts = new Set(['latest', 'oldest', 'uploaded', 'frequent', 'size', 'size_asc', 'relevance', 'starred']);
         const effectiveSort = validSorts.has(rawSort) ? rawSort : (q ? 'relevance' : 'latest');
         const rawFilter = (urlObj.searchParams.get('filter') || 'all').trim().toLowerCase();
         const validFilters = new Set(['all', 'starred', 'video', 'gif', 'untagged']);

@@ -560,6 +560,48 @@ export class StorageDb {
     return this._rowFromDb(row);
   }
 
+  findNearDuplicateLibraryItem(libId, { origName = '', takenAtMs = 0, dhash = '', sizeBytes = 0, mediaKind = 'image' } = {}) {
+    const cleanName = String(origName || '').trim();
+    if (!cleanName || mediaKind === 'video') return null;
+    const rows = this.db.prepare(
+      'SELECT * FROM library_items WHERE library_id = ? AND LOWER(orig_name) = LOWER(?)'
+    ).all(libId, cleanName);
+    if (!rows || rows.length === 0) return null;
+
+    const normHash = (h) => {
+      const s = String(h || '').trim().toLowerCase();
+      return /^[0-9a-f]{16}$/.test(s) ? s : '';
+    };
+    const pop4 = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+    const hamming = (a, b) => {
+      let d = 0;
+      for (let i = 0; i < 16; i++) {
+        d += pop4[(parseInt(a[i], 16) ^ parseInt(b[i], 16)) & 0xf];
+      }
+      return d;
+    };
+
+    const inHash = normHash(dhash);
+    const inTaken = Number(takenAtMs || 0);
+    const inSize = Number(sizeBytes || 0);
+
+    for (const raw of rows) {
+      const r = this._rowFromDb(raw);
+      if (!r || r.media_kind === 'video') continue;
+      const rTaken = Number(r.taken_at_ms || 0);
+      const timeClose = inTaken <= 946684800000 || rTaken <= 946684800000 || Math.abs(inTaken - rTaken) <= 5000;
+      if (!timeClose) continue;
+      const rHash = normHash(r.dhash);
+      if (inHash && rHash && hamming(inHash, rHash) <= 4) {
+        return r;
+      }
+      if (inSize > 0 && Number(r.size_bytes || 0) === inSize && inTaken > 946684800000 && rTaken > 946684800000) {
+        return r;
+      }
+    }
+    return null;
+  }
+
   findLibraryItemByShaOrId(libId, sha256, itemId) {
     const cleanSha = String(sha256 || '').trim().toLowerCase();
     const cleanId = String(itemId || '').trim().toLowerCase();

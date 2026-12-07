@@ -68,7 +68,7 @@ class MainActivity : AppCompatActivity() {
         val divider: View? = null,
     )
 
-    private lateinit var rootShell: LinearLayout
+    private lateinit var rootShell: FrameLayout
     private lateinit var serverConfigBox: LinearLayout
     private lateinit var toggleServerCfgBtn: TextView
     private lateinit var overlayRow: PermRowHolder
@@ -82,7 +82,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var homeTabView: ScrollView
     private lateinit var galleryController: GalleryTabController
     private lateinit var settingsTabView: ScrollView
+    private lateinit var bottomDockWrap: LinearLayout
     private lateinit var bottomNavBar: LinearLayout
+    private var bottomDockHidden: Boolean = false
+    private var bottomDockMeasuredH: Int = 0
     private val navTabViews = mutableListOf<Triple<LinearLayout, View, Pair<TextView, TextView>>>()
     private var currentTabIndex: Int = 0
     private var currentProfile: UserProfile? = null
@@ -284,8 +287,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildUi() {
-        val shell = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val shell = FrameLayout(this).apply {
             setBackgroundColor(UiKit.Colors.BG_CANVAS)
             isFocusable = true
             isFocusableInTouchMode = true
@@ -302,7 +304,7 @@ class MainActivity : AppCompatActivity() {
         }
         val homeRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(22), dp(18), dp(26))
+            setPadding(dp(18), dp(22), dp(18), dp(88))
         }
 
         homeRoot.addView(TextView(this).apply {
@@ -446,7 +448,7 @@ class MainActivity : AppCompatActivity() {
             onOpenTrash = { openTrashDialog() },
             onDataMutated = { refreshAccountProfileAsync() },
             onImmersiveChanged = { immersive ->
-                bottomNavBar.visibility = if (immersive) View.GONE else View.VISIBLE
+                setBottomDockHidden(immersive, animate = true)
             },
         )
         galleryController.rootView.visibility = View.GONE
@@ -459,7 +461,7 @@ class MainActivity : AppCompatActivity() {
         }
         val settingsRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(22), dp(18), dp(28))
+            setPadding(dp(18), dp(22), dp(18), dp(90))
         }
         settingsRoot.addView(TextView(this).apply {
             text = "设置"
@@ -867,16 +869,24 @@ class MainActivity : AppCompatActivity() {
         tabContainer.addView(settingsTabView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
-        shell.addView(tabContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        shell.addView(tabContainer, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
 
-        // ==================== Cupertino Translucent Bottom Dock ====================
+        // ==================== Cupertino Translucent Bottom Dock (Overlay for smooth scroll-hide) ====================
+        bottomDockWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            elevation = dp(10).toFloat()
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.height > 0) bottomDockMeasuredH = v.height
+            }
+        }
         val dividerLine = View(this).apply { setBackgroundColor(UiKit.Colors.SEPARATOR) }
-        shell.addView(dividerLine, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
+        bottomDockWrap.addView(dividerLine, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
 
         bottomNavBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(Color.parseColor("#F214161D"))
-            elevation = dp(10).toFloat()
         }
 
         val tabSpecs = listOf(
@@ -919,11 +929,62 @@ class MainActivity : AppCompatActivity() {
             navTabViews.add(Triple(item, indicator, Pair(iconTv, labelTv)))
             bottomNavBar.addView(item, LinearLayout.LayoutParams(0, dp(60), 1f))
         }
-        shell.addView(bottomNavBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60)))
+        bottomDockWrap.addView(bottomNavBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60)))
+        shell.addView(bottomDockWrap, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ))
 
         renderSyncButtonUi()
         selectTab(0, animate = false)
         setContentView(shell)
+    }
+
+    private fun setBottomDockHidden(hidden: Boolean, animate: Boolean = true) {
+        if (!::bottomDockWrap.isInitialized) return
+        if (bottomDockHidden == hidden && (
+            (hidden && bottomDockWrap.visibility == View.GONE) ||
+            (!hidden && bottomDockWrap.visibility == View.VISIBLE && bottomDockWrap.translationY == 0f)
+        )) return
+        bottomDockHidden = hidden
+        bottomDockWrap.animate().cancel()
+        val slideDist = (bottomDockWrap.height.takeIf { it > 0 } ?: bottomDockMeasuredH.takeIf { it > 0 } ?: dp(64)).toFloat()
+        if (hidden) {
+            if (!animate) {
+                bottomDockWrap.translationY = slideDist
+                bottomDockWrap.alpha = 0f
+                bottomDockWrap.visibility = View.GONE
+            } else {
+                bottomDockWrap.animate()
+                    .translationY(slideDist)
+                    .alpha(0f)
+                    .setDuration(190L)
+                    .setInterpolator(UiKit.APPLE_EASE_OUT)
+                    .withEndAction {
+                        if (bottomDockHidden) bottomDockWrap.visibility = View.GONE
+                    }
+                    .start()
+            }
+        } else {
+            val wasGone = bottomDockWrap.visibility != View.VISIBLE
+            bottomDockWrap.visibility = View.VISIBLE
+            if (!animate) {
+                bottomDockWrap.translationY = 0f
+                bottomDockWrap.alpha = 1f
+            } else {
+                if (wasGone) {
+                    bottomDockWrap.translationY = slideDist
+                    bottomDockWrap.alpha = 0f
+                }
+                bottomDockWrap.animate()
+                    .translationY(0f)
+                    .alpha(1f)
+                    .setDuration(200L)
+                    .setInterpolator(UiKit.APPLE_EASE_OUT)
+                    .start()
+            }
+        }
     }
 
     private fun selectTab(idx: Int, animate: Boolean = true) {
@@ -970,8 +1031,14 @@ class MainActivity : AppCompatActivity() {
                     .start()
             }
         }
-        if (idx == 1 && Prefs.isConfigured(this)) {
-            galleryController.refreshLibraries(silent = true)
+        if (idx == 1) {
+            if (Prefs.isConfigured(this)) {
+                galleryController.refreshLibraries(silent = true)
+            }
+            setBottomDockHidden(galleryController.isImmersiveNow(), animate = animate)
+        } else {
+            galleryController.resetBrowserChrome(animate = false)
+            setBottomDockHidden(false, animate = animate)
         }
         suppressUnexpectedKeyboard()
     }

@@ -62,13 +62,18 @@ class GalleryTabController(
     private lateinit var albumAdapter: AlbumAdapter
 
     // Layer 2: Photo Grid Browser (single library OR global search)
-    private lateinit var browserLayer: LinearLayout
+    private lateinit var browserLayer: FrameLayout
+    private lateinit var browserTopChrome: LinearLayout
+    private var browserTopChromeH: Int = 0
+    private var browserChromeHidden: Boolean = false
+    private var browserScrollDyAccum: Int = 0
     private lateinit var browserTitle: TextView
     private lateinit var browserSubTitle: TextView
     private lateinit var browserSettingsBtn: TextView
     private lateinit var browserSelectBtn: TextView
     private lateinit var browserSearchInput: EditText
     private lateinit var browserFolderBtn: TextView
+    private lateinit var browserSortBtn: TextView
     private lateinit var browserZoomBtn: TextView
     private lateinit var browserHintTv: TextView
     private lateinit var sortFilterRow: LinearLayout
@@ -104,8 +109,24 @@ class GalleryTabController(
     private var totalMatches: Int = 0
     private var isLoadingPhotos: Boolean = false
     private var hasMorePhotos: Boolean = false
+    private data class SortOption(
+        val key: String,
+        val shortLabel: String,
+        val title: String,
+        val subtitle: String,
+    )
+
+    private val sortOptions = listOf(
+        SortOption("latest", "最新", "拍摄时间 · 最新优先", "最新拍摄或入库的媒体排在最前（默认）"),
+        SortOption("oldest", "最早", "拍摄时间 · 最早优先", "从最早的历史照片往后翻阅"),
+        SortOption("uploaded", "上传", "上传时间 · 最新优先", "刚同步进图库的新图排在最前"),
+        SortOption("size", "大→小", "文件大小 · 从大到小", "优先找出占用空间最大的原图或视频"),
+        SortOption("size_asc", "小→大", "文件大小 · 从小到大", "优先找出小体积表情包或轻量图片"),
+        SortOption("frequent", "常发", "发图频次 · 最常发优先", "平时微信最常发送的高频图排在最前"),
+    )
+
     private var activeQuery: String = ""
-    private var activeSort: String = "latest" // latest | frequent | size
+    private var activeSort: String = "latest" // latest | oldest | uploaded | size | size_asc | frequent
     private var activeFilter: String = "all"  // all | starred | video | gif | untagged
     private var selectedFolders: LinkedHashSet<String> = LinkedHashSet()
     private var cachedFolders: List<FolderItem> = emptyList()
@@ -474,7 +495,7 @@ class GalleryTabController(
         albumsRecycler = RecyclerView(activity).apply {
             layoutManager = GridLayoutManager(activity, 2)
             adapter = albumAdapter
-            setPadding(dp(10), dp(2), dp(10), dp(16))
+            setPadding(dp(10), dp(2), dp(10), dp(84))
             clipToPadding = false
         }
         albumsEmptyText = TextView(activity).apply {
@@ -754,181 +775,91 @@ class GalleryTabController(
 
     // ==================== Layer 2: Native Photo Grid Browser ====================
 
+    fun isImmersiveNow(): Boolean {
+        val viewerOpen = ::viewerLayer.isInitialized && viewerLayer.visibility == View.VISIBLE
+        val browserOpen = ::browserLayer.isInitialized && browserLayer.visibility == View.VISIBLE
+        return viewerOpen || (browserOpen && (browserChromeHidden || multiSelectMode))
+    }
+
+    fun resetBrowserChrome(animate: Boolean = false) {
+        if (::browserTopChrome.isInitialized) {
+            setBrowserChromeHidden(false, animate = animate)
+        }
+    }
+
+    private fun syncHostImmersiveState() {
+        onImmersiveChanged(isImmersiveNow())
+    }
+
+    private fun setBrowserChromeHidden(hidden: Boolean, animate: Boolean = true) {
+        if (!::browserTopChrome.isInitialized) return
+        val targetHidden = hidden && !multiSelectMode && ::browserLayer.isInitialized && browserLayer.visibility == View.VISIBLE
+        if (browserChromeHidden == targetHidden && (
+            (targetHidden && browserTopChrome.visibility == View.GONE) ||
+            (!targetHidden && browserTopChrome.visibility == View.VISIBLE && browserTopChrome.translationY == 0f)
+        )) {
+            syncHostImmersiveState()
+            return
+        }
+        browserChromeHidden = targetHidden
+        browserScrollDyAccum = 0
+        browserTopChrome.animate().cancel()
+        val slideH = (browserTopChrome.height.takeIf { it > 0 } ?: browserTopChromeH.takeIf { it > 0 } ?: dp(170)).toFloat()
+        if (targetHidden) {
+            clearSearchFocusAndHideKeyboard()
+            if (!animate) {
+                browserTopChrome.translationY = -slideH
+                browserTopChrome.alpha = 0f
+                browserTopChrome.visibility = View.GONE
+            } else {
+                browserTopChrome.animate()
+                    .translationY(-slideH)
+                    .alpha(0f)
+                    .setDuration(190L)
+                    .setInterpolator(UiKit.APPLE_EASE_OUT)
+                    .withEndAction {
+                        if (browserChromeHidden) browserTopChrome.visibility = View.GONE
+                    }
+                    .start()
+            }
+        } else {
+            val wasGone = browserTopChrome.visibility != View.VISIBLE
+            browserTopChrome.visibility = View.VISIBLE
+            if (!animate) {
+                browserTopChrome.translationY = 0f
+                browserTopChrome.alpha = 1f
+            } else {
+                if (wasGone) {
+                    browserTopChrome.translationY = -slideH
+                    browserTopChrome.alpha = 0f
+                }
+                browserTopChrome.animate()
+                    .translationY(0f)
+                    .alpha(1f)
+                    .setDuration(200L)
+                    .setInterpolator(UiKit.APPLE_EASE_OUT)
+                    .start()
+            }
+        }
+        syncHostImmersiveState()
+    }
+
     private fun buildBrowserLayer() {
-        browserLayer = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
+        browserLayer = FrameLayout(activity).apply {
             setBackgroundColor(UiKit.Colors.BG_OLED)
             visibility = View.GONE
             isFocusable = true
             isFocusableInTouchMode = true
         }
 
-        // Top Navigation Header (Cupertino Translucent Nav Bar)
-        val topBar = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(UiKit.Colors.SURFACE_MODAL)
-            setPadding(dp(8), dp(12), dp(12), dp(10))
-        }
-        val backBtn = TextView(activity).apply {
-            text = "‹ 返回"
-            textSize = 15.5f
-            setTextColor(UiKit.Colors.BLUE)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(8), dp(8), dp(12), dp(8))
-            UiKit.attachSpringPress(this, 0.93f)
-            setOnClickListener {
-                UiKit.hapticTick(this)
-                handleBackPressed()
-            }
-        }
-        val titleCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        browserTitle = TextView(activity).apply {
-            textSize = 16.5f
-            setTextColor(Color.parseColor("#F8FAFC"))
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        browserSubTitle = TextView(activity).apply {
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#94A3B8"))
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        titleCol.addView(browserTitle)
-        titleCol.addView(browserSubTitle)
-
-        browserSettingsBtn = makePill("⚙ 设置", "#1E293B", "#E2E8F0", "#334155") {
-            activeLibrary?.let { showAlbumSettingsDialog(it) }
-        }
-        browserSelectBtn = makePill("多选", "#1E293B", "#38BDF8", "#334155") {
-            if (multiSelectMode) exitMultiSelect() else enterMultiSelect()
-        }
-
-        topBar.addView(backBtn)
-        topBar.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        topBar.addView(browserSettingsBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { rightMargin = dp(6) })
-        topBar.addView(browserSelectBtn)
-        browserLayer.addView(topBar)
-
-        // Search + Folder Filter + Grid Zoom Control Toolbar
-        val toolBar = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0D131E"))
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-        }
-        val searchRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#263348"), 20)
-            setPadding(dp(12), dp(2), dp(6), dp(2))
-        }
-        browserSearchInput = EditText(activity).apply {
-            hint = "搜索当前图库（车型、文件名、目录）..."
-            textSize = 13.5f
-            setTextColor(Color.WHITE)
-            setHintTextColor(Color.parseColor("#64748B"))
-            background = null
-            isSingleLine = true
-            imeOptions = EditorInfo.IME_ACTION_SEARCH
-            setOnEditorActionListener { v, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                    hideKeyboard(v)
-                    activeQuery = text.toString().trim()
-                    loadPhotos(reset = true)
-                    true
-                } else false
-            }
-        }
-        val clearSearchBtn = TextView(activity).apply {
-            text = "✕"
-            textSize = 13f
-            setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            setOnClickListener {
-                browserSearchInput.setText("")
-                if (activeQuery.isNotEmpty()) {
-                    activeQuery = ""
-                    loadPhotos(reset = true)
-                }
-            }
-        }
-        val doSearchBtn = TextView(activity).apply {
-            text = "搜"
-            textSize = 12.5f
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), 0, 14)
-            setOnClickListener {
-                hideKeyboard(browserSearchInput)
-                activeQuery = browserSearchInput.text.toString().trim()
-                loadPhotos(reset = true)
-            }
-        }
-        searchRow.addView(browserSearchInput, LinearLayout.LayoutParams(0, dp(38), 1f))
-        searchRow.addView(clearSearchBtn)
-        searchRow.addView(doSearchBtn)
-        toolBar.addView(searchRow)
-
-        // Row 2: Folder Filter + Preview Grid Size Scaling Control
-        val filterRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, 0)
-        }
-        browserFolderBtn = makePill("📁 全部目录 ▾", "#1E293B", "#E2E8F0", "#334155") { openFolderFilterDialog() }
-        browserZoomBtn = makePill(formatZoomLabel(gridCols), "#1E293B", "#7DD3FC", "#334155") {
-            val next = when (gridCols) {
-                2 -> 3
-                3 -> 4
-                4 -> 5
-                else -> 2
-            }
-            applyGridColumns(next, showToast = true)
-        }
-        browserHintTv = TextView(activity).apply {
-            text = "双指捏合缩放 · 长按多选"
-            textSize = 11f
-            setTextColor(Color.parseColor("#64748B"))
-            gravity = Gravity.END
-        }
-        filterRow.addView(browserFolderBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { rightMargin = dp(8) })
-        filterRow.addView(browserZoomBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { rightMargin = dp(8) })
-        filterRow.addView(browserHintTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        toolBar.addView(filterRow)
-
-        // Row 3: Stage 3 Sort & Filter Pill Bar (S1/S2: 最新 / 最常发 / 仅看收藏⭐ / 仅看视频 / 仅看GIF / 未打标 / 按大小)
-        sortFilterRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(2))
-        }
-        val sortFilterScroll = HorizontalScrollView(activity).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(sortFilterRow)
-        }
-        renderSortFilterPills()
-        toolBar.addView(sortFilterScroll)
-
-        browserLayer.addView(toolBar)
-
-        // Photo Wall RecyclerView with Native Pinch-to-Zoom!
+        // Photo Wall RecyclerView (Full-bleed under translucent top chrome & bottom dock for jitter-free scroll-hide!)
         val gridWrap = FrameLayout(activity)
         photoGridLm = GridLayoutManager(activity, gridCols)
         photoAdapter = PhotoGridAdapter()
         photosRecycler = RecyclerView(activity).apply {
             layoutManager = photoGridLm
             adapter = photoAdapter
-            setPadding(dp(2), dp(2), dp(2), dp(80))
+            setPadding(dp(2), dp(164), dp(2), dp(86))
             clipToPadding = false
             itemAnimator = null
             addOnScrollListener(object : RecyclerView.OnScrollListener() {
@@ -937,6 +868,31 @@ class GalleryTabController(
                         val lastVisible = photoGridLm.findLastVisibleItemPosition()
                         if (lastVisible >= photoItems.size - 15) {
                             loadPhotos(reset = false)
+                        }
+                    }
+                    if (dy > 0) {
+                        if (browserScrollDyAccum < 0) browserScrollDyAccum = 0
+                        browserScrollDyAccum += dy
+                        if (!browserChromeHidden && !multiSelectMode &&
+                            browserScrollDyAccum > dp(24) &&
+                            rv.computeVerticalScrollOffset() > dp(24)
+                        ) {
+                            setBrowserChromeHidden(true, animate = true)
+                        }
+                    } else if (dy < 0) {
+                        if (browserScrollDyAccum > 0) browserScrollDyAccum = 0
+                        browserScrollDyAccum += dy
+                        if (browserChromeHidden && (browserScrollDyAccum < -dp(20) || !rv.canScrollVertically(-1))) {
+                            setBrowserChromeHidden(false, animate = true)
+                        }
+                    }
+                }
+
+                override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                    if (newState == RecyclerView.SCROLL_STATE_IDLE) {
+                        browserScrollDyAccum = 0
+                        if (browserChromeHidden && !rv.canScrollVertically(-1)) {
+                            setBrowserChromeHidden(false, animate = true)
                         }
                     }
                 }
@@ -994,15 +950,206 @@ class GalleryTabController(
         gridWrap.addView(browserEmptyText, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
-        browserLayer.addView(gridWrap, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        browserLayer.addView(gridWrap, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        // Top Floating Chrome (TopBar + Search/Sort/Filter Toolbar, slides away on upward swipe)
+        browserTopChrome = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F20D131E"))
+            elevation = dp(6).toFloat()
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                val h = v.height
+                if (h > 0 && h != browserTopChromeH) {
+                    val wasAtTop = !photosRecycler.canScrollVertically(-1)
+                    browserTopChromeH = h
+                    photosRecycler.setPadding(dp(2), h + dp(2), dp(2), dp(86))
+                    if (wasAtTop && photoItems.isNotEmpty()) {
+                        photoGridLm.scrollToPositionWithOffset(0, 0)
+                    }
+                }
+            }
+        }
+
+        // Top Navigation Header (Cupertino Translucent Nav Bar)
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#F2141720"))
+            setPadding(dp(8), dp(10), dp(12), dp(8))
+        }
+        val backBtn = TextView(activity).apply {
+            text = "‹ 返回"
+            textSize = 15.5f
+            setTextColor(UiKit.Colors.BLUE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), dp(8), dp(12), dp(8))
+            UiKit.attachSpringPress(this, 0.93f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                handleBackPressed()
+            }
+        }
+        val titleCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        browserTitle = TextView(activity).apply {
+            textSize = 16.5f
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        browserSubTitle = TextView(activity).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        titleCol.addView(browserTitle)
+        titleCol.addView(browserSubTitle)
+
+        browserSettingsBtn = makePill("⚙ 设置", "#1E293B", "#E2E8F0", "#334155") {
+            activeLibrary?.let { showAlbumSettingsDialog(it) }
+        }
+        browserSelectBtn = makePill("多选", "#1E293B", "#38BDF8", "#334155") {
+            if (multiSelectMode) exitMultiSelect() else enterMultiSelect()
+        }
+
+        topBar.addView(backBtn)
+        topBar.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        topBar.addView(browserSettingsBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) })
+        topBar.addView(browserSelectBtn)
+        browserTopChrome.addView(topBar)
+
+        // Search + Folder / Independent Sort / Grid Zoom + Pure Filter Toolbar
+        val toolBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.TRANSPARENT)
+            setPadding(dp(12), dp(6), dp(12), dp(8))
+        }
+        val searchRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(Color.parseColor("#141B26"), Color.parseColor("#263348"), 20)
+            setPadding(dp(12), dp(2), dp(6), dp(2))
+        }
+        browserSearchInput = EditText(activity).apply {
+            hint = "搜索当前图库（车型、文件名、目录）..."
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            background = null
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setOnEditorActionListener { v, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEARCH) {
+                    hideKeyboard(v)
+                    activeQuery = text.toString().trim()
+                    loadPhotos(reset = true)
+                    true
+                } else false
+            }
+        }
+        val clearSearchBtn = TextView(activity).apply {
+            text = "✕"
+            textSize = 13f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            setOnClickListener {
+                browserSearchInput.setText("")
+                if (activeQuery.isNotEmpty()) {
+                    activeQuery = ""
+                    loadPhotos(reset = true)
+                }
+            }
+        }
+        val doSearchBtn = TextView(activity).apply {
+            text = "搜"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), 0, 14)
+            setOnClickListener {
+                hideKeyboard(browserSearchInput)
+                activeQuery = browserSearchInput.text.toString().trim()
+                loadPhotos(reset = true)
+            }
+        }
+        searchRow.addView(browserSearchInput, LinearLayout.LayoutParams(0, dp(36), 1f))
+        searchRow.addView(clearSearchBtn)
+        searchRow.addView(doSearchBtn)
+        toolBar.addView(searchRow)
+
+        // Row 2: Folder Filter + Independent Sort Dropdown + Grid Columns Control
+        val filterRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(7), 0, 0)
+        }
+        browserFolderBtn = makePill("📁 目录 ▾", "#1E293B", "#E2E8F0", "#334155") { openFolderFilterDialog() }
+        browserSortBtn = makePill("⇅ 最新 ▾", "#1E293B", "#E2E8F0", "#334155") { openSortPickerDialog() }
+        browserZoomBtn = makePill(formatZoomLabel(gridCols), "#1E293B", "#7DD3FC", "#334155") {
+            val next = when (gridCols) {
+                2 -> 3
+                3 -> 4
+                4 -> 5
+                else -> 2
+            }
+            applyGridColumns(next, showToast = true)
+        }
+        browserHintTv = TextView(activity).apply {
+            text = "捏合缩放"
+            textSize = 11f
+            setTextColor(Color.parseColor("#64748B"))
+            gravity = Gravity.END
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        filterRow.addView(browserFolderBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) })
+        filterRow.addView(browserSortBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) })
+        filterRow.addView(browserZoomBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(6) })
+        filterRow.addView(browserHintTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        toolBar.addView(filterRow)
+
+        // Row 3: Pure Decoupled Filter Pill Bar (全部 / ⭐ 收藏 / 🎬 视频 / 🎞️ GIF / 🏷️ 未打标)
+        sortFilterRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(7), 0, dp(2))
+        }
+        val sortFilterScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(sortFilterRow)
+        }
+        updateSortBtnUi()
+        renderSortFilterPills()
+        toolBar.addView(sortFilterScroll)
+
+        browserTopChrome.addView(toolBar)
+        browserTopChrome.addView(View(activity).apply { setBackgroundColor(Color.parseColor("#243045")) },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
+        browserLayer.addView(browserTopChrome, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP
         ))
 
         // Multi-Select Batch Action Bottom Bar (Copy / Move / 30-day Delete)
         multiBar = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#111827"))
-            setPadding(dp(12), dp(8), dp(12), dp(10))
+            setBackgroundColor(Color.parseColor("#F5111827"))
+            elevation = dp(10).toFloat()
+            setPadding(dp(12), dp(8), dp(12), dp(12))
             visibility = View.GONE
         }
         val mTop = LinearLayout(activity).apply {
@@ -1075,7 +1222,11 @@ class GalleryTabController(
         mBtns.addView(moveBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
         mBtns.addView(multiDeleteBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
         multiBar.addView(mBtns)
-        browserLayer.addView(multiBar)
+        browserLayer.addView(multiBar, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM
+        ))
 
         rootView.addView(browserLayer, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
@@ -1098,11 +1249,13 @@ class GalleryTabController(
         }
     }
 
-    private fun formatZoomLabel(cols: Int): String = when (cols) {
-        2 -> "⊞ 2列·大图"
-        3 -> "⊞ 3列·舒适"
-        4 -> "⊞ 4列·紧凑"
-        else -> "⊞ 5列·总览"
+    private fun formatZoomLabel(cols: Int): String = "⊞ ${cols}列"
+
+    private fun formatZoomToastLabel(cols: Int): String = when (cols) {
+        2 -> "2列·大图"
+        3 -> "3列·舒适"
+        4 -> "4列·紧凑"
+        else -> "5列·总览"
     }
 
     private fun applyGridColumns(newCols: Int, showToast: Boolean) {
@@ -1117,7 +1270,7 @@ class GalleryTabController(
         photosRecycler.recycledViewPool.clear()
         photoAdapter.notifyDataSetChanged()
         if (showToast) {
-            Toast.makeText(activity, "预览视图已切换：${formatZoomLabel(clamped).removePrefix("⊞ ")}", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, "预览视图已切换：${formatZoomToastLabel(clamped)}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1127,6 +1280,7 @@ class GalleryTabController(
         browserLayer.visibility = View.VISIBLE
         browserLayer.translationX = w * 0.22f
         browserLayer.alpha = 0.65f
+        setBrowserChromeHidden(false, animate = false)
         browserLayer.animate()
             .translationX(0f)
             .alpha(1f)
@@ -1150,6 +1304,7 @@ class GalleryTabController(
         browserSubTitle.text = "正在加载..."
         browserSettingsBtn.visibility = View.VISIBLE
         updateFolderBtnUi()
+        updateSortBtnUi()
         renderSortFilterPills()
         exitMultiSelect()
 
@@ -1172,6 +1327,7 @@ class GalleryTabController(
         browserSubTitle.text = "正在搜索..."
         browserSettingsBtn.visibility = View.GONE
         updateFolderBtnUi()
+        updateSortBtnUi()
         renderSortFilterPills()
         exitMultiSelect()
 
@@ -1180,21 +1336,130 @@ class GalleryTabController(
         loadPhotos(reset = true)
     }
 
+    private fun currentSortOption(): SortOption {
+        return sortOptions.firstOrNull { it.key == activeSort } ?: sortOptions.first()
+    }
+
+    private fun updateSortBtnUi() {
+        if (!::browserSortBtn.isInitialized) return
+        val opt = currentSortOption()
+        browserSortBtn.text = "⇅ ${opt.shortLabel} ▾"
+        if (activeSort == "latest") {
+            browserSortBtn.setTextColor(Color.parseColor("#E2E8F0"))
+            browserSortBtn.background = clickableBg(
+                Color.parseColor("#1E293B"),
+                Color.parseColor("#334155"),
+                Color.parseColor("#334155"),
+                18
+            )
+        } else {
+            browserSortBtn.setTextColor(Color.WHITE)
+            browserSortBtn.background = clickableBg(
+                Color.parseColor("#1D4ED8"),
+                Color.parseColor("#1E40AF"),
+                Color.parseColor("#60A5FA"),
+                18
+            )
+        }
+    }
+
+    private fun openSortPickerDialog() {
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(18), dp(18), dp(14))
+        }
+        card.addView(TextView(activity).apply {
+            text = "排序方式"
+            textSize = 17.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(2), 0, dp(2), dp(4))
+        })
+        card.addView(TextView(activity).apply {
+            text = "排序与下方「收藏 / 视频 / GIF / 未打标」筛选相互独立，可自由组合"
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(dp(2), 0, dp(2), dp(12))
+        })
+
+        var dlgRef: AlertDialog? = null
+        for (opt in sortOptions) {
+            val selected = opt.key == activeSort
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = UiKit.clickableBg(
+                    activity,
+                    if (selected) Color.parseColor("#11233A") else UiKit.Colors.SURFACE_INSET,
+                    UiKit.Colors.SURFACE_CARD_PRESSED,
+                    if (selected) UiKit.Colors.BLUE else UiKit.Colors.SEPARATOR,
+                    13
+                )
+                setPadding(dp(14), dp(11), dp(14), dp(11))
+                UiKit.attachSpringPress(this, 0.98f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    dlgRef?.dismiss()
+                    if (activeSort != opt.key) {
+                        activeSort = opt.key
+                        updateSortBtnUi()
+                        loadPhotos(reset = true)
+                        Toast.makeText(activity, "已切换排序：${opt.title}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            val txtCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+            txtCol.addView(TextView(activity).apply {
+                text = opt.title
+                textSize = 14f
+                setTextColor(if (selected) Color.WHITE else UiKit.Colors.TEXT_PRIMARY)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            txtCol.addView(TextView(activity).apply {
+                text = opt.subtitle
+                textSize = 11.5f
+                setTextColor(if (selected) Color.parseColor("#93C5FD") else UiKit.Colors.TEXT_SECONDARY)
+                setPadding(0, dp(2), 0, 0)
+            })
+            row.addView(txtCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            if (selected) {
+                row.addView(TextView(activity).apply {
+                    text = "✓"
+                    textSize = 16f
+                    setTextColor(UiKit.Colors.BLUE)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setPadding(dp(10), 0, 0, 0)
+                })
+            }
+            card.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) })
+        }
+
+        val cancelBtn = UiKit.createButton(activity, "取消", "#262A38", "#323748", "#3B4054", "#E5E5EA", 12) {
+            dlgRef?.dismiss()
+        }
+        card.addView(cancelBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        ).apply { topMargin = dp(4) })
+
+        dlgRef = UiKit.showDarkCardDialog(activity, card)
+    }
+
     private fun renderSortFilterPills() {
         if (!::sortFilterRow.isInitialized) return
         sortFilterRow.removeAllViews()
-        data class PillSpec(val label: String, val sort: String, val filter: String)
+        data class FilterPillSpec(val label: String, val filter: String)
         val specs = listOf(
-            PillSpec("最新", "latest", "all"),
-            PillSpec("最常发", "frequent", "all"),
-            PillSpec("仅看收藏⭐", "latest", "starred"),
-            PillSpec("仅看视频", "latest", "video"),
-            PillSpec("仅看GIF", "latest", "gif"),
-            PillSpec("未打标", "latest", "untagged"),
-            PillSpec("按大小", "size", "all"),
+            FilterPillSpec("全部", "all"),
+            FilterPillSpec("⭐ 收藏", "starred"),
+            FilterPillSpec("🎬 视频", "video"),
+            FilterPillSpec("🎞️ GIF", "gif"),
+            FilterPillSpec("🏷️ 未打标", "untagged"),
         )
         for (spec in specs) {
-            val selected = activeSort == spec.sort && activeFilter == spec.filter
+            val selected = activeFilter == spec.filter
             val tv = TextView(activity).apply {
                 text = spec.label
                 textSize = 12f
@@ -1210,9 +1475,9 @@ class GalleryTabController(
                 UiKit.attachSpringPress(this, 0.94f)
                 setOnClickListener {
                     UiKit.hapticTick(this)
-                    if (activeSort == spec.sort && activeFilter == spec.filter) return@setOnClickListener
-                    activeSort = spec.sort
-                    activeFilter = spec.filter
+                    val nextFilter = if (selected && spec.filter != "all") "all" else spec.filter
+                    if (activeFilter == nextFilter) return@setOnClickListener
+                    activeFilter = nextFilter
                     renderSortFilterPills()
                     loadPhotos(reset = true)
                 }
@@ -1229,6 +1494,7 @@ class GalleryTabController(
 
     private fun closeBrowser() {
         exitMultiSelect()
+        setBrowserChromeHidden(false, animate = false)
         albumsLayer.visibility = View.VISIBLE
         val w = (rootView.width.takeIf { it > 0 } ?: activity.resources.displayMetrics.widthPixels).toFloat()
         browserLayer.animate().cancel()
@@ -1241,8 +1507,10 @@ class GalleryTabController(
                 browserLayer.visibility = View.GONE
                 browserLayer.translationX = 0f
                 browserLayer.alpha = 1f
+                syncHostImmersiveState()
             }
             .start()
+        onImmersiveChanged(false)
         clearSearchFocusAndHideKeyboard()
         refreshLibraries(silent = true)
     }
@@ -1251,7 +1519,9 @@ class GalleryTabController(
         multiSelectMode = true
         selectedItems.clear()
         browserSelectBtn.text = "完成"
+        setBrowserChromeHidden(false, animate = true)
         multiBar.visibility = View.VISIBLE
+        syncHostImmersiveState()
         updateMultiBarUi()
         photoAdapter.notifyDataSetChanged()
     }
@@ -1262,6 +1532,7 @@ class GalleryTabController(
         multiDeleteConfirmUntil = 0L
         browserSelectBtn.text = "多选"
         multiBar.visibility = View.GONE
+        syncHostImmersiveState()
         photoAdapter.notifyDataSetChanged()
     }
 
@@ -1274,7 +1545,7 @@ class GalleryTabController(
 
     private fun updateFolderBtnUi() {
         if (selectedFolders.isEmpty()) {
-            browserFolderBtn.text = "📁 全部目录 ▾"
+            browserFolderBtn.text = "📁 目录 ▾"
             browserFolderBtn.background = clickableBg(Color.parseColor("#1E293B"), Color.parseColor("#334155"), Color.parseColor("#334155"), 18)
         } else {
             browserFolderBtn.text = "📁 ${selectedFolders.size}目录 ▾"
@@ -1296,6 +1567,10 @@ class GalleryTabController(
         val foldersSnapshot = selectedFolders.toList()
         if (reset) {
             browserSubTitle.text = "正在加载..."
+            browserScrollDyAccum = 0
+            if (browserChromeHidden) {
+                setBrowserChromeHidden(false, animate = true)
+            }
         }
         ioPool.execute {
             try {
@@ -1325,15 +1600,19 @@ class GalleryTabController(
                     }
                     totalMatches = resp.total
                     hasMorePhotos = photoItems.size < resp.total && resp.items.isNotEmpty()
+                    val sortNote = if (activeSort != "latest") " · ${currentSortOption().shortLabel}" else ""
                     val folderNote = if (foldersSnapshot.isNotEmpty()) " · ${foldersSnapshot.joinToString("/")}" else ""
-                    browserSubTitle.text = "共 ${resp.total} 项 (${resp.latencyMs}ms)$folderNote"
+                    browserSubTitle.text = "共 ${resp.total} 项 (${resp.latencyMs}ms)$sortNote$folderNote"
                     browserEmptyText.visibility = if (photoItems.isEmpty()) View.VISIBLE else View.GONE
                     browserEmptyText.text = when {
-                        filterSnap != "all" -> "当前筛选条件下暂无图片，点「最新」可查看全部"
+                        filterSnap != "all" -> "当前筛选条件下暂无图片，点「全部」可查看所有媒体"
                         q.isNotBlank() || foldersSnapshot.isNotEmpty() -> "未找到匹配的图片，试试换个关键词或清空目录筛选"
                         else -> "这个图库目前还是空的\n可以在「我的 → 本地无损同步」上传或从其它图库复制过来"
                     }
                     photoAdapter.notifyDataSetChanged()
+                    if (reset && photoItems.isNotEmpty()) {
+                        photoGridLm.scrollToPositionWithOffset(0, 0)
+                    }
                 }
             } catch (e: Exception) {
                 mainHandler.post {
@@ -1822,7 +2101,7 @@ class GalleryTabController(
             .start()
         viewerLayer.requestFocus()
         hideKeyboard(viewerLayer)
-        onImmersiveChanged(true)
+        syncHostImmersiveState()
         updateViewerOverlay()
         viewerPager.post {
             if (viewerLayer.visibility == View.VISIBLE && viewerPosition == pos) {
@@ -1848,7 +2127,7 @@ class GalleryTabController(
                 viewerLayer.setBackgroundColor(Color.BLACK)
                 setBackgroundSearchFocusable(true)
                 clearSearchFocusAndHideKeyboard()
-                onImmersiveChanged(false)
+                syncHostImmersiveState()
             }
             .start()
     }

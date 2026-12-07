@@ -237,10 +237,17 @@ object LocalSyncManager {
     private var debounceRunnable: Runnable? = null
 
     fun requiredMediaPermissions(): Array<String> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-        } else {
-            arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.ACCESS_MEDIA_LOCATION,
+            )
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.ACCESS_MEDIA_LOCATION,
+            )
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
     }
 
@@ -296,9 +303,9 @@ object LocalSyncManager {
         }
     }
 
-    private fun hiddenVaultDir(): File {
-        val pics = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
-        return File(pics, HIDDEN_VAULT_NAME)
+    private fun hiddenVaultDir(ctx: Context): File {
+        val base = ctx.getExternalFilesDir(null) ?: ctx.filesDir
+        return File(base, "hidden_vault")
     }
 
     fun getHiddenMediaStats(ctx: Context): HiddenMediaStats {
@@ -1018,8 +1025,11 @@ object LocalSyncManager {
             }
         }
         if (oldPath.isNotBlank()) {
+            val scanTargets = LinkedHashSet<String>()
+            scanTargets.add(oldPath)
+            File(oldPath).parentFile?.absolutePath?.takeIf { it.isNotBlank() }?.let { scanTargets.add(it) }
             try {
-                MediaScannerConnection.scanFile(ctx, arrayOf(oldPath), null, null)
+                MediaScannerConnection.scanFile(ctx, scanTargets.toTypedArray(), null, null)
             } catch (_: Exception) {
             }
         }
@@ -1108,6 +1118,7 @@ object LocalSyncManager {
                 val mode = Prefs.getAutoCleanMode(appCtx)
                 val requireCloud = Prefs.isAutoCleanRequireCloudArchive(appCtx)
                 val includeManual = Prefs.isAutoCleanIncludeManual(appCtx)
+                val useSystemTrash = Prefs.isAutoCleanUseSystemTrash(appCtx)
                 val hasAllFiles = hasAllFilesAccess()
 
                 val eligibleSet = LinkedHashSet<String>()
@@ -1160,7 +1171,7 @@ object LocalSyncManager {
                             needsAllFilesPerm = true
                             continue
                         }
-                        val vaultRoot = hiddenVaultDir()
+                        val vaultRoot = hiddenVaultDir(appCtx)
                         ensureNomediaFile(vaultRoot)
                         val subDir = File(vaultRoot, safeFolderSegment(folder))
                         subDir.mkdirs()
@@ -1183,7 +1194,9 @@ object LocalSyncManager {
                         }
                     } else {
                         // Delete mode (reclaim phone storage)
-                        if (hasAllFiles && origFile != null) {
+                        if (useSystemTrash && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && contentUri != null) {
+                            needsTrashUris.add(contentUri)
+                        } else if (hasAllFiles && origFile != null) {
                             val sz = origFile.length()
                             if (origFile.delete() || !origFile.exists()) {
                                 removeFromMediaStore(appCtx, contentUri, origFile.absolutePath)
@@ -1224,7 +1237,11 @@ object LocalSyncManager {
                 val summary = when {
                     hiddenCount > 0 -> "🙈 已自动隐藏 $hiddenCount 张（从相册隐身，随时可恢复）"
                     deletedCount > 0 -> "🧹 已自动清除 $deletedCount 张，释放 ${formatBytes(freedBytes)}"
-                    needsTrashUris.isNotEmpty() -> "🗑️ 有 ${needsTrashUris.size} 张已达标，可一键移入系统回收站（或开启所有文件权限静默清除）"
+                    needsTrashUris.isNotEmpty() -> if (useSystemTrash) {
+                        "🗑️ 有 ${needsTrashUris.size} 张已达标，点下方「移入回收站」可联动小米相册即时清理"
+                    } else {
+                        "🗑️ 有 ${needsTrashUris.size} 张已达标，可一键移入系统回收站（或开启所有文件权限静默清除）"
+                    }
                     needsAllFilesPerm -> "🛡️ 需开启「所有文件访问」权限才能在后台静默隐藏本地图片"
                     pendingTag > 0 || pendingArchive > 0 -> "⏳ 等待中：${pendingTag} 张待打标 · ${pendingArchive} 张待云盘归档"
                     else -> "✅ 已检查完毕，暂无新的可清理图片"

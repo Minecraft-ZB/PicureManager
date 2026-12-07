@@ -62,6 +62,7 @@ object SyncCenterDialog {
         onSaved: (startSyncNow: Boolean) -> Unit,
     ): Handle {
         val draftFolders = LinkedHashSet(Prefs.getSyncFolders(ctx))
+        val pinnedEmptyFolders = LinkedHashSet(draftFolders)
         val draftImgFormats = LinkedHashSet(Prefs.getSyncImageFormats(ctx))
         val draftVideoFormats = LinkedHashSet(Prefs.getSyncVideoFormats(ctx))
         var allowImages = Prefs.isSyncImagesEnabled(ctx)
@@ -73,6 +74,7 @@ object SyncCenterDialog {
         var autoCleanMode = Prefs.getAutoCleanMode(ctx)
         var autoCleanRequireCloud = Prefs.isAutoCleanRequireCloudArchive(ctx)
         var autoCleanIncludeManual = Prefs.isAutoCleanIncludeManual(ctx)
+        var autoCleanUseSystemTrash = Prefs.isAutoCleanUseSystemTrash(ctx)
         var searchQuery = ""
         var onlySelectedMode = false
         var isScanningAlbums = initialFolders == null
@@ -243,7 +245,12 @@ object SyncCenterDialog {
         val cleanActionsRow = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, UiKit.dp(ctx, 4), 0, UiKit.dp(ctx, 6))
+            setPadding(0, UiKit.dp(ctx, 4), 0, UiKit.dp(ctx, 4))
+        }
+        val cleanTrashActionWrap = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, UiKit.dp(ctx, 2), 0, UiKit.dp(ctx, 4))
+            visibility = View.GONE
         }
 
         fun makeCleanMiniBtn(label: String, bgHex: String, strokeHex: String, textHex: String, onClick: () -> Unit): TextView {
@@ -322,10 +329,23 @@ object SyncCenterDialog {
             isChild = true,
         ) { autoCleanIncludeManual = it }
 
+        val (useSystemTrashRow, _) = UiKit.createSwitchRow(
+            ctx = ctx,
+            title = "走系统回收站删除（联动小米相册）",
+            subtitle = "开启后弹出系统一键移入回收站，可通知小米相册与云相册即时刷新",
+            checked = autoCleanUseSystemTrash,
+            accentColor = UiKit.Colors.BLUE,
+            isChild = true,
+        ) {
+            autoCleanUseSystemTrash = it
+            refreshCleanupCardUiRef?.invoke()
+        }
+
         cleanChildCol.addView(modeSegmentContainer, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = UiKit.dp(ctx, 6) })
         cleanChildCol.addView(modeHintTv)
+        cleanChildCol.addView(useSystemTrashRow)
         cleanChildCol.addView(cloudGuardRow)
         cleanChildCol.addView(includeManualRow)
         cleanChildCol.addView(allFilesPermBtn, LinearLayout.LayoutParams(
@@ -333,6 +353,7 @@ object SyncCenterDialog {
         ).apply { topMargin = UiKit.dp(ctx, 4) })
         cleanChildCol.addView(cleanStatusTv)
         cleanChildCol.addView(cleanActionsRow)
+        cleanChildCol.addView(cleanTrashActionWrap)
 
         cleanChildGroup.addView(cleanChildCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         UiKit.setSectionExpanded(cleanChildGroup, autoCleanEnabled, animate = false)
@@ -353,10 +374,16 @@ object SyncCenterDialog {
                 cleanBadge.background = UiKit.roundedBg(ctx, Color.parseColor("#3D2E0A"), UiKit.Colors.ORANGE, 8)
             }
 
-            modeHintTv.text = if (isDelete) {
-                "说明：确认云端原图无损落盘且打标完成后，清除手机本地文件释放空间。"
+            useSystemTrashRow.visibility = if (isDelete && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                View.VISIBLE
             } else {
-                "说明：确认打标完成后移入隐藏区（.QuBaoBaoHidden + .nomedia），系统相册与微信立刻隐身，随时可一键还原。"
+                View.GONE
+            }
+
+            modeHintTv.text = if (isDelete) {
+                "说明：确认云端原图落盘且打标完成后删除本地文件。若小米相册开启了该目录的云同步，建议打开下方「走系统回收站删除」或关闭该目录云同步。"
+            } else {
+                "说明：移入应用专属私密藏图区，系统相册与微信均不可扫描，随时可一键还原（卸载本应用前请先点「恢复相册」）。"
             }
 
             val needPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !LocalSyncManager.hasAllFilesAccess()
@@ -385,6 +412,7 @@ object SyncCenterDialog {
                 Prefs.setAutoCleanMode(ctx, autoCleanMode)
                 Prefs.setAutoCleanRequireCloudArchive(ctx, autoCleanRequireCloud)
                 Prefs.setAutoCleanIncludeManual(ctx, autoCleanIncludeManual)
+                Prefs.setAutoCleanUseSystemTrash(ctx, autoCleanUseSystemTrash)
                 Prefs.setSyncFolders(ctx, draftFolders)
                 Toast.makeText(ctx, "正在向云端核验已打标图片...", Toast.LENGTH_SHORT).show()
                 LocalSyncManager.runAutoCleanupCheck(ctx, scanExistingSynced = true) { out ->
@@ -422,14 +450,24 @@ object SyncCenterDialog {
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { rightMargin = UiKit.dp(ctx, 8) })
                 cleanActionsRow.addView(purgeBtn)
-            } else if (trashCnt > 0 && onRequestTrashUris != null) {
-                val trashBatchBtn = makeCleanMiniBtn("🗑️ 移入回收站($trashCnt)", "#3D2E0A", "#FF9F0A", "#FFD60A") {
+            }
+
+            cleanTrashActionWrap.removeAllViews()
+            if (trashCnt > 0 && onRequestTrashUris != null) {
+                cleanTrashActionWrap.visibility = View.VISIBLE
+                val trashBatchBtn = makeCleanMiniBtn("🗑️ 一键移入系统回收站（$trashCnt 张 · 联动小米相册）", "#3D2E0A", "#FF9F0A", "#FFD60A") {
                     onRequestTrashUris(LocalSyncManager.lastPendingTrashUris) {
                         LocalSyncManager.markTrashRequestCompleted(ctx)
                         refreshCleanupCardUi()
                     }
+                }.apply {
+                    gravity = Gravity.CENTER
                 }
-                cleanActionsRow.addView(trashBatchBtn)
+                cleanTrashActionWrap.addView(trashBatchBtn, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ))
+            } else {
+                cleanTrashActionWrap.visibility = View.GONE
             }
         }
         refreshCleanupCardUiRef = ::refreshCleanupCardUi
@@ -846,6 +884,7 @@ object SyncCenterDialog {
             Prefs.setAutoCleanMode(ctx, autoCleanMode)
             Prefs.setAutoCleanRequireCloudArchive(ctx, autoCleanRequireCloud)
             Prefs.setAutoCleanIncludeManual(ctx, autoCleanIncludeManual)
+            Prefs.setAutoCleanUseSystemTrash(ctx, autoCleanUseSystemTrash)
             Prefs.setSyncImagesEnabled(ctx, allowImages)
             Prefs.setSyncGifEnabled(ctx, allowGif)
             Prefs.setSyncVideoEnabled(ctx, allowVideo)
@@ -900,11 +939,26 @@ object SyncCenterDialog {
         modalRoot.addView(footer)
 
         // ==================== Reactive Album List Rendering ====================
-        fun sortedList(): List<LocalFolderSummary> = currentFolders.sortedWith(Comparator { a, b ->
-            val aSel = if (draftFolders.contains(a.name)) 1 else 0
-            val bSel = if (draftFolders.contains(b.name)) 1 else 0
-            if (aSel != bSel) bSel.compareTo(aSel) else b.totalCount.compareTo(a.totalCount)
-        })
+        fun sortedList(): List<LocalFolderSummary> {
+            val existingNames = currentFolders.mapTo(HashSet()) { it.name }
+            val merged = ArrayList<LocalFolderSummary>(currentFolders.size + pinnedEmptyFolders.size)
+            merged.addAll(currentFolders)
+            val missingSaved = LinkedHashSet<String>()
+            missingSaved.addAll(draftFolders)
+            missingSaved.addAll(pinnedEmptyFolders)
+            for (savedName in missingSaved) {
+                if (savedName.isNotBlank() && savedName !in existingNames) {
+                    merged.add(LocalFolderSummary(savedName, 0, 0, 0, 0L))
+                }
+            }
+            return merged.sortedWith(Comparator { a, b ->
+                val aSel = if (draftFolders.contains(a.name)) 1 else 0
+                val bSel = if (draftFolders.contains(b.name)) 1 else 0
+                if (aSel != bSel) bSel.compareTo(aSel)
+                else if (a.totalCount != b.totalCount) b.totalCount.compareTo(a.totalCount)
+                else a.name.compareTo(b.name, ignoreCase = true)
+            })
+        }
 
         fun estimateFolderMatchingCount(f: LocalFolderSummary): Int {
             var total = 0
@@ -1009,14 +1063,19 @@ object SyncCenterDialog {
                     ellipsize = TextUtils.TruncateAt.END
                 })
 
-                val metaParts = mutableListOf<String>()
-                if (f.imageCount > 0) metaParts.add("图 ${f.imageCount}" + if (!allowImages || draftImgFormats.isEmpty()) "(已排除)" else "")
-                if (f.gifCount > 0) metaParts.add("GIF ${f.gifCount}" + if (!allowGif) "(已排除)" else "")
-                if (f.videoCount > 0) metaParts.add("视频 ${f.videoCount}" + if (!allowVideo || draftVideoFormats.isEmpty()) "(已排除)" else "")
-                metaParts.add(f.formatSize())
+                val metaText = if (f.totalCount == 0) {
+                    if (isSelected) "0项 · 当前无图（等待新图自动同步）" else "0项 · 当前为空相册"
+                } else {
+                    val metaParts = mutableListOf<String>()
+                    if (f.imageCount > 0) metaParts.add("图 ${f.imageCount}" + if (!allowImages || draftImgFormats.isEmpty()) "(已排除)" else "")
+                    if (f.gifCount > 0) metaParts.add("GIF ${f.gifCount}" + if (!allowGif) "(已排除)" else "")
+                    if (f.videoCount > 0) metaParts.add("视频 ${f.videoCount}" + if (!allowVideo || draftVideoFormats.isEmpty()) "(已排除)" else "")
+                    metaParts.add(f.formatSize())
+                    metaParts.joinToString(" · ")
+                }
 
                 infoCol.addView(TextView(ctx).apply {
-                    text = metaParts.joinToString(" · ")
+                    text = metaText
                     textSize = 11.5f
                     setTextColor(if (isSelected) Color.parseColor("#8EC5FF") else UiKit.Colors.TEXT_SECONDARY)
                     setPadding(0, UiKit.dp(ctx, 2), 0, 0)

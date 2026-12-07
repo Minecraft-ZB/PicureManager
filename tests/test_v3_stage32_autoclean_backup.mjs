@@ -304,8 +304,79 @@ try {
   } finally {
     checkDb.close();
   }
-  console.log('PASS 5/5: Online SQLite+JSON .tar.gz backup integrity & ACL verified');
-  console.log('ALL 5/5 V3 STAGE 3.2 BACKEND TESTS PASSED!');
+  console.log('PASS 5/6: Online SQLite+JSON .tar.gz backup integrity & ACL verified');
+
+  // 6. Smart near-duplicate dedup/upgrade + 6-mode sorting (oldest / uploaded / size_asc)
+  const takenTs = String(Date.now() - 100_000);
+  const smallThumbBuf = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(512), Buffer.from([0xff, 0xd9])]);
+  const fullOrigBuf = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(4096), Buffer.from([0xff, 0xd9])]);
+  const exifDriftBuf = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), crypto.randomBytes(4096), Buffer.from([0xff, 0xd9])]);
+
+  const upSmall = await reqJson('/api/sync/upload', {
+    method: 'POST',
+    body: smallThumbBuf,
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Filename': 'IMG_ID_DUP.jpg',
+      'X-Folder': encodeURIComponent('测试'),
+      'X-Library-Id': libId,
+      'X-Taken-At': takenTs,
+      'X-File-Dhash': 'f0aa8bab85858381',
+    },
+  });
+  assert.equal(upSmall.status, 201);
+  const keptId = upSmall.json.id;
+
+  // Uploading full 4KB original upgrades the 512B cloud thumb IN-PLACE (no duplicate!)
+  const upFull = await reqJson('/api/sync/upload', {
+    method: 'POST',
+    body: fullOrigBuf,
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Filename': 'IMG_ID_DUP.jpg',
+      'X-Folder': encodeURIComponent('测试'),
+      'X-Library-Id': libId,
+      'X-Taken-At': takenTs,
+      'X-File-Dhash': 'f02b8bab85a58381', // Hamming dist = 2
+    },
+  });
+  assert.equal(upFull.status, 200);
+  assert.equal(upFull.json.deduplicated, true);
+  assert.equal(upFull.json.item.id, keptId);
+  assert.equal(upFull.json.item.size_bytes, fullOrigBuf.length);
+
+  // Uploading same-size EXIF-GPS-drift re-hash is deduplicated cleanly!
+  const upDrift = await reqJson('/api/sync/upload', {
+    method: 'POST',
+    body: exifDriftBuf,
+    headers: {
+      'Content-Type': 'image/jpeg',
+      'X-Filename': 'IMG_ID_DUP.jpg',
+      'X-Folder': encodeURIComponent('测试'),
+      'X-Library-Id': libId,
+      'X-Taken-At': takenTs,
+      'X-File-Dhash': 'f02b8bab85a58381',
+    },
+  });
+  assert.equal(upDrift.status, 200);
+  assert.equal(upDrift.json.deduplicated, true);
+
+  // Verify lib has ONLY 3 items (img + video + single upgraded IMG_ID_DUP), and size_asc / oldest / uploaded sorts work!
+  const sSizeAsc = await reqJson(`/api/search?library_id=${libId}&sort=size_asc&q=`);
+  assert.equal(sSizeAsc.status, 200);
+  assert.equal(sSizeAsc.json.total, 3);
+  assert.ok(sSizeAsc.json.items[0].size_bytes <= sSizeAsc.json.items[1].size_bytes);
+  assert.ok(sSizeAsc.json.items[1].size_bytes <= sSizeAsc.json.items[2].size_bytes);
+
+  const sOldest = await reqJson(`/api/search?library_id=${libId}&sort=oldest&q=`);
+  assert.equal(sOldest.status, 200);
+  assert.equal(sOldest.json.items[0].id, keptId, 'oldest taken_at_ms item must be first');
+
+  const sUploaded = await reqJson(`/api/search?library_id=${libId}&sort=uploaded&q=`);
+  assert.equal(sUploaded.status, 200);
+  assert.equal(sUploaded.json.items[0].id, keptId, 'most recently uploaded item must be first');
+  console.log('PASS 6/6: Smart near-duplicate dedup/upgrade & oldest/uploaded/size_asc sorts verified');
+  console.log('ALL 6/6 V3 STAGE 3.2+ BACKEND TESTS PASSED!');
 } finally {
   srv.close();
   mockBridge.close();

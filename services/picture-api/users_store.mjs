@@ -2130,6 +2130,50 @@ export class UsersStore {
       };
     }
 
+    // Smart near-duplicate dedup & lossless upgrade (guards against Android EXIF GPS redaction drift & cloud thumbnails)
+    const nearDup = this.db.findNearDuplicateLibraryItem(lib.id, {
+      origName: assetMeta.orig_name,
+      takenAtMs: assetMeta.taken_at_ms,
+      dhash: assetMeta.dhash,
+      sizeBytes: assetMeta.size_bytes,
+      mediaKind: assetMeta.media_kind,
+    });
+    if (nearDup) {
+      const newSize = Number(assetMeta.size_bytes || 0);
+      const oldSize = Number(nearDup.size_bytes || 0);
+      const newSha = String(assetMeta.sha256 || '').toLowerCase();
+      if (newSize > oldSize * 1.15 && /^[0-9a-f]{64}$/.test(newSha)) {
+        const upgradedRow = {
+          ...nearDup,
+          sha256: newSha,
+          ext: assetMeta.ext || nearDup.ext,
+          mime: assetMeta.mime || nearDup.mime,
+          size_bytes: newSize,
+          w: Number(assetMeta.w || nearDup.w || 0),
+          h: Number(assetMeta.h || nearDup.h || 0),
+          dhash: assetMeta.dhash || nearDup.dhash || '',
+        };
+        this.db.upsertLibraryItem(lib.id, upgradedRow);
+        const blobPath = this.db.getBlobFilePath(newSha, upgradedRow.ext);
+        if (blobPath && fs.existsSync(blobPath)) {
+          this.linkBlobToLibrary(lib.id, nearDup.id, upgradedRow.ext, blobPath);
+        }
+        this.invalidateLibraryCatalog(lib.id);
+        this.recomputeUserUsedBytes(lib.owner_id);
+        this.saveUsers();
+        return {
+          deduplicated: true,
+          upgraded: true,
+          item: indexCatalogRow({ ...upgradedRow, media_origin: 'lib' }, lib.owner_id, lib.id, lib.name),
+        };
+      }
+      return {
+        deduplicated: true,
+        upgraded: false,
+        item: indexCatalogRow({ ...nearDup, media_origin: 'lib' }, lib.owner_id, lib.id, lib.name),
+      };
+    }
+
     const isVideo = assetMeta.media_kind === 'video';
     const wantAi = !isVideo && lib.ai_auto_classify !== false && lib.tag_profile !== 'manual_only';
     const nowMs = Date.now();

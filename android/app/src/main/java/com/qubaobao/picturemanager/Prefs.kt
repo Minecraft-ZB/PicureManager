@@ -29,6 +29,7 @@ object Prefs {
     private const val KEY_AUTO_CLEAN_MODE = "auto_clean_mode"
     private const val KEY_AUTO_CLEAN_REQUIRE_CLOUD = "auto_clean_require_cloud_archive"
     private const val KEY_AUTO_CLEAN_INCLUDE_MANUAL = "auto_clean_include_manual"
+    private const val KEY_AUTO_CLEAN_USE_SYSTEM_TRASH = "auto_clean_use_system_trash"
     private const val KEY_LAST_AUTO_CLEAN_SUMMARY = "last_auto_clean_summary"
     private const val SYNC_CACHE_PREFS = "qubaobao_sync_cache"
     private const val AUTOCLEAN_LEDGER_PREFS = "qubaobao_autoclean_ledger"
@@ -343,6 +344,13 @@ object Prefs {
 
     fun setAutoCleanIncludeManual(ctx: Context, include: Boolean) {
         ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_AUTO_CLEAN_INCLUDE_MANUAL, include).apply()
+    }
+
+    fun isAutoCleanUseSystemTrash(ctx: Context): Boolean =
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).getBoolean(KEY_AUTO_CLEAN_USE_SYSTEM_TRASH, false)
+
+    fun setAutoCleanUseSystemTrash(ctx: Context, enabled: Boolean) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE).edit().putBoolean(KEY_AUTO_CLEAN_USE_SYSTEM_TRASH, enabled).apply()
     }
 
     fun getLastAutoCleanSummary(ctx: Context): String =
