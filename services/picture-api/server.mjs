@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import { runAiDeepSearch, testAiProvider } from './ai_search.mjs';
 import {
   EXT_MIME_MAP,
   LIB_LEGACY_PRIVATE,
@@ -3226,6 +3227,125 @@ export function createAppServer() {
           latency_ms: Date.now() - t0,
           items: page,
         });
+      }
+
+      // ==================== AI Deep Search (Scheme 1: Custom OpenAI API / Scheme 2: Free Singapore Gemini Web) ====================
+
+      if (pathname === '/api/search/ai/test' && req.method === 'POST') {
+        let body = {};
+        try {
+          body = JSON.parse((await readBody(req, 32 * 1024)) || '{}');
+        } catch {
+          return sendJson(res, 400, { ok: false, error: '请求体 JSON 格式错误' });
+        }
+        const provider = String(body.provider || 'openai_api').trim().toLowerCase() === 'gemini_web'
+          ? 'gemini_web'
+          : 'openai_api';
+        try {
+          const out = await testAiProvider({
+            provider,
+            apiUrl: body.api_url || '',
+            apiKey: body.api_key || '',
+            model: body.model || '',
+            coldBridgeUrl: COLD_BRIDGE_URL,
+            coldBridgeToken: COLD_BRIDGE_TOKEN,
+          });
+          return sendJson(res, out.ok ? 200 : 502, out);
+        } catch (err) {
+          return sendJson(res, 400, {
+            ok: false,
+            provider,
+            error: String(err?.message || '连接测试失败').slice(0, 220),
+          });
+        }
+      }
+
+      if (pathname === '/api/search/ai' && req.method === 'POST') {
+        const t0 = Date.now();
+        let body = {};
+        try {
+          body = JSON.parse((await readBody(req, 64 * 1024)) || '{}');
+        } catch {
+          return sendJson(res, 400, { ok: false, error: '请求体 JSON 格式错误' });
+        }
+        const q = String(body.query || body.q || '').trim();
+        if (!q || q.length > 500) {
+          return sendJson(res, 400, { ok: false, error: '请输入 1~500 字的搜图描述' });
+        }
+        const provider = String(body.provider || 'openai_api').trim().toLowerCase() === 'gemini_web'
+          ? 'gemini_web'
+          : 'openai_api';
+        const profileName = String(body.profile_name || (provider === 'gemini_web' ? '新加坡免费 Gemini Web' : '自定义 API')).trim().slice(0, 48);
+        const filterLibId = String(body.library_id || '').trim();
+        const explicitScope = String(body.scope || '').toLowerCase();
+        const rawScope = explicitScope || (filterLibId ? 'all' : 'sample');
+        const scope = !canAccessPrivate
+          ? 'sample'
+          : ['sample', 'private', 'all'].includes(rawScope) ? rawScope : 'sample';
+        const limit = Math.min(40, Math.max(1, Number(body.limit || 24)));
+
+        const activeFolders = Array.isArray(body.folders)
+          ? body.folders.map((s) => String(s || '').trim()).filter(Boolean)
+          : [];
+        const folderSet = activeFolders.length > 0 ? new Set(activeFolders) : null;
+
+        const userItems = getEnabledItemsForAuth(auth, filterLibId);
+        const scopedItems = [];
+        for (const item of userItems) {
+          if (scope === 'sample' && item.scope !== 'sample') continue;
+          if (scope === 'private' && item.scope !== 'private_family') continue;
+          if (folderSet && !folderSet.has(normalizeFolderName(item.folder))) continue;
+          scopedItems.push(item);
+        }
+
+        const libHint = filterLibId
+          ? (usersStore.getLibrary(filterLibId)?.name || '')
+          : activeFolders.length > 0
+            ? `限定目录：${activeFolders.join('、')}`
+            : '';
+
+        try {
+          const aiRes = await runAiDeepSearch({
+            query: q,
+            scopedItems,
+            provider,
+            apiUrl: body.api_url || '',
+            apiKey: body.api_key || '',
+            model: body.model || '',
+            coldBridgeUrl: COLD_BRIDGE_URL,
+            coldBridgeToken: COLD_BRIDGE_TOKEN,
+            libraryHint: libHint,
+            maxResults: limit,
+          });
+          const page = aiRes.picks.map(({ item, score, reasons }) =>
+            formatApiItem(auth, item, score, reasons)
+          );
+          return sendJson(res, 200, {
+            ok: true,
+            q,
+            provider: aiRes.provider,
+            profile_name: profileName,
+            model: aiRes.model,
+            scope,
+            active_folders: activeFolders,
+            explanation: aiRes.explanation,
+            intent_summary: aiRes.intent_summary,
+            expanded_queries: aiRes.expanded_queries,
+            candidate_count: aiRes.candidate_count,
+            fallback_used: Boolean(aiRes.fallback_used),
+            total: page.length,
+            latency_ms: Date.now() - t0,
+            items: page,
+          });
+        } catch (err) {
+          return sendJson(res, 502, {
+            ok: false,
+            provider,
+            profile_name: profileName,
+            error: String(err?.message || 'AI 深度搜图失败').slice(0, 240),
+            latency_ms: Date.now() - t0,
+          });
+        }
       }
 
       // ==================== Authenticated Media Streaming (Strict Library ACL) ====================

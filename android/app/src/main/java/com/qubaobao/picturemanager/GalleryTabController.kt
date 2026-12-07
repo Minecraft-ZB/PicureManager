@@ -128,6 +128,9 @@ class GalleryTabController(
     private var activeQuery: String = ""
     private var activeSort: String = "latest" // latest | oldest | uploaded | size | size_asc | frequent
     private var activeFilter: String = "all"  // all | starred | video | gif | untagged
+    private var isAiResultMode: Boolean = false
+    private var aiSearchSeq: Int = 0
+    private lateinit var browserAiBtn: TextView
     private var selectedFolders: LinkedHashSet<String> = LinkedHashSet()
     private var cachedFolders: List<FolderItem> = emptyList()
     private var multiSelectMode: Boolean = false
@@ -476,15 +479,47 @@ class GalleryTabController(
             textSize = 12.5f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
+            setPadding(dp(11), dp(7), dp(11), dp(7))
             background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), 0, 16)
             setOnClickListener {
                 hideKeyboard(globalSearchInput)
                 openGlobalSearch(globalSearchInput.text.toString().trim())
             }
         }
+        val goAiSearchBtn = TextView(activity).apply {
+            text = "✨ AI"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
+            background = clickableBg(
+                Color.parseColor("#4F46E5"),
+                Color.parseColor("#4338CA"),
+                Color.parseColor("#818CF8"),
+                16
+            )
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                hideKeyboard(globalSearchInput)
+                val q = globalSearchInput.text.toString().trim()
+                if (q.isBlank()) {
+                    Toast.makeText(activity, "请输入抽象描述后再点「✨ AI」（长按可切方案）", Toast.LENGTH_SHORT).show()
+                } else {
+                    openGlobalAiSearch(q)
+                }
+            }
+            setOnLongClickListener {
+                UiKit.hapticTick(this)
+                openAiProfileQuickPickerDialog()
+                true
+            }
+        }
         searchBox.addView(globalSearchInput, LinearLayout.LayoutParams(0, dp(40), 1f))
-        searchBox.addView(goSearchBtn)
+        searchBox.addView(goSearchBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(5) })
+        searchBox.addView(goAiSearchBtn)
         albumsLayer.addView(searchBox, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { setMargins(dp(14), 0, dp(14), dp(10)) })
@@ -1070,7 +1105,7 @@ class GalleryTabController(
             textSize = 12.5f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(11), dp(6), dp(11), dp(6))
             background = clickableBg(Color.parseColor("#0284C7"), Color.parseColor("#0369A1"), 0, 14)
             setOnClickListener {
                 hideKeyboard(browserSearchInput)
@@ -1078,9 +1113,44 @@ class GalleryTabController(
                 loadPhotos(reset = true)
             }
         }
+        browserAiBtn = TextView(activity).apply {
+            text = "✨ AI"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            background = clickableBg(
+                Color.parseColor("#4F46E5"),
+                Color.parseColor("#4338CA"),
+                Color.parseColor("#818CF8"),
+                14
+            )
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                hideKeyboard(browserSearchInput)
+                val q = browserSearchInput.text.toString().trim()
+                if (q.isBlank()) {
+                    Toast.makeText(activity, "请输入抽象描述后再点「✨ AI」（长按可切方案）", Toast.LENGTH_SHORT).show()
+                } else {
+                    runAiDeepSearchInBrowser(q)
+                }
+            }
+            setOnLongClickListener {
+                UiKit.hapticTick(this)
+                openAiProfileQuickPickerDialog {
+                    val q = browserSearchInput.text.toString().trim()
+                    if (q.isNotBlank()) runAiDeepSearchInBrowser(q)
+                }
+                true
+            }
+        }
         searchRow.addView(browserSearchInput, LinearLayout.LayoutParams(0, dp(36), 1f))
         searchRow.addView(clearSearchBtn)
-        searchRow.addView(doSearchBtn)
+        searchRow.addView(doSearchBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(5) })
+        searchRow.addView(browserAiBtn)
         toolBar.addView(searchRow)
 
         // Row 2: Folder Filter + Independent Sort Dropdown + Grid Columns Control
@@ -1336,6 +1406,166 @@ class GalleryTabController(
         loadPhotos(reset = true)
     }
 
+    private fun openGlobalAiSearch(query: String) {
+        activeLibrary = null
+        isGlobalSearchMode = true
+        activeQuery = query
+        activeSort = "latest"
+        activeFilter = "all"
+        selectedFolders.clear()
+        cachedFolders = emptyList()
+        browserSearchInput.setText(query)
+        browserSearchInput.hint = "在全部已启用图库中搜索或用 ✨ AI 深度搜图..."
+        browserTitle.text = "✨ AI 搜图：$query"
+        browserSettingsBtn.visibility = View.GONE
+        updateFolderBtnUi()
+        updateSortBtnUi()
+        renderSortFilterPills()
+        exitMultiSelect()
+
+        animatePushBrowser()
+        clearSearchFocusAndHideKeyboard()
+        runAiDeepSearchInBrowser(query)
+    }
+
+    private fun openAiProfileQuickPickerDialog(afterPick: (() -> Unit)? = null) {
+        val profiles = Prefs.getAiSearchProfiles(activity)
+        val active = Prefs.getActiveAiSearchProfile(activity)
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(18), dp(18), dp(14))
+        }
+        card.addView(TextView(activity).apply {
+            text = "✨ 切换 AI 深度搜图方案"
+            textSize = 17f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(2), 0, dp(2), dp(4))
+        })
+        card.addView(TextView(activity).apply {
+            text = "可在「设置 → AI 深度搜图方案」中新增或编辑自定义 API 与免费方案"
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(dp(2), 0, dp(2), dp(12))
+        })
+
+        var dlgRef: AlertDialog? = null
+        for (p in profiles) {
+            val selected = p.id == active.id
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(13), dp(10), dp(13), dp(10))
+                background = UiKit.clickableBg(
+                    activity,
+                    if (selected) Color.parseColor("#1D1B3A") else UiKit.Colors.SURFACE_INSET,
+                    UiKit.Colors.SURFACE_CARD_PRESSED,
+                    if (selected) Color.parseColor("#818CF8") else UiKit.Colors.SEPARATOR,
+                    12
+                )
+                UiKit.attachSpringPress(this, 0.98f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    Prefs.setActiveAiSearchProfileId(activity, p.id)
+                    dlgRef?.dismiss()
+                    Toast.makeText(activity, "✅ 已切换 AI 方案：${p.name}", Toast.LENGTH_SHORT).show()
+                    afterPick?.invoke()
+                }
+            }
+            row.addView(TextView(activity).apply {
+                text = if (selected) "✓ ${p.name}" else p.name
+                textSize = 14f
+                setTextColor(if (selected) Color.WHITE else UiKit.Colors.TEXT_PRIMARY)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            row.addView(TextView(activity).apply {
+                text = p.subtitle()
+                textSize = 11.5f
+                setTextColor(if (selected) Color.parseColor("#C7D2FE") else UiKit.Colors.TEXT_SECONDARY)
+                setPadding(0, dp(3), 0, 0)
+            })
+            card.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) })
+        }
+        dlgRef = UiKit.showDarkCardDialog(activity, card, widthRatio = 0.88f)
+    }
+
+    private fun runAiDeepSearchInBrowser(query: String) {
+        val url = Prefs.getServerUrl(activity)
+        val tok = Prefs.getApiToken(activity)
+        if (url.isBlank() || tok.isBlank()) return
+        val cleanQ = query.trim()
+        if (cleanQ.isEmpty()) return
+        val profile = Prefs.getActiveAiSearchProfile(activity)
+        if (profile.isCustomApi() && (profile.apiUrl.isBlank() || profile.apiKey.isBlank())) {
+            Toast.makeText(activity, "当前方案「${profile.name}」未填 API 地址或密钥，请切换或前往设置填写", Toast.LENGTH_LONG).show()
+            openAiProfileQuickPickerDialog { runAiDeepSearchInBrowser(cleanQ) }
+            return
+        }
+        activeQuery = cleanQ
+        isAiResultMode = true
+        isLoadingPhotos = true
+        hasMorePhotos = false
+        val seq = ++aiSearchSeq
+        val libId = activeLibrary?.id ?: ""
+        val foldersSnap = selectedFolders.toList()
+        if (isGlobalSearchMode) {
+            browserTitle.text = "✨ AI 搜图：$cleanQ"
+        }
+        val eta = if (profile.isCustomApi()) "约3~10秒" else "约15~40秒"
+        browserSubTitle.text = "✨ 正在用「${profile.name}」深度搜图（$eta）..."
+        if (::browserAiBtn.isInitialized) browserAiBtn.text = "✨ …"
+        browserScrollDyAccum = 0
+        if (browserChromeHidden) setBrowserChromeHidden(false, animate = true)
+
+        Thread {
+            try {
+                val res = ApiClient.aiSearch(
+                    serverUrl = url,
+                    token = tok,
+                    query = cleanQ,
+                    profile = profile,
+                    scope = "all",
+                    folders = foldersSnap,
+                    libraryId = libId,
+                    limit = 24,
+                )
+                mainHandler.post {
+                    if (seq != aiSearchSeq) return@post
+                    isLoadingPhotos = false
+                    if (::browserAiBtn.isInitialized) browserAiBtn.text = "✨ AI"
+                    photoItems.clear()
+                    photoItems.addAll(res.items)
+                    totalMatches = res.items.size
+                    hasMorePhotos = false
+                    val secText = if (res.latencyMs >= 1000) String.format("%.1fs", res.latencyMs / 1000.0) else "${res.latencyMs}ms"
+                    val exp = res.explanation.ifBlank { res.intentSummary }
+                    browserSubTitle.text = if (exp.isNotBlank()) {
+                        "✨ ${res.total}项 ($secText) · $exp"
+                    } else {
+                        "✨ AI(${res.profileName}) · 共 ${res.total} 项 ($secText)"
+                    }
+                    browserEmptyText.visibility = if (photoItems.isEmpty()) View.VISIBLE else View.GONE
+                    browserEmptyText.text = "AI 深度搜图暂未找到匹配图片\n${res.explanation.ifBlank { "试试换一种描述或长按「✨ AI」切换模型方案" }}"
+                    photoAdapter.notifyDataSetChanged()
+                    if (photoItems.isNotEmpty()) {
+                        photoGridLm.scrollToPositionWithOffset(0, 0)
+                    }
+                }
+            } catch (e: Exception) {
+                mainHandler.post {
+                    if (seq != aiSearchSeq) return@post
+                    isLoadingPhotos = false
+                    if (::browserAiBtn.isInitialized) browserAiBtn.text = "✨ AI"
+                    val err = e.message?.take(60) ?: "请求异常"
+                    browserSubTitle.text = "❌ AI 搜图失败：$err"
+                    Toast.makeText(activity, "AI 搜图失败：$err", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
     private fun currentSortOption(): SortOption {
         return sortOptions.firstOrNull { it.key == activeSort } ?: sortOptions.first()
     }
@@ -1558,6 +1788,12 @@ class GalleryTabController(
         val tok = Prefs.getApiToken(activity)
         if (url.isBlank() || tok.isBlank()) return
         if (isLoadingPhotos && !reset) return
+        if (isAiResultMode && !reset) return
+        if (reset) {
+            isAiResultMode = false
+            aiSearchSeq++
+            if (::browserAiBtn.isInitialized) browserAiBtn.text = "✨ AI"
+        }
         isLoadingPhotos = true
         val offset = if (reset) 0 else photoItems.size
         val libId = activeLibrary?.id ?: ""
@@ -1606,7 +1842,7 @@ class GalleryTabController(
                     browserEmptyText.visibility = if (photoItems.isEmpty()) View.VISIBLE else View.GONE
                     browserEmptyText.text = when {
                         filterSnap != "all" -> "当前筛选条件下暂无图片，点「全部」可查看所有媒体"
-                        q.isNotBlank() || foldersSnapshot.isNotEmpty() -> "未找到匹配的图片，试试换个关键词或清空目录筛选"
+                        q.isNotBlank() || foldersSnapshot.isNotEmpty() -> "未找到匹配的图片，试试换个关键词，或点右上角「✨ AI」用自然语言深度搜图"
                         else -> "这个图库目前还是空的\n可以在「我的 → 本地无损同步」上传或从其它图库复制过来"
                     }
                     photoAdapter.notifyDataSetChanged()

@@ -56,6 +56,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var homeGalleryCardSub: TextView
     private lateinit var accountSummaryText: TextView
     private lateinit var accountActionRow: LinearLayout
+    private lateinit var aiProfilesListBox: LinearLayout
+    private lateinit var aiActiveBadgeTv: TextView
     private lateinit var localSyncBtn: TextView
     private lateinit var trashBtn: TextView
     private lateinit var settingsSyncProgressCard: SyncProgressCardView
@@ -147,6 +149,9 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         refreshPermissionBadges()
         renderSyncButtonUi()
+        if (::aiProfilesListBox.isInitialized) {
+            renderAiProfilesUi()
+        }
         activeSyncDialogHandle?.refreshCleanupUi?.invoke()
         if (Prefs.isConfigured(this)) {
             refreshAccountProfileAsync()
@@ -789,6 +794,72 @@ class MainActivity : AppCompatActivity() {
         renderAutoClearUi(false)
 
         settingsRoot.addView(autoClearCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(16) })
+
+        // Section 2B: ✨ AI Deep Search Named Profiles (Scheme 1 Custom API + Scheme 2 Free Gemini Web)
+        settingsRoot.addView(UiKit.createSectionHeader(this, "✨ AI 深度搜图方案"))
+        val aiCard = UiKit.createGroupedCard(this, padH = 14, padV = 14)
+
+        val aiHdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        val aiHdrCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        aiHdrCol.addView(TextView(this).apply {
+            text = "自然语言兜底搜图（可命名保存多套方案）"
+            textSize = 14.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        })
+        aiActiveBadgeTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#A5B4FC"))
+            setPadding(0, dp(2), 0, 0)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        aiHdrCol.addView(aiActiveBadgeTv)
+
+        val addAiProfileBtn = TextView(this).apply {
+            text = "＋ 新增方案"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            background = UiKit.clickableBg(
+                this@MainActivity,
+                Color.parseColor("#4F46E5"),
+                Color.parseColor("#4338CA"),
+                Color.parseColor("#818CF8"),
+                11
+            )
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                openAiProfileEditorDialog(editing = null)
+            }
+        }
+        aiHdr.addView(aiHdrCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        aiHdr.addView(addAiProfileBtn)
+        aiCard.addView(aiHdr)
+
+        aiCard.addView(TextView(this).apply {
+            text = "支持方案一（自定义 OpenAI 兼容 API：填 API 地址与密钥）与方案二（新加坡免费 Gemini Web），每种方案均可命名保存多条，点击即可切换默认方案。"
+            textSize = 11.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+            setPadding(0, 0, 0, dp(10))
+        })
+
+        aiProfilesListBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        aiCard.addView(aiProfilesListBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        renderAiProfilesUi()
+
+        settingsRoot.addView(aiCard, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(16) })
 
@@ -1493,6 +1564,386 @@ class MainActivity : AppCompatActivity() {
         if (lp.running || lp.message != "未同步") {
             renderSyncProgress(lp)
         }
+    }
+
+    private fun renderAiProfilesUi() {
+        if (!::aiProfilesListBox.isInitialized) return
+        val profiles = Prefs.getAiSearchProfiles(this)
+        val active = Prefs.getActiveAiSearchProfile(this)
+        val activeKindTag = if (active.isCustomApi()) "方案一·API" else "方案二·免费Web"
+        aiActiveBadgeTv.text = "当前默认：${active.name}（$activeKindTag）"
+
+        aiProfilesListBox.removeAllViews()
+        profiles.forEachIndexed { idx, prof ->
+            val isSelected = prof.id == active.id
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(11), dp(10), dp(10), dp(10))
+                background = UiKit.clickableBg(
+                    this@MainActivity,
+                    if (isSelected) Color.parseColor("#1D1B3A") else UiKit.Colors.SURFACE_INSET,
+                    UiKit.Colors.SURFACE_CARD_PRESSED,
+                    if (isSelected) Color.parseColor("#818CF8") else UiKit.Colors.SEPARATOR,
+                    12
+                )
+                UiKit.attachSpringPress(this, 0.98f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    if (!isSelected) {
+                        Prefs.setActiveAiSearchProfileId(this@MainActivity, prof.id)
+                        renderAiProfilesUi()
+                        Toast.makeText(this@MainActivity, "✅ 已切换默认 AI 搜图方案：${prof.name}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+
+            val radioTv = TextView(this).apply {
+                text = if (isSelected) "✓" else ""
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                background = UiKit.roundedBg(
+                    this@MainActivity,
+                    if (isSelected) Color.parseColor("#6366F1") else Color.TRANSPARENT,
+                    if (isSelected) Color.parseColor("#A5B4FC") else UiKit.Colors.TEXT_TERTIARY,
+                    11
+                )
+            }
+            row.addView(radioTv, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(10) })
+
+            val infoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val titleRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(TextView(this).apply {
+                text = prof.name
+                textSize = 13.5f
+                setTextColor(if (isSelected) Color.WHITE else UiKit.Colors.TEXT_PRIMARY)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+
+            titleRow.addView(TextView(this).apply {
+                text = if (prof.isCustomApi()) "方案一 API" else "方案二 免费"
+                textSize = 10.5f
+                setTextColor(if (prof.isCustomApi()) Color.parseColor("#93C5FD") else Color.parseColor("#6EE7B7"))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = UiKit.roundedBg(
+                    this@MainActivity,
+                    if (prof.isCustomApi()) Color.parseColor("#172554") else Color.parseColor("#064E3B"),
+                    if (prof.isCustomApi()) Color.parseColor("#3B82F6") else Color.parseColor("#10B981"),
+                    7
+                )
+            })
+            infoCol.addView(titleRow)
+
+            infoCol.addView(TextView(this).apply {
+                text = prof.subtitle()
+                textSize = 11.5f
+                setTextColor(if (isSelected) Color.parseColor("#C7D2FE") else UiKit.Colors.TEXT_SECONDARY)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            })
+            row.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+
+            val editBtn = TextView(this).apply {
+                text = "编辑"
+                textSize = 12f
+                setTextColor(Color.parseColor("#E0E7FF"))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = UiKit.clickableBg(
+                    this@MainActivity,
+                    Color.parseColor("#252836"),
+                    Color.parseColor("#373B4E"),
+                    Color.parseColor("#3E445B"),
+                    9
+                )
+                UiKit.attachSpringPress(this, 0.94f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    openAiProfileEditorDialog(editing = prof)
+                }
+            }
+            row.addView(editBtn)
+
+            aiProfilesListBox.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (idx < profiles.lastIndex) bottomMargin = dp(8)
+            })
+        }
+    }
+
+    private fun openAiProfileEditorDialog(editing: AiSearchProfile?) {
+        val isNew = editing == null
+        var selectedProvider = editing?.provider ?: Prefs.AI_PROVIDER_OPENAI
+        val canDelete = !isNew && Prefs.getAiSearchProfiles(this).size > 1
+
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+        }
+        scroll.addView(card)
+
+        card.addView(TextView(this).apply {
+            text = if (isNew) "✨ 新增 AI 深度搜图方案" else "✨ 编辑 AI 搜图方案"
+            textSize = 17.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(4))
+        })
+        card.addView(TextView(this).apply {
+            text = "可为不同大模型接口或免费通道分别命名保存，搜图时自由切换。"
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        // Segmented Provider Switch: Scheme 1 (Custom API) vs Scheme 2 (Free Gemini Web)
+        val segWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_INSET, UiKit.Colors.SEPARATOR, 12)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+        }
+        val tabApi = TextView(this).apply {
+            text = "方案一：自定义 API"
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val tabWeb = TextView(this).apply {
+            text = "方案二：免费 Gemini Web"
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        segWrap.addView(tabApi, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(4) })
+        segWrap.addView(tabWeb, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(segWrap, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        fun makeFieldLabel(title: String): TextView = TextView(this).apply {
+            text = title
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(2), 0, 0, dp(4))
+        }
+
+        card.addView(makeFieldLabel("方案名称（用于保存和切换）"))
+        val nameEt = UiKit.createDarkInput(
+            this,
+            "例如：DeepSeek-V3 / 通义千问 / 免费 Gemini",
+            editing?.name.orEmpty(),
+        )
+        card.addView(nameEt, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        // Scheme 1 Fields: API URL + API Key + Optional Model
+        val apiFieldsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        apiFieldsBox.addView(makeFieldLabel("API 地址（OpenAI 兼容接口）"))
+        val apiUrlEt = UiKit.createDarkInput(
+            this,
+            "如 https://api.deepseek.com/v1",
+            editing?.apiUrl.orEmpty(),
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
+        )
+        apiFieldsBox.addView(apiUrlEt, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        apiFieldsBox.addView(makeFieldLabel("API 密钥（仅保存在本机，不落盘日志）"))
+        val apiKeyEt = UiKit.createDarkInput(
+            this,
+            "例如 sk-xxxxxxxxxxxxxxxx",
+            editing?.apiKey.orEmpty(),
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        )
+        apiFieldsBox.addView(apiKeyEt, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        apiFieldsBox.addView(makeFieldLabel("模型名称（选填，留空自动识别）"))
+        val modelEt = UiKit.createDarkInput(
+            this,
+            "如 deepseek-chat / qwen-plus / gpt-4o-mini",
+            editing?.model.orEmpty(),
+        )
+        apiFieldsBox.addView(modelEt, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+        card.addView(apiFieldsBox)
+
+        // Scheme 2 Info Box: Free Singapore Gemini Web
+        val webInfoBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(this@MainActivity, Color.parseColor("#0B2622"), Color.parseColor("#10B981"), 12)
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+        }
+        webInfoBox.addView(TextView(this).apply {
+            text = "🌐 新加坡免费 Gemini Web 通道（0费用）"
+            textSize = 13f
+            setTextColor(Color.parseColor("#6EE7B7"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(4))
+        })
+        webInfoBox.addView(TextView(this).apply {
+            text = "通过新加坡服务器已登录的免费 Gemini 网页执行深度搜图，无需 API 地址与密钥；与后台识图自动排队互斥不打架。单次深搜约 15~40 秒，同样支持自定义命名保存。"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#D1FAE5"))
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+        })
+        card.addView(webInfoBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        val testStatusTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            visibility = View.GONE
+            setPadding(dp(2), dp(2), dp(2), dp(10))
+        }
+        card.addView(testStatusTv)
+
+        fun renderProviderTabs() {
+            val isApi = selectedProvider == Prefs.AI_PROVIDER_OPENAI
+            tabApi.setTextColor(if (isApi) Color.WHITE else UiKit.Colors.TEXT_SECONDARY)
+            tabApi.background = if (isApi) UiKit.roundedBg(this@MainActivity, Color.parseColor("#4F46E5"), Color.parseColor("#818CF8"), 9) else null
+            tabWeb.setTextColor(if (!isApi) Color.WHITE else UiKit.Colors.TEXT_SECONDARY)
+            tabWeb.background = if (!isApi) UiKit.roundedBg(this@MainActivity, Color.parseColor("#059669"), Color.parseColor("#34D399"), 9) else null
+            apiFieldsBox.visibility = if (isApi) View.VISIBLE else View.GONE
+            webInfoBox.visibility = if (!isApi) View.VISIBLE else View.GONE
+        }
+        tabApi.setOnClickListener {
+            UiKit.hapticTick(it)
+            selectedProvider = Prefs.AI_PROVIDER_OPENAI
+            renderProviderTabs()
+        }
+        tabWeb.setOnClickListener {
+            UiKit.hapticTick(it)
+            selectedProvider = Prefs.AI_PROVIDER_GEMINI_WEB
+            if (nameEt.text.toString().trim().isEmpty()) {
+                nameEt.setText("新加坡免费 Gemini Web")
+            }
+            renderProviderTabs()
+        }
+        renderProviderTabs()
+
+        fun buildDraftProfile(requireName: Boolean): AiSearchProfile? {
+            val nm = nameEt.text.toString().trim()
+            if (requireName && nm.isEmpty()) {
+                Toast.makeText(this@MainActivity, "请先填写方案名称", Toast.LENGTH_SHORT).show()
+                return null
+            }
+            val u = apiUrlEt.text.toString().trim()
+            val k = apiKeyEt.text.toString().trim()
+            val m = modelEt.text.toString().trim()
+            if (selectedProvider == Prefs.AI_PROVIDER_OPENAI) {
+                if (!u.startsWith("http://") && !u.startsWith("https://")) {
+                    Toast.makeText(this@MainActivity, "请填写以 http:// 或 https:// 开头的 API 地址", Toast.LENGTH_SHORT).show()
+                    return null
+                }
+                if (k.length < 4) {
+                    Toast.makeText(this@MainActivity, "请填写有效的 API 密钥", Toast.LENGTH_SHORT).show()
+                    return null
+                }
+            }
+            return AiSearchProfile(
+                id = editing?.id.orEmpty(),
+                name = nm.ifBlank { if (selectedProvider == Prefs.AI_PROVIDER_GEMINI_WEB) "免费 Gemini Web" else "自定义 API" },
+                provider = selectedProvider,
+                apiUrl = u,
+                apiKey = k,
+                model = m,
+            )
+        }
+
+        // Row 1: Test Connectivity Button
+        val testConnBtn = UiKit.createButton(this, "⚡ 测试连通性", "#1E293B", "#2B3A52", "#475569", "#7DD3FC", 12) {
+            val serverUrl = Prefs.getServerUrl(this@MainActivity)
+            val tok = Prefs.getApiToken(this@MainActivity)
+            if (serverUrl.isBlank() || tok.isBlank()) {
+                Toast.makeText(this@MainActivity, "请先配置并登录图库服务器", Toast.LENGTH_SHORT).show()
+                return@createButton
+            }
+            val draft = buildDraftProfile(requireName = false) ?: return@createButton
+            testStatusTv.visibility = View.VISIBLE
+            testStatusTv.text = "⏳ 正在测试连通性..."
+            testStatusTv.setTextColor(UiKit.Colors.BLUE)
+            Thread {
+                try {
+                    val res = ApiClient.testAiSearchProfile(serverUrl, tok, draft)
+                    runOnUiThread {
+                        if (res.ok) {
+                            testStatusTv.text = "✅ ${res.message.ifBlank { "连通成功（${res.model} · ${res.latencyMs}ms）" }}"
+                            testStatusTv.setTextColor(UiKit.Colors.GREEN)
+                        } else {
+                            testStatusTv.text = "❌ ${res.error.ifBlank { "连通失败" }}"
+                            testStatusTv.setTextColor(UiKit.Colors.RED)
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        testStatusTv.text = "❌ 测试异常：${e.message?.take(80)}"
+                        testStatusTv.setTextColor(UiKit.Colors.RED)
+                    }
+                }
+            }.start()
+        }
+        card.addView(testConnBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        ).apply { bottomMargin = dp(10) })
+
+        // Row 2: Cancel / (Optional Delete) / Save Profile
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(this, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) {
+            dlgRef?.dismiss()
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(8) })
+
+        if (canDelete && editing != null) {
+            val delBtn = UiKit.createButton(this, "删除", "#5C1B1B", "#7F1D1D", "#F87171", "#FCA5A5", 12) {
+                UiKit.showConfirmDialog(
+                    ctx = this@MainActivity,
+                    title = "删除 AI 搜图方案",
+                    message = "确定删除「${editing.name}」吗？",
+                    confirmLabel = "删除",
+                    destructive = true,
+                ) {
+                    Prefs.deleteAiSearchProfile(this@MainActivity, editing.id)
+                    renderAiProfilesUi()
+                    dlgRef?.dismiss()
+                    Toast.makeText(this@MainActivity, "已删除方案「${editing.name}」", Toast.LENGTH_SHORT).show()
+                }
+            }
+            btnRow.addView(delBtn, LinearLayout.LayoutParams(0, dp(44), 0.75f).apply { rightMargin = dp(8) })
+        }
+
+        val saveBtn = UiKit.createButton(this, "💾 保存方案", "#4F46E5", "#4338CA", "#818CF8", "#FFFFFF", 12) {
+            val draft = buildDraftProfile(requireName = true) ?: return@createButton
+            val saved = Prefs.saveAiSearchProfile(this@MainActivity, draft, setActive = isNew)
+            renderAiProfilesUi()
+            dlgRef?.dismiss()
+            Toast.makeText(this@MainActivity, "✅ 已保存方案「${saved.name}」", Toast.LENGTH_SHORT).show()
+        }
+        btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(44), 1.35f))
+        card.addView(btnRow)
+
+        dlgRef = UiKit.showDarkCardDialog(this, scroll, widthRatio = 0.92f)
     }
 
     private fun confirmResetSendStats() {

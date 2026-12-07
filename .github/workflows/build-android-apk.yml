@@ -29,10 +29,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Check server.mjs & index.html inline JS syntax
+      - name: Check server.mjs, ai_search.mjs & index.html inline JS syntax
         run: |
           node --check services/picture-api/server.mjs
+          node --check services/picture-api/ai_search.mjs
           node --check src/search/fuzzy_search.mjs
+          node tests/test_v3_stage35_ai_search.mjs
           node -e "
             const fs = require('node:fs');
             const html = fs.readFileSync('services/picture-api/public/index.html', 'utf8');

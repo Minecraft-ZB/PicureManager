@@ -237,7 +237,90 @@ def rclone_stat(remote: str, key: str):
     return None
 
 
-def make_bridge_handler(remote: str, bridge_token: str, pack_index=None, private_index=None):
+def _load_web_tagger_module():
+    """Lazy-imports sg_web_tagger from sibling directory or PM_WEB_TAGGER_DIR for free Gemini Web text queries."""
+    cand_dirs = [
+        os.environ.get("PM_WEB_TAGGER_DIR", "").strip(),
+        "/opt/apps/picturemanager/web_tagger",
+        str(Path(__file__).resolve().parent.parent / "tagger"),
+    ]
+    for d in cand_dirs:
+        if not d:
+            continue
+        p = Path(d) / "sg_web_tagger.py"
+        if p.is_file():
+            if d not in sys.path:
+                sys.path.insert(0, d)
+            import sg_web_tagger  # type: ignore
+            return sg_web_tagger
+    raise RuntimeError("sg_web_tagger.py not found on Singapore host")
+
+
+def run_gemini_web_text_query(
+    prompt: str = "",
+    probe_only: bool = False,
+    fresh_chat: bool = True,
+    timeout_sec: int = 75,
+    preferred_models: list = None,
+) -> dict:
+    """Runs a text-only prompt (or fast login probe) via loopback Gemini Web CDP under the shared exclusive lock."""
+    wt = _load_web_tagger_module()
+    cdp_host = os.environ.get("PM_CDP_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    cdp_port = int(os.environ.get("PM_CDP_PORT", "9222") or "9222")
+    default_models = [
+        m.strip()
+        for m in os.environ.get("PM_AI_WEB_MODELS", "快速,Fast,2.5 Flash,Flash").split(",")
+        if m.strip()
+    ]
+    models = preferred_models if isinstance(preferred_models, list) and preferred_models else default_models
+    t0 = time.time()
+    cdp = wt.GeminiWebCdpSession(cdp_host, cdp_port)
+    try:
+        with wt.cdp_exclusive_lock():
+            cdp.connect(ensure_gemini_tab=True)
+            if probe_only:
+                p = cdp.probe()
+                needs_human = str(p.get("needs_human") or "").strip()
+                logged_in = bool(p.get("loggedIn")) and not needs_human
+                return {
+                    "ok": logged_in,
+                    "probe_only": True,
+                    "logged_in": logged_in,
+                    "model": str(p.get("modelText") or "Gemini Web"),
+                    "needs_human": needs_human,
+                    "latency_ms": int((time.time() - t0) * 1000),
+                }
+
+            clean_prompt = str(prompt or "").strip()
+            if not clean_prompt:
+                raise ValueError("prompt is required")
+            if fresh_chat:
+                cdp.open_fresh_chat(preferred_models=models)
+            else:
+                p = cdp.probe()
+                if p.get("needs_human"):
+                    raise wt.NeedsHumanError(p["needs_human"])
+                if not p.get("loggedIn"):
+                    cdp.open_fresh_chat(preferred_models=models)
+                elif models:
+                    cdp.ensure_web_model(models)
+            p_now = cdp.probe()
+            model_label = str(p_now.get("modelText") or "Gemini Web")
+            reply = cdp.send_prompt_and_wait(clean_prompt, timeout_sec=max(15, min(120, int(timeout_sec))))
+            return {
+                "ok": True,
+                "text": reply,
+                "model": model_label,
+                "latency_ms": int((time.time() - t0) * 1000),
+            }
+    finally:
+        try:
+            cdp.close()
+        except Exception:
+            pass
+
+
+def make_bridge_handler(remote: str, bridge_token: str, pack_index=None, private_index=None, ai_text_fn=None):
     if pack_index is None:
         default_idx_paths = [
             os.environ.get("PM_SAMPLES_PACK_INDEX", "/opt/apps/picturemanager/cold_bridge/samples_pack_index.json").strip(),
@@ -249,6 +332,7 @@ def make_bridge_handler(remote: str, bridge_token: str, pack_index=None, private
             os.environ.get("PM_PRIVATE_REL_INDEX", "/opt/apps/picturemanager/cold_bridge/private_rel_index.json").strip(),
         ]
         private_index = PrivateRelIndex(default_priv_paths)
+    run_ai_text = ai_text_fn or run_gemini_web_text_query
 
     class BridgeHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -272,6 +356,67 @@ def make_bridge_handler(remote: str, bridge_token: str, pack_index=None, private
                     self.wfile.write(body)
                 return False
             return True
+
+        def _send_json(self, status: int, obj: dict):
+            body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def do_POST(self):
+            parsed = urllib.parse.urlparse(self.path)
+            if not self._check_auth():
+                return
+            if parsed.path != "/ai/text":
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
+            try:
+                clen = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                clen = 0
+            if clen < 0 or clen > 128 * 1024:
+                self._send_json(413, {"ok": False, "error": "Prompt body too large"})
+                return
+            raw = self.rfile.read(clen) if clen > 0 else b"{}"
+            try:
+                body = json.loads(raw.decode("utf-8") or "{}")
+            except Exception:
+                self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
+                return
+
+            probe_only = bool(body.get("probe_only"))
+            prompt = str(body.get("prompt") or "")
+            fresh_chat = body.get("fresh_chat", True) is not False
+            timeout_sec = int(body.get("timeout_sec") or 75)
+            preferred_models = body.get("preferred_models") if isinstance(body.get("preferred_models"), list) else None
+            if not probe_only and (not prompt.strip() or len(prompt) > 36000):
+                self._send_json(400, {"ok": False, "error": "prompt must be 1..36000 chars"})
+                return
+
+            try:
+                res = run_ai_text(
+                    prompt=prompt,
+                    probe_only=probe_only,
+                    fresh_chat=fresh_chat,
+                    timeout_sec=timeout_sec,
+                    preferred_models=preferred_models,
+                )
+                self._send_json(200, res)
+            except Exception as exc:
+                cls_name = exc.__class__.__name__
+                is_human = cls_name == "NeedsHumanError"
+                status = 503 if cls_name in ("NeedsHumanError", "CdpUnavailableError", "TimeoutError") else 500
+                self._send_json(
+                    status,
+                    {
+                        "ok": False,
+                        "error": str(exc)[:260],
+                        "needs_human": is_human,
+                    },
+                )
 
         def do_HEAD(self):
             self._handle_get(head_only=True)

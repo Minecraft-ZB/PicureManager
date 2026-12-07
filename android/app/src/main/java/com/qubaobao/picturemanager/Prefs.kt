@@ -1,7 +1,41 @@
 package com.qubaobao.picturemanager
 
 import android.content.Context
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URI
+
+data class AiSearchProfile(
+    val id: String,
+    val name: String,
+    val provider: String, // openai_api | gemini_web
+    val apiUrl: String = "",
+    val apiKey: String = "",
+    val model: String = "",
+) {
+    fun isCustomApi(): Boolean = provider == Prefs.AI_PROVIDER_OPENAI
+
+    fun shortHost(): String {
+        if (!isCustomApi()) return "新加坡免费通道"
+        return try {
+            val h = URI(apiUrl.trim()).host.orEmpty()
+            if (h.isNotBlank()) h else apiUrl.trim().take(28)
+        } catch (_: Exception) {
+            apiUrl.trim().take(28)
+        }
+    }
+
+    fun subtitle(): String {
+        return if (isCustomApi()) {
+            val host = shortHost().ifBlank { "未填地址" }
+            val masked = Prefs.maskApiKey(apiKey)
+            val m = model.trim()
+            if (m.isNotBlank()) "$host · $m · $masked" else "$host · 自动模型 · $masked"
+        } else {
+            "新加坡免费 Gemini Web · 0费用 · 免密钥"
+        }
+    }
+}
 
 object Prefs {
     private const val NAME = "qubaobao_prefs"
@@ -35,6 +69,12 @@ object Prefs {
     private const val AUTOCLEAN_LEDGER_PREFS = "qubaobao_autoclean_ledger"
     private const val KEY_PENDING_CLEANUP_JSON = "pending_cleanup_json"
     private const val KEY_HIDDEN_FILES_JSON = "hidden_files_json"
+    private const val KEY_AI_SEARCH_PROFILES = "ai_search_profiles_json"
+    private const val KEY_ACTIVE_AI_PROFILE_ID = "active_ai_profile_id"
+
+    const val AI_PROVIDER_OPENAI = "openai_api"
+    const val AI_PROVIDER_GEMINI_WEB = "gemini_web"
+    const val DEFAULT_AI_PROFILE_ID = "builtin_gemini_web"
 
     const val AUTO_CLEAN_MODE_HIDE = "hide"
     const val AUTO_CLEAN_MODE_DELETE = "delete"
@@ -445,5 +485,145 @@ object Prefs {
 
     fun isConfigured(ctx: Context): Boolean {
         return getServerUrl(ctx).startsWith("http") && getApiToken(ctx).length >= 8
+    }
+
+    // ==================== AI Deep Search Named Profiles (Scheme 1 & Scheme 2) ====================
+
+    fun maskApiKey(raw: String): String {
+        val s = raw.trim()
+        if (s.isEmpty()) return "未填密钥"
+        if (s.length <= 8) return "****"
+        return "${s.take(3)}****${s.takeLast(4)}"
+    }
+
+    private fun defaultBuiltinAiProfile(): AiSearchProfile {
+        return AiSearchProfile(
+            id = DEFAULT_AI_PROFILE_ID,
+            name = "新加坡免费 Gemini Web（0费用）",
+            provider = AI_PROVIDER_GEMINI_WEB,
+        )
+    }
+
+    private fun persistAiSearchProfilesLocked(ctx: Context, list: List<AiSearchProfile>) {
+        val arr = JSONArray()
+        for (p in list) {
+            arr.put(
+                JSONObject()
+                    .put("id", p.id)
+                    .put("name", p.name)
+                    .put("provider", if (p.provider == AI_PROVIDER_GEMINI_WEB) AI_PROVIDER_GEMINI_WEB else AI_PROVIDER_OPENAI)
+                    .put("api_url", p.apiUrl.trim())
+                    .put("api_key", p.apiKey.trim())
+                    .put("model", p.model.trim())
+            )
+        }
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_AI_SEARCH_PROFILES, arr.toString())
+            .apply()
+    }
+
+    fun getAiSearchProfiles(ctx: Context): List<AiSearchProfile> = synchronized(ledgerLock) {
+        val sp = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+        val raw = sp.getString(KEY_AI_SEARCH_PROFILES, "").orEmpty()
+        val out = mutableListOf<AiSearchProfile>()
+        if (raw.isNotBlank()) {
+            try {
+                val arr = JSONArray(raw)
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id").trim()
+                    val name = o.optString("name").trim()
+                    val provider = if (o.optString("provider").trim() == AI_PROVIDER_GEMINI_WEB) {
+                        AI_PROVIDER_GEMINI_WEB
+                    } else {
+                        AI_PROVIDER_OPENAI
+                    }
+                    if (id.isNotBlank() && name.isNotBlank()) {
+                        out.add(
+                            AiSearchProfile(
+                                id = id,
+                                name = name,
+                                provider = provider,
+                                apiUrl = o.optString("api_url").trim(),
+                                apiKey = o.optString("api_key").trim(),
+                                model = o.optString("model").trim(),
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        if (out.isEmpty()) {
+            val seed = defaultBuiltinAiProfile()
+            out.add(seed)
+            persistAiSearchProfilesLocked(ctx, out)
+            sp.edit().putString(KEY_ACTIVE_AI_PROFILE_ID, seed.id).apply()
+        }
+        out
+    }
+
+    fun getActiveAiSearchProfileId(ctx: Context): String {
+        return ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ACTIVE_AI_PROFILE_ID, DEFAULT_AI_PROFILE_ID)
+            ?.trim()
+            .orEmpty()
+    }
+
+    fun setActiveAiSearchProfileId(ctx: Context, id: String) {
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_ACTIVE_AI_PROFILE_ID, id.trim())
+            .apply()
+    }
+
+    fun getActiveAiSearchProfile(ctx: Context): AiSearchProfile {
+        val list = getAiSearchProfiles(ctx)
+        val activeId = getActiveAiSearchProfileId(ctx)
+        return list.firstOrNull { it.id == activeId } ?: list.first()
+    }
+
+    fun saveAiSearchProfile(
+        ctx: Context,
+        profile: AiSearchProfile,
+        setActive: Boolean = false,
+    ): AiSearchProfile = synchronized(ledgerLock) {
+        val current = getAiSearchProfiles(ctx).toMutableList()
+        val finalId = profile.id.trim().ifBlank {
+            "aip_${System.currentTimeMillis()}_${(100..999).random()}"
+        }
+        val clean = AiSearchProfile(
+            id = finalId,
+            name = profile.name.trim().take(48),
+            provider = if (profile.provider == AI_PROVIDER_GEMINI_WEB) AI_PROVIDER_GEMINI_WEB else AI_PROVIDER_OPENAI,
+            apiUrl = if (profile.provider == AI_PROVIDER_GEMINI_WEB) "" else profile.apiUrl.trim(),
+            apiKey = if (profile.provider == AI_PROVIDER_GEMINI_WEB) "" else profile.apiKey.trim(),
+            model = if (profile.provider == AI_PROVIDER_GEMINI_WEB) "" else profile.model.trim(),
+        )
+        val idx = current.indexOfFirst { it.id == finalId }
+        if (idx >= 0) {
+            current[idx] = clean
+        } else {
+            current.add(clean)
+        }
+        persistAiSearchProfilesLocked(ctx, current)
+        if (setActive || getActiveAiSearchProfileId(ctx).isBlank()) {
+            setActiveAiSearchProfileId(ctx, clean.id)
+        }
+        clean
+    }
+
+    fun deleteAiSearchProfile(ctx: Context, id: String): Boolean = synchronized(ledgerLock) {
+        val current = getAiSearchProfiles(ctx).toMutableList()
+        if (current.size <= 1) return@synchronized false
+        val removed = current.removeAll { it.id == id }
+        if (!removed) return@synchronized false
+        if (current.isEmpty()) current.add(defaultBuiltinAiProfile())
+        persistAiSearchProfilesLocked(ctx, current)
+        if (getActiveAiSearchProfileId(ctx) == id) {
+            setActiveAiSearchProfileId(ctx, current.first().id)
+        }
+        true
     }
 }

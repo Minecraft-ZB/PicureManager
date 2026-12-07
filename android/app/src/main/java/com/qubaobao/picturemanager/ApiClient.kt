@@ -95,6 +95,31 @@ data class SearchResponse(
     val items: List<PictureItem>,
 )
 
+data class AiSearchResponse(
+    val ok: Boolean,
+    val provider: String,
+    val profileName: String,
+    val model: String,
+    val explanation: String,
+    val intentSummary: String,
+    val expandedQueries: List<String>,
+    val candidateCount: Int,
+    val fallbackUsed: Boolean,
+    val total: Int,
+    val latencyMs: Int,
+    val items: List<PictureItem>,
+    val error: String = "",
+)
+
+data class AiTestResult(
+    val ok: Boolean,
+    val provider: String,
+    val model: String,
+    val latencyMs: Int,
+    val message: String,
+    val error: String = "",
+)
+
 data class StatsResponse(
     val sampleActive: Int,
     val privateActive: Int,
@@ -272,10 +297,16 @@ object ApiClient {
         return conn
     }
 
-    private fun jsonRequest(method: String, fullUrl: String, token: String, payload: JSONObject? = null): Pair<Int, JSONObject> {
+    private fun jsonRequest(
+        method: String,
+        fullUrl: String,
+        token: String,
+        payload: JSONObject? = null,
+        readTimeoutMs: Int = 20000,
+    ): Pair<Int, JSONObject> {
         val conn = URL(fullUrl).openConnection() as HttpURLConnection
-        conn.connectTimeout = 8000
-        conn.readTimeout = 20000
+        conn.connectTimeout = 10000
+        conn.readTimeout = readTimeoutMs
         conn.requestMethod = method
         conn.setRequestProperty("Accept", "application/json")
         if (token.isNotBlank()) {
@@ -302,8 +333,12 @@ object ApiClient {
         }
     }
 
-    private fun postJson(fullUrl: String, token: String, payload: JSONObject): Pair<Int, JSONObject> =
-        jsonRequest("POST", fullUrl, token, payload)
+    private fun postJson(
+        fullUrl: String,
+        token: String,
+        payload: JSONObject,
+        readTimeoutMs: Int = 20000,
+    ): Pair<Int, JSONObject> = jsonRequest("POST", fullUrl, token, payload, readTimeoutMs = readTimeoutMs)
 
     private fun parseUserProfile(u: JSONObject): UserProfile {
         return UserProfile(
@@ -1300,63 +1335,7 @@ object ApiClient {
                 for (i in 0 until afArr.length()) activeFolders.add(afArr.optString(i))
             }
 
-            val items = mutableListOf<PictureItem>()
-            val arr = j.optJSONArray("items")
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    val parts = mutableListOf<String>()
-                    val pa = o.optJSONArray("parts")
-                    if (pa != null) {
-                        for (k in 0 until pa.length()) parts.add(pa.optString(k))
-                    }
-                    val prev = o.optString("preview_url")
-                    items.add(
-                        PictureItem(
-                            id = o.optString("id"),
-                            isPrivate = o.optBoolean("is_private", false),
-                            folder = o.optString("folder"),
-                            brand = o.optString("brand"),
-                            model = o.optString("model"),
-                            year = o.optString("year"),
-                            kit = o.optString("kit"),
-                            parts = parts,
-                            color = o.optString("color"),
-                            standalone = o.optBoolean("standalone", false),
-                            summary = o.optString("summary"),
-                            width = o.optInt("w", 0),
-                            height = o.optInt("h", 0),
-                            cap = o.optString("cap"),
-                            thumbUrl = o.optString("thumb_url"),
-                            previewUrl = prev,
-                            originalUrl = o.optString("original_url", prev).ifBlank { prev },
-                            ext = o.optString("ext", "jpg").ifBlank { "jpg" },
-                            mime = o.optString("mime", "image/jpeg").ifBlank { "image/jpeg" },
-                            mediaKind = o.optString("media_kind", "image").ifBlank { "image" },
-                            sizeBytes = o.optLong("size_bytes", 0L),
-                            durationMs = o.optLong("duration_ms", 0L),
-                            origName = o.optString("orig_name", ""),
-                            tagStatus = o.optString("tag_status", "done"),
-                            libraryId = o.optString("library_id", ""),
-                            libraryName = o.optString("library_name", ""),
-                            canDelete = o.optBoolean("can_delete", false),
-                            hasPreview = o.optBoolean("has_preview", false),
-                            hotPresent = o.optBoolean("hot_present", true),
-                            coldStatus = o.optString("cold_status", "hot_only"),
-                            starred = o.optBoolean("starred", false),
-                            sendCount = o.optInt("send_count", 0),
-                            lastSentAtMs = o.optLong("last_sent_at_ms", 0L),
-                            takenAtMs = o.optLong("taken_at_ms", 0L),
-                            dhash = o.optString("dhash", ""),
-                            userTags = jsonArrayToStringList(o.optJSONArray("user_tags")),
-                            blockedTags = jsonArrayToStringList(o.optJSONArray("blocked_tags")),
-                            aliases = jsonArrayToStringList(o.optJSONArray("aliases")),
-                            ocrText = o.optString("ocr_text", ""),
-                            tagProfile = o.optString("tag_profile", ""),
-                        )
-                    )
-                }
-            }
+            val items = parsePictureItems(j.optJSONArray("items"))
 
             return SearchResponse(
                 total = j.optInt("total", items.size),
@@ -1371,6 +1350,136 @@ object ApiClient {
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun parsePictureItems(arr: JSONArray?): List<PictureItem> {
+        val items = mutableListOf<PictureItem>()
+        if (arr == null) return items
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val parts = mutableListOf<String>()
+            val pa = o.optJSONArray("parts")
+            if (pa != null) {
+                for (k in 0 until pa.length()) parts.add(pa.optString(k))
+            }
+            val prev = o.optString("preview_url")
+            items.add(
+                PictureItem(
+                    id = o.optString("id"),
+                    isPrivate = o.optBoolean("is_private", false),
+                    folder = o.optString("folder"),
+                    brand = o.optString("brand"),
+                    model = o.optString("model"),
+                    year = o.optString("year"),
+                    kit = o.optString("kit"),
+                    parts = parts,
+                    color = o.optString("color"),
+                    standalone = o.optBoolean("standalone", false),
+                    summary = o.optString("summary"),
+                    width = o.optInt("w", 0),
+                    height = o.optInt("h", 0),
+                    cap = o.optString("cap"),
+                    thumbUrl = o.optString("thumb_url"),
+                    previewUrl = prev,
+                    originalUrl = o.optString("original_url", prev).ifBlank { prev },
+                    ext = o.optString("ext", "jpg").ifBlank { "jpg" },
+                    mime = o.optString("mime", "image/jpeg").ifBlank { "image/jpeg" },
+                    mediaKind = o.optString("media_kind", "image").ifBlank { "image" },
+                    sizeBytes = o.optLong("size_bytes", 0L),
+                    durationMs = o.optLong("duration_ms", 0L),
+                    origName = o.optString("orig_name", ""),
+                    tagStatus = o.optString("tag_status", "done"),
+                    libraryId = o.optString("library_id", ""),
+                    libraryName = o.optString("library_name", ""),
+                    canDelete = o.optBoolean("can_delete", false),
+                    hasPreview = o.optBoolean("has_preview", false),
+                    hotPresent = o.optBoolean("hot_present", true),
+                    coldStatus = o.optString("cold_status", "hot_only"),
+                    starred = o.optBoolean("starred", false),
+                    sendCount = o.optInt("send_count", 0),
+                    lastSentAtMs = o.optLong("last_sent_at_ms", 0L),
+                    takenAtMs = o.optLong("taken_at_ms", 0L),
+                    dhash = o.optString("dhash", ""),
+                    userTags = jsonArrayToStringList(o.optJSONArray("user_tags")),
+                    blockedTags = jsonArrayToStringList(o.optJSONArray("blocked_tags")),
+                    aliases = jsonArrayToStringList(o.optJSONArray("aliases")),
+                    ocrText = o.optString("ocr_text", ""),
+                    tagProfile = o.optString("tag_profile", ""),
+                )
+            )
+        }
+        return items
+    }
+
+    // ==================== AI Deep Search (Scheme 1 Custom API & Scheme 2 Free Gemini Web) ====================
+
+    fun testAiSearchProfile(serverUrl: String, token: String, profile: AiSearchProfile): AiTestResult {
+        val payload = JSONObject()
+            .put("provider", profile.provider)
+            .put("api_url", profile.apiUrl.trim())
+            .put("api_key", profile.apiKey.trim())
+            .put("model", profile.model.trim())
+        val (code, j) = postJson("$serverUrl/api/search/ai/test", token, payload, readTimeoutMs = 30000)
+        val ok = code in 200..299 && j.optBoolean("ok", false)
+        return AiTestResult(
+            ok = ok,
+            provider = j.optString("provider", profile.provider),
+            model = j.optString("model", profile.model),
+            latencyMs = j.optInt("latency_ms", 0),
+            message = j.optString("message", if (ok) "连接测试成功" else ""),
+            error = j.optString("error", if (ok) "" else "测试失败（HTTP $code）"),
+        )
+    }
+
+    fun aiSearch(
+        serverUrl: String,
+        token: String,
+        query: String,
+        profile: AiSearchProfile,
+        scope: String = "sample",
+        folders: Collection<String> = emptyList(),
+        libraryId: String = "",
+        limit: Int = 24,
+    ): AiSearchResponse {
+        val fArr = JSONArray()
+        for (f in folders) {
+            val clean = f.trim()
+            if (clean.isNotEmpty()) fArr.put(clean)
+        }
+        val payload = JSONObject()
+            .put("query", query.trim())
+            .put("provider", profile.provider)
+            .put("profile_name", profile.name)
+            .put("api_url", profile.apiUrl.trim())
+            .put("api_key", profile.apiKey.trim())
+            .put("model", profile.model.trim())
+            .put("scope", scope)
+            .put("folders", fArr)
+            .put("library_id", libraryId.trim())
+            .put("limit", limit.coerceIn(1, 40))
+
+        val (code, j) = postJson("$serverUrl/api/search/ai", token, payload, readTimeoutMs = 110000)
+        if (code == 401) {
+            throw IllegalStateException("登录已失效，请返回主页面重新登录")
+        }
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "AI 搜图失败（HTTP $code）" })
+        }
+        val items = parsePictureItems(j.optJSONArray("items"))
+        return AiSearchResponse(
+            ok = true,
+            provider = j.optString("provider", profile.provider),
+            profileName = j.optString("profile_name", profile.name),
+            model = j.optString("model", ""),
+            explanation = j.optString("explanation", ""),
+            intentSummary = j.optString("intent_summary", ""),
+            expandedQueries = jsonArrayToStringList(j.optJSONArray("expanded_queries")),
+            candidateCount = j.optInt("candidate_count", 0),
+            fallbackUsed = j.optBoolean("fallback_used", false),
+            total = j.optInt("total", items.size),
+            latencyMs = j.optInt("latency_ms", 0),
+            items = items,
+        )
     }
 
     // ==================== V3 Stage 3: Star, Silent Send Stats & Reset (S4/S5) ====================
