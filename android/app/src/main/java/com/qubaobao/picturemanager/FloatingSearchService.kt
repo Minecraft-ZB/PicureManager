@@ -81,8 +81,9 @@ class FloatingSearchService : Service() {
         private const val AUTO_SUGGEST_TTL_MS = 90 * 1000L
         private const val UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000L
         private val QUICK_CHIPS = listOf(
-            "库里南", "大G", "帕拉梅拉", "Urus", "揽胜", "卫士",
-            "赛那", "坦克700", "Mansory", "前杠", "轮毂", "散件"
+            "大G", "W463", "W464", "前杠", "后杠", "中网", "机盖", "轮毂", "卡钳",
+            "尾翼", "碳纤维", "散件", "巴博斯", "Mansory", "库里南", "帕拉梅拉",
+            "Urus", "揽胜", "卫士", "赛那", "坦克700"
         )
     }
 
@@ -338,6 +339,7 @@ class FloatingSearchService : Service() {
     private var fullToggleBtn: Button? = null
     private var updatePillBtn: Button? = null
     private var folderFilterBtn: TextView? = null
+    private val quickChipViews = LinkedHashMap<String, TextView>()
     private var intentText: TextView? = null
     private var statusText: TextView? = null
     private var multiBar: LinearLayout? = null
@@ -611,6 +613,67 @@ class FloatingSearchService : Service() {
         }
         clearBtnView?.visibility = if (text.isEmpty()) View.GONE else View.VISIBLE
         querySettledForVoiceReplace = markSettled && text.isNotBlank()
+        refreshQuickChipsHighlight(text)
+    }
+
+    private fun isQuickChipInQuery(query: String, kw: String): Boolean {
+        val q = query.trim()
+        if (q.isEmpty()) return false
+        val tokens = q.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (tokens.any { it.equals(kw, ignoreCase = true) }) return true
+        return Regex("(?<![a-zA-Z0-9/])${Regex.escape(kw)}(?![a-zA-Z0-9/])", RegexOption.IGNORE_CASE)
+            .containsMatchIn(q)
+    }
+
+    private fun refreshQuickChipsHighlight(queryOverride: String? = null) {
+        if (quickChipViews.isEmpty()) return
+        val cur = (queryOverride ?: searchInput?.text?.toString().orEmpty()).trim()
+        for ((kw, tv) in quickChipViews) {
+            val active = isQuickChipInQuery(cur, kw)
+            if (active) {
+                tv.setTextColor(Color.WHITE)
+                tv.background = clickableBg(
+                    Color.parseColor("#0A84FF"),
+                    Color.parseColor("#0070E0"),
+                    Color.parseColor("#60A5FA"),
+                    16
+                )
+            } else {
+                tv.setTextColor(Color.parseColor("#E5E5EA"))
+                tv.background = clickableBg(
+                    Color.parseColor("#222634"),
+                    Color.parseColor("#0A84FF"),
+                    Color.parseColor("#35394A"),
+                    16
+                )
+            }
+        }
+    }
+
+    private fun toggleOrAppendQuickChip(kw: String) {
+        val cur = searchInput?.text?.toString()?.trim().orEmpty()
+        val tokens = cur.split(Regex("\\s+")).filter { it.isNotBlank() }.toMutableList()
+        val exactIdx = tokens.indexOfFirst { it.equals(kw, ignoreCase = true) }
+        val nextQuery = when {
+            exactIdx >= 0 -> {
+                tokens.removeAt(exactIdx)
+                tokens.joinToString(" ")
+            }
+            cur.isNotBlank() && isQuickChipInQuery(cur, kw) -> {
+                cur.replaceFirst(
+                    Regex("(?<![a-zA-Z0-9/])${Regex.escape(kw)}(?![a-zA-Z0-9/])", RegexOption.IGNORE_CASE),
+                    " "
+                ).replace(Regex("\\s+"), " ").trim()
+            }
+            cur.isBlank() -> kw
+            else -> "$cur $kw"
+        }
+        currentQueryFromAuto = false
+        lastManualQuery = nextQuery
+        val chatNow = WeChatInputWatcherService.getFreshChatTitle()
+        if (chatNow.isNotBlank()) lastQueryChatTitle = chatNow
+        setQueryProgrammatically(nextQuery, markSettled = true)
+        triggerSearchNow()
     }
 
     private fun clearQueryCompletely(runEmptySearch: Boolean = true) {
@@ -1183,7 +1246,7 @@ class FloatingSearchService : Service() {
             currentQueryFromAuto = false
         }
 
-        val autoTtlMs = if (clearOnTimeout) autoClearMs else AUTO_SUGGEST_TTL_MS
+        val autoTtlMs = maxOf(AUTO_SUGGEST_TTL_MS, if (clearOnTimeout) autoClearMs else 0L)
         val autoChatSwitched = clearOnChatSwitch &&
             currentChatTitle.isNotBlank() &&
             lastAutoChatTitle.isNotBlank() &&
@@ -1573,6 +1636,7 @@ class FloatingSearchService : Service() {
                         lastManualQuery = cur.trim()
                         val chatNow = WeChatInputWatcherService.getFreshChatTitle()
                         if (chatNow.isNotBlank()) lastQueryChatTitle = chatNow
+                        refreshQuickChipsHighlight(cur)
                         scheduleSearch()
                     }
                 }
@@ -1624,6 +1688,7 @@ class FloatingSearchService : Service() {
         val chipRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
+        quickChipViews.clear()
         for (kw in QUICK_CHIPS) {
             val chip = TextView(this).apply {
                 text = kw
@@ -1635,19 +1700,16 @@ class FloatingSearchService : Service() {
                 UiKit.attachSpringPress(this, 0.94f)
                 setOnClickListener {
                     UiKit.hapticTick(this)
-                    currentQueryFromAuto = false
-                    lastManualQuery = kw
-                    val chatNow = WeChatInputWatcherService.getFreshChatTitle()
-                    if (chatNow.isNotBlank()) lastQueryChatTitle = chatNow
-                    setQueryProgrammatically(kw, markSettled = true)
-                    triggerSearchNow()
+                    toggleOrAppendQuickChip(kw)
                 }
             }
+            quickChipViews[kw] = chip
             chipRow.addView(chip, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { rightMargin = dp(6) })
         }
+        refreshQuickChipsHighlight(initialQuery)
         chipScroll.addView(chipRow)
         chipBar.addView(chipScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         sheetCard.addView(chipBar)
@@ -1883,6 +1945,7 @@ class FloatingSearchService : Service() {
                 fullToggleBtn = null
                 updatePillBtn = null
                 folderFilterBtn = null
+                quickChipViews.clear()
                 intentText = null
                 statusText = null
                 multiBar = null
