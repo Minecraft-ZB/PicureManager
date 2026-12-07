@@ -71,6 +71,10 @@ object Prefs {
     private const val KEY_HIDDEN_FILES_JSON = "hidden_files_json"
     private const val KEY_AI_SEARCH_PROFILES = "ai_search_profiles_json"
     private const val KEY_ACTIVE_AI_PROFILE_ID = "active_ai_profile_id"
+    private const val KEY_LAST_DOWNLOAD_REL_PATH = "last_download_rel_path"
+    private const val KEY_CUSTOM_DOWNLOAD_DIRS = "custom_download_dirs"
+
+    const val DEFAULT_DOWNLOAD_REL_PATH = "Pictures/QuBaoBao"
 
     const val AI_PROVIDER_OPENAI = "openai_api"
     const val AI_PROVIDER_GEMINI_WEB = "gemini_web"
@@ -630,5 +634,42 @@ object Prefs {
             setActiveAiSearchProfileId(ctx, current.first().id)
         }
         true
+    }
+
+    // ==================== Original Download Target Album / Folder Preferences ====================
+
+    fun getLastDownloadRelPath(ctx: Context): String {
+        val raw = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getString(KEY_LAST_DOWNLOAD_REL_PATH, DEFAULT_DOWNLOAD_REL_PATH)
+            ?.trim()
+            ?.trim('/')
+            .orEmpty()
+        return if (raw.isBlank()) DEFAULT_DOWNLOAD_REL_PATH else raw
+    }
+
+    fun setLastDownloadRelPath(ctx: Context, relPath: String) {
+        val clean = relPath.trim().trim('/').ifBlank { DEFAULT_DOWNLOAD_REL_PATH }
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_LAST_DOWNLOAD_REL_PATH, clean)
+            .apply()
+    }
+
+    fun getCustomDownloadDirs(ctx: Context): LinkedHashSet<String> {
+        val raw = ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .getStringSet(KEY_CUSTOM_DOWNLOAD_DIRS, emptySet())
+            .orEmpty()
+        return LinkedHashSet(raw.map { it.trim().trim('/') }.filter { it.isNotBlank() }.sorted())
+    }
+
+    fun addCustomDownloadDir(ctx: Context, relPath: String) {
+        val clean = relPath.trim().trim('/')
+        if (clean.isBlank()) return
+        val cur = getCustomDownloadDirs(ctx)
+        cur.add(clean)
+        ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putStringSet(KEY_CUSTOM_DOWNLOAD_DIRS, cur)
+            .apply()
     }
 }

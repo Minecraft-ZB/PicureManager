@@ -39,6 +39,7 @@ import androidx.recyclerview.widget.RecyclerView
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class GalleryTabController(
     private val activity: AppCompatActivity,
@@ -83,6 +84,7 @@ class GalleryTabController(
     private lateinit var browserEmptyText: TextView
     private lateinit var multiBar: LinearLayout
     private lateinit var multiCountTv: TextView
+    private lateinit var multiDownloadBtn: TextView
     private lateinit var multiDeleteBtn: TextView
     private lateinit var photoAdapter: PhotoGridAdapter
     private lateinit var photoGridLm: GridLayoutManager
@@ -95,6 +97,7 @@ class GalleryTabController(
     private lateinit var viewerTitleTv: TextView
     private lateinit var viewerStarBtn: TextView
     private lateinit var viewerMetaTv: TextView
+    private lateinit var viewerDownloadBtn: TextView
     private lateinit var viewerDeleteBtn: TextView
     private lateinit var viewerAdapter: ViewerPagerAdapter
     private val viewerSnapHelper = PagerSnapHelper()
@@ -1295,10 +1298,10 @@ class GalleryTabController(
             Gravity.TOP
         ))
 
-        // Multi-Select Batch Action Bottom Bar (Copy / Move / 30-day Delete)
+        // Multi-Select Batch Action Bottom Bar (Batch Original Download + Tag / Copy / Move / Delete)
         multiBar = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#F5111827"))
+            setBackgroundColor(Color.parseColor("#F50E1320"))
             elevation = dp(10).toFloat()
             setPadding(dp(12), dp(8), dp(12), dp(12))
             visibility = View.GONE
@@ -1332,33 +1335,45 @@ class GalleryTabController(
         mTop.addView(selectAllBtn)
         multiBar.addView(mTop)
 
+        // Hero Row 1: Batch Lossless Original Download
+        multiDownloadBtn = makeHeroActionChip("⬇️ 批量下载原图（自选相册/文件夹）", "#0A84FF", "#0070E0", "#5AC8FA") {
+            val items = selectedItems.values.toList()
+            if (items.isEmpty()) Toast.makeText(activity, "请先勾选至少 1 张图片或视频", Toast.LENGTH_SHORT).show()
+            else openDownloadAlbumPickerDialog(items)
+        }
+        multiBar.addView(multiDownloadBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        ).apply { bottomMargin = dp(7) })
+
+        // Secondary Row 2: 4 Clean Glass Management Chips
         val mBtns = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val tagBatchBtn = makeActionChip("🏷️ 打标", "#7C3AED", "#6D28D9") {
+        val tagBatchBtn = makeSubtleActionChip("🏷️ 打标", "#221D3A", "#2E274F", "#6D28D9", "#DDD6FE") {
             val items = selectedItems.values.toList()
             if (items.isEmpty()) Toast.makeText(activity, "请先勾选至少 1 张图片", Toast.LENGTH_SHORT).show()
             else showBatchTagDialog(items)
         }
-        val copyBtn = makeActionChip("📋 复制", "#0284C7", "#0369A1") {
+        val copyBtn = makeSubtleActionChip("📋 复制", "#152236", "#1E3250", "#2563EB", "#BFDBFE") {
             val items = selectedItems.values.toList()
             if (items.isEmpty()) Toast.makeText(activity, "请先勾选至少 1 张图片", Toast.LENGTH_SHORT).show()
             else openTransferTargetDialog("copy", items)
         }
-        val moveBtn = makeActionChip("📦 移动", "#4F46E5", "#4338CA") {
+        val moveBtn = makeSubtleActionChip("📦 移动", "#1B1E3B", "#272B54", "#4F46E5", "#C7D2FE") {
             val items = selectedItems.values.toList()
             if (items.isEmpty()) Toast.makeText(activity, "请先勾选至少 1 张图片", Toast.LENGTH_SHORT).show()
             else openTransferTargetDialog("move", items)
         }
-        multiDeleteBtn = makeActionChip("🗑️ 删除", "#991B1B", "#7F1D1D") {
+        multiDeleteBtn = makeSubtleActionChip("🗑️ 删除", "#32161B", "#4B1D24", "#991B1B", "#FCA5A5") {
             val items = selectedItems.values.filter { it.canDelete && it.libraryId.isNotBlank() }
             if (items.isEmpty()) {
                 Toast.makeText(activity, "所选项目均为只读，无法删除", Toast.LENGTH_SHORT).show()
-                return@makeActionChip
+                return@makeSubtleActionChip
             }
             val now = System.currentTimeMillis()
             if (now > multiDeleteConfirmUntil) {
                 multiDeleteConfirmUntil = now + 3500L
                 multiDeleteBtn.text = "确认删(${items.size})?"
-                multiDeleteBtn.background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 10)
+                multiDeleteBtn.setTextColor(Color.WHITE)
+                multiDeleteBtn.background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 11)
                 Toast.makeText(activity, "再点一次移入回收站（保留30天，可随时恢复）", Toast.LENGTH_SHORT).show()
                 mainHandler.postDelayed({
                     if (System.currentTimeMillis() >= multiDeleteConfirmUntil) updateMultiBarUi()
@@ -1368,10 +1383,10 @@ class GalleryTabController(
                 performBatchDelete(items)
             }
         }
-        mBtns.addView(tagBatchBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
-        mBtns.addView(copyBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
-        mBtns.addView(moveBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(6) })
-        mBtns.addView(multiDeleteBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
+        mBtns.addView(tagBatchBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) })
+        mBtns.addView(copyBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) })
+        mBtns.addView(moveBtn, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) })
+        mBtns.addView(multiDeleteBtn, LinearLayout.LayoutParams(0, dp(38), 1f))
         multiBar.addView(mBtns)
         browserLayer.addView(multiBar, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -1382,6 +1397,50 @@ class GalleryTabController(
         rootView.addView(browserLayer, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ))
+    }
+
+    private fun makeHeroActionChip(label: String, normalHex: String, pressedHex: String, strokeHex: String, onClick: () -> Unit): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 13.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), 0, dp(8), 0)
+            background = clickableBg(Color.parseColor(normalHex), Color.parseColor(pressedHex), Color.parseColor(strokeHex), 12)
+            UiKit.attachSpringPress(this, 0.95f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                onClick()
+            }
+        }
+    }
+
+    private fun makeSubtleActionChip(
+        label: String,
+        normalHex: String,
+        pressedHex: String,
+        strokeHex: String,
+        textHex: String,
+        onClick: () -> Unit,
+    ): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 12.5f
+            setTextColor(Color.parseColor(textHex))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            background = clickableBg(Color.parseColor(normalHex), Color.parseColor(pressedHex), Color.parseColor(strokeHex), 11)
+            UiKit.attachSpringPress(this, 0.95f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                onClick()
+            }
+        }
     }
 
     private fun makeActionChip(label: String, normalHex: String, pressedHex: String, onClick: () -> Unit): TextView {
@@ -1892,9 +1951,15 @@ class GalleryTabController(
 
     private fun updateMultiBarUi() {
         val n = selectedItems.size
-        multiCountTv.text = "已选择 $n 项"
+        val totalSz = selectedItems.values.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val szStr = MediaDownloader.formatBytes(totalSz).let { if (it.isNotBlank()) " · 约 $it" else "" }
+        multiCountTv.text = "已选择 $n 项$szStr"
+        if (::multiDownloadBtn.isInitialized) {
+            multiDownloadBtn.text = if (n > 0) "⬇️ 批量下载原图 ($n 项 · 自选相册)" else "⬇️ 批量下载原图（自选相册/文件夹）"
+        }
         multiDeleteBtn.text = if (n > 0) "🗑️ 删除($n)" else "🗑️ 删除"
-        multiDeleteBtn.background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), 0, 10)
+        multiDeleteBtn.setTextColor(Color.parseColor("#FCA5A5"))
+        multiDeleteBtn.background = clickableBg(Color.parseColor("#32161B"), Color.parseColor("#4B1D24"), Color.parseColor("#991B1B"), 11)
     }
 
     private fun updateFolderBtnUi() {
@@ -2339,10 +2404,10 @@ class GalleryTabController(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.TOP
         ))
 
-        // Bottom Action Bar
+        // Bottom Action Bar (Two-Row Cupertino Dock: Hero Primary Actions + Clean Management Chips)
         viewerBottomOverlay = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#E60B1120"))
+            setBackgroundColor(Color.parseColor("#EB0A0F1C"))
             setPadding(dp(12), dp(8), dp(12), dp(14))
         }
         viewerMetaTv = TextView(activity).apply {
@@ -2350,34 +2415,47 @@ class GalleryTabController(
             setTextColor(Color.parseColor("#CBD5E1"))
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(4), 0, dp(4), dp(10))
+            setPadding(dp(4), 0, dp(4), dp(9))
         }
         viewerBottomOverlay.addView(viewerMetaTv)
 
-        val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        val vTag = makeActionChip("🏷️ 标签", "#7C3AED", "#6D28D9") {
-            currentViewerItem()?.let { showItemTagEditorDialog(it) }
+        // Hero Row 1: Save Lossless Original + Send to WeChat
+        val heroRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        viewerDownloadBtn = makeHeroActionChip("⬇️ 下载原图", "#0A84FF", "#0070E0", "#5AC8FA") {
+            currentViewerItem()?.let { openDownloadAlbumPickerDialog(listOf(it)) }
         }
-        val vCopy = makeActionChip("📋 复制", "#0284C7", "#0369A1") {
-            currentViewerItem()?.let { openTransferTargetDialog("copy", listOf(it)) }
-        }
-        val vMove = makeActionChip("📦 移动", "#4F46E5", "#4338CA") {
-            currentViewerItem()?.let { openTransferTargetDialog("move", listOf(it)) }
-        }
-        val vWeChat = makeActionChip("📤 微信", "#059669", "#047857") {
+        val vWeChat = makeHeroActionChip("📤 发到微信", "#059669", "#047857", "#34D399") {
             currentViewerItem()?.let { sendItemToWeChat(it) }
         }
-        viewerDeleteBtn = makeActionChip("🗑️ 删除", "#991B1B", "#7F1D1D") {
-            val item = currentViewerItem() ?: return@makeActionChip
+        heroRow.addView(viewerDownloadBtn, LinearLayout.LayoutParams(0, dp(44), 1.05f).apply { rightMargin = dp(8) })
+        heroRow.addView(vWeChat, LinearLayout.LayoutParams(0, dp(44), 1f))
+        viewerBottomOverlay.addView(heroRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(7) })
+
+        // Secondary Row 2: Tag / Copy / Move / Delete
+        val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val vTag = makeSubtleActionChip("🏷️ 标签", "#221D3A", "#2E274F", "#6D28D9", "#DDD6FE") {
+            currentViewerItem()?.let { showItemTagEditorDialog(it) }
+        }
+        val vCopy = makeSubtleActionChip("📋 复制", "#152236", "#1E3250", "#2563EB", "#BFDBFE") {
+            currentViewerItem()?.let { openTransferTargetDialog("copy", listOf(it)) }
+        }
+        val vMove = makeSubtleActionChip("📦 移动", "#1B1E3B", "#272B54", "#4F46E5", "#C7D2FE") {
+            currentViewerItem()?.let { openTransferTargetDialog("move", listOf(it)) }
+        }
+        viewerDeleteBtn = makeSubtleActionChip("🗑️ 删除", "#32161B", "#4B1D24", "#991B1B", "#FCA5A5") {
+            val item = currentViewerItem() ?: return@makeSubtleActionChip
             if (!item.canDelete || item.libraryId.isBlank()) {
                 Toast.makeText(activity, "只读共享项目无法删除", Toast.LENGTH_SHORT).show()
-                return@makeActionChip
+                return@makeSubtleActionChip
             }
             val now = System.currentTimeMillis()
             if (now > viewerDeleteConfirmUntil) {
                 viewerDeleteConfirmUntil = now + 3500L
                 viewerDeleteBtn.text = "确认删?"
-                viewerDeleteBtn.background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 10)
+                viewerDeleteBtn.setTextColor(Color.WHITE)
+                viewerDeleteBtn.background = clickableBg(Color.parseColor("#DC2626"), Color.parseColor("#B91C1C"), Color.parseColor("#FCA5A5"), 11)
                 Toast.makeText(activity, "再点一次移入回收站（保留30天，可随时恢复）", Toast.LENGTH_SHORT).show()
                 mainHandler.postDelayed({
                     if (System.currentTimeMillis() >= viewerDeleteConfirmUntil) updateViewerOverlay()
@@ -2387,11 +2465,10 @@ class GalleryTabController(
                 performSingleDeleteFromViewer(item)
             }
         }
-        actRow.addView(vTag, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
-        actRow.addView(vCopy, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
-        actRow.addView(vMove, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
-        actRow.addView(vWeChat, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(5) })
-        actRow.addView(viewerDeleteBtn, LinearLayout.LayoutParams(0, dp(42), 0.95f))
+        actRow.addView(vTag, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) })
+        actRow.addView(vCopy, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) })
+        actRow.addView(vMove, LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) })
+        actRow.addView(viewerDeleteBtn, LinearLayout.LayoutParams(0, dp(38), 1f))
         viewerBottomOverlay.addView(actRow)
 
         viewerLayer.addView(viewerBottomOverlay, FrameLayout.LayoutParams(
@@ -2513,9 +2590,18 @@ class GalleryTabController(
         }
         viewerMetaTv.text = "图库：$libStr · 目录：$dirStr · ${item.ext.uppercase(Locale.US)}$sizeStr（$hintStr）"
         updateViewerStarBtnUi(item.starred)
+        if (::viewerDownloadBtn.isInitialized) {
+            val dlLabel = when (item.mediaKind) {
+                "video" -> "⬇️ 下载原视频"
+                "gif" -> "⬇️ 下载原 GIF"
+                else -> "⬇️ 下载原图"
+            }
+            viewerDownloadBtn.text = if (sizeStr.isNotBlank()) "$dlLabel$sizeStr" else dlLabel
+        }
         viewerDeleteBtn.visibility = if (item.canDelete && item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
         viewerDeleteBtn.text = "🗑️ 删除"
-        viewerDeleteBtn.background = clickableBg(Color.parseColor("#991B1B"), Color.parseColor("#7F1D1D"), 0, 10)
+        viewerDeleteBtn.setTextColor(Color.parseColor("#FCA5A5"))
+        viewerDeleteBtn.background = clickableBg(Color.parseColor("#32161B"), Color.parseColor("#4B1D24"), Color.parseColor("#991B1B"), 11)
     }
 
     private fun updateViewerStarBtnUi(starred: Boolean) {
@@ -2848,6 +2934,520 @@ class GalleryTabController(
                 }
             }
         }
+    }
+
+    // ==================== Lossless Original Download (Custom Local Album / Folder Picker) ====================
+
+    private fun openDownloadAlbumPickerDialog(items: List<PictureItem>) {
+        if (items.isEmpty()) return
+        val serverUrl = Prefs.getServerUrl(activity)
+        val token = Prefs.getApiToken(activity)
+        if (serverUrl.isBlank() || token.isBlank()) {
+            Toast.makeText(activity, "请先配置并登录图库服务器", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        var selectedRelPath = Prefs.getLastDownloadRelPath(activity)
+        var allTargets = mutableListOf(
+            LocalDownloadTarget(
+                displayName = MediaDownloader.friendlyAlbumName(selectedRelPath),
+                relativePath = selectedRelPath,
+                itemCount = 0,
+                isLastUsed = true,
+                isDefault = selectedRelPath.equals(Prefs.DEFAULT_DOWNLOAD_REL_PATH, ignoreCase = true),
+            )
+        )
+        var customRoot = "Pictures"
+
+        val totalSize = items.sumOf { it.sizeBytes.coerceAtLeast(0L) }
+        val sizeStr = MediaDownloader.formatBytes(totalSize)
+        val hasCold = items.any { !it.hotPresent }
+        val subtitleText = buildString {
+            append(if (items.size == 1) "100% 无损原件" else "共 ${items.size} 项无损原件")
+            if (sizeStr.isNotBlank()) append(" · 约 $sizeStr")
+            if (hasCold) append(" · 含云盘冷归档原图将自动回源")
+        }
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+        }
+
+        // Header
+        val hdrRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), 0, dp(2), dp(4))
+        }
+        hdrRow.addView(TextView(activity).apply {
+            text = if (items.size == 1) "⬇️ 保存原图到本地" else "⬇️ 批量保存 ${items.size} 项原图"
+            textSize = 17.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+
+        val newFolderToggleBtn = TextView(activity).apply {
+            text = "＋ 新建相册"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = UiKit.clickableBg(
+                activity,
+                Color.parseColor("#1D4ED8"),
+                Color.parseColor("#1E40AF"),
+                Color.parseColor("#60A5FA"),
+                10
+            )
+            UiKit.attachSpringPress(this, 0.94f)
+        }
+        hdrRow.addView(newFolderToggleBtn)
+        card.addView(hdrRow)
+
+        card.addView(TextView(activity).apply {
+            text = subtitleText
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(dp(2), 0, dp(2), dp(10))
+        })
+
+        // Expandable Inline Custom Folder Creator
+        val creatorBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_INSET, Color.parseColor("#3B82F6"), 13)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            visibility = View.GONE
+        }
+        val rootSeg = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = UiKit.roundedBg(activity, Color.parseColor("#12151E"), UiKit.Colors.SEPARATOR, 10)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        val rootPicTab = TextView(activity).apply {
+            text = "Pictures/（相册推荐）"
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val rootDcimTab = TextView(activity).apply {
+            text = "DCIM/（相机目录）"
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        rootSeg.addView(rootPicTab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(3) })
+        rootSeg.addView(rootDcimTab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        creatorBox.addView(rootSeg, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        fun renderRootTabs() {
+            val isPic = customRoot == "Pictures"
+            rootPicTab.setTextColor(if (isPic) Color.WHITE else UiKit.Colors.TEXT_SECONDARY)
+            rootPicTab.background = if (isPic) UiKit.roundedBg(activity, UiKit.Colors.BLUE, Color.parseColor("#5AC8FA"), 8) else null
+            rootDcimTab.setTextColor(if (!isPic) Color.WHITE else UiKit.Colors.TEXT_SECONDARY)
+            rootDcimTab.background = if (!isPic) UiKit.roundedBg(activity, UiKit.Colors.BLUE, Color.parseColor("#5AC8FA"), 8) else null
+        }
+        rootPicTab.setOnClickListener { UiKit.hapticTick(it); customRoot = "Pictures"; renderRootTabs() }
+        rootDcimTab.setOnClickListener { UiKit.hapticTick(it); customRoot = "DCIM"; renderRootTabs() }
+        renderRootTabs()
+
+        val createInputRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val customNameEt = UiKit.createDarkInput(activity, "输入新相册名，如：大G参考 或 大G/前杠")
+        val createConfirmBtn = TextView(activity).apply {
+            text = "确定"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            background = UiKit.clickableBg(activity, UiKit.Colors.GREEN, Color.parseColor("#1D8F4E"), 0, 10)
+            UiKit.attachSpringPress(this, 0.94f)
+        }
+        createInputRow.addView(customNameEt, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(7) })
+        createInputRow.addView(createConfirmBtn)
+        creatorBox.addView(createInputRow)
+        card.addView(creatorBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        // Selected Destination Summary Pill
+        val chosenSummaryTv = TextView(activity).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#7DD3FC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = UiKit.roundedBg(activity, Color.parseColor("#0F233A"), Color.parseColor("#1D4ED8"), 10)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        }
+        card.addView(chosenSummaryTv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        // Scrollable Local Albums List (bounded max height so action buttons never push off-screen!)
+        val listScroll = ScrollView(activity).apply { isVerticalScrollBarEnabled = false }
+        val listCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        listScroll.addView(listCol)
+        val listScrollLp = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(250)
+        ).apply { bottomMargin = dp(12) }
+        card.addView(listScroll, listScrollLp)
+
+        fun updateChosenSummary() {
+            val friendly = MediaDownloader.friendlyAlbumName(selectedRelPath)
+            chosenSummaryTv.text = "📁 保存目标：$friendly（$selectedRelPath）"
+        }
+
+        fun renderTargets() {
+            updateChosenSummary()
+            listCol.removeAllViews()
+            for (t in allTargets) {
+                val active = t.relativePath.equals(selectedRelPath, ignoreCase = true)
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = UiKit.clickableBg(
+                        activity,
+                        if (active) Color.parseColor("#11233A") else UiKit.Colors.SURFACE_INSET,
+                        UiKit.Colors.SURFACE_CARD_PRESSED,
+                        if (active) UiKit.Colors.BLUE else UiKit.Colors.SEPARATOR,
+                        12
+                    )
+                    setPadding(dp(12), dp(10), dp(12), dp(10))
+                    UiKit.attachSpringPress(this, 0.98f)
+                    setOnClickListener {
+                        UiKit.hapticTick(this)
+                        selectedRelPath = t.relativePath
+                        renderTargets()
+                    }
+                }
+
+                val radio = TextView(activity).apply {
+                    text = if (active) "✓" else ""
+                    textSize = 12f
+                    setTextColor(Color.WHITE)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    background = UiKit.roundedBg(
+                        activity,
+                        if (active) UiKit.Colors.BLUE else Color.TRANSPARENT,
+                        if (active) Color.parseColor("#5AC8FA") else UiKit.Colors.TEXT_TERTIARY,
+                        11
+                    )
+                }
+                row.addView(radio, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(10) })
+
+                val infoCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                val titleLine = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                titleLine.addView(TextView(activity).apply {
+                    text = t.displayName
+                    textSize = 13.5f
+                    setTextColor(if (active) Color.WHITE else UiKit.Colors.TEXT_PRIMARY)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+
+                val badgeSpec: Triple<String, String, String>? = when {
+                    t.isLastUsed -> Triple("上次使用", "#172554", "#60A5FA")
+                    t.isCustom -> Triple("自定义", "#2E1065", "#C4B5FD")
+                    t.isDefault -> Triple("默认推荐", "#064E3B", "#6EE7B7")
+                    else -> null
+                }
+                if (badgeSpec != null) {
+                    titleLine.addView(TextView(activity).apply {
+                        text = badgeSpec.first
+                        textSize = 10f
+                        setTextColor(Color.parseColor(badgeSpec.third))
+                        setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        setPadding(dp(6), dp(2), dp(6), dp(2))
+                        background = UiKit.roundedBg(activity, Color.parseColor(badgeSpec.second), Color.parseColor(badgeSpec.third), 7)
+                    })
+                }
+                infoCol.addView(titleLine)
+
+                val subStr = if (t.itemCount > 0) "${t.relativePath} · 已有 ${t.itemCount} 项" else t.relativePath
+                infoCol.addView(TextView(activity).apply {
+                    text = subStr
+                    textSize = 11.5f
+                    setTextColor(if (active) Color.parseColor("#93C5FD") else UiKit.Colors.TEXT_SECONDARY)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                    setPadding(0, dp(2), 0, 0)
+                })
+                row.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+                listCol.addView(row, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(7) })
+            }
+        }
+        renderTargets()
+
+        newFolderToggleBtn.setOnClickListener {
+            UiKit.hapticTick(it)
+            val show = creatorBox.visibility != View.VISIBLE
+            UiKit.setSectionExpanded(creatorBox, show, animate = true)
+            newFolderToggleBtn.text = if (show) "收起新建" else "＋ 新建相册"
+            listScrollLp.height = if (show) dp(175) else dp(250)
+            listScroll.layoutParams = listScrollLp
+            if (show) customNameEt.requestFocus() else hideKeyboard(customNameEt)
+        }
+
+        createConfirmBtn.setOnClickListener {
+            UiKit.hapticTick(it)
+            val raw = customNameEt.text.toString().trim()
+            val normalized = MediaDownloader.normalizeTargetRelPath(raw, defaultRoot = customRoot)
+            if (normalized.isBlank()) {
+                Toast.makeText(activity, "请输入有效的相册或文件夹名称", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            hideKeyboard(customNameEt)
+            Prefs.addCustomDownloadDir(activity, normalized)
+            selectedRelPath = normalized
+            val existsIdx = allTargets.indexOfFirst { it.relativePath.equals(normalized, ignoreCase = true) }
+            if (existsIdx < 0) {
+                allTargets.add(
+                    0,
+                    LocalDownloadTarget(
+                        displayName = MediaDownloader.friendlyAlbumName(normalized),
+                        relativePath = normalized,
+                        itemCount = 0,
+                        isCustom = true,
+                    )
+                )
+            }
+            customNameEt.setText("")
+            UiKit.setSectionExpanded(creatorBox, false, animate = true)
+            newFolderToggleBtn.text = "＋ 新建相册"
+            listScrollLp.height = dp(250)
+            listScroll.layoutParams = listScrollLp
+            renderTargets()
+            listScroll.smoothScrollTo(0, 0)
+            Toast.makeText(activity, "✅ 已选中新相册：${MediaDownloader.friendlyAlbumName(normalized)}", Toast.LENGTH_SHORT).show()
+        }
+
+        // Bottom Confirm Row
+        var dlgRef: AlertDialog? = null
+        val btnRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(activity, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) {
+            dlgRef?.dismiss()
+        }
+        val saveBtn = UiKit.createButton(
+            activity,
+            if (items.size == 1) "⬇️ 立即保存原图" else "⬇️ 保存 ${items.size} 项原图",
+            "#0A84FF", "#0070E0", "#5AC8FA", "#FFFFFF", 12
+        ) {
+            val chosenPath = selectedRelPath
+            Prefs.setLastDownloadRelPath(activity, chosenPath)
+            dlgRef?.dismiss()
+            startDownloadWithProgressDialog(items, chosenPath)
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.85f).apply { rightMargin = dp(10) })
+        btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(44), 1.45f))
+        card.addView(btnRow)
+
+        dlgRef = UiKit.showDarkCardDialog(activity, card, widthRatio = 0.92f)
+
+        // Scan real local phone albums asynchronously so modal pops open instantaneously!
+        ioPool.execute {
+            val scanned = MediaDownloader.discoverLocalAlbumTargets(activity)
+            mainHandler.post {
+                if (dlgRef?.isShowing != true) return@post
+                allTargets = scanned.toMutableList()
+                if (allTargets.none { it.relativePath.equals(selectedRelPath, ignoreCase = true) }) {
+                    allTargets.add(
+                        0,
+                        LocalDownloadTarget(
+                            displayName = MediaDownloader.friendlyAlbumName(selectedRelPath),
+                            relativePath = selectedRelPath,
+                            isCustom = true,
+                        )
+                    )
+                }
+                renderTargets()
+            }
+        }
+    }
+
+    private fun startDownloadWithProgressDialog(items: List<PictureItem>, targetRelPath: String) {
+        val serverUrl = Prefs.getServerUrl(activity)
+        val token = Prefs.getApiToken(activity)
+        val cancelled = AtomicBoolean(false)
+        val friendlyTarget = MediaDownloader.friendlyAlbumName(targetRelPath)
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(20), dp(20), dp(20), dp(18))
+        }
+        card.addView(TextView(activity).apply {
+            text = if (items.size == 1) "⬇️ 正在下载无损原图" else "⬇️ 正在批量下载原图"
+            textSize = 17f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(6))
+        })
+        card.addView(TextView(activity).apply {
+            text = "📁 保存至：$friendlyTarget（$targetRelPath）"
+            textSize = 12f
+            setTextColor(Color.parseColor("#7DD3FC"))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        val statusTv = TextView(activity).apply {
+            text = "正在连接服务器拉取第 1 / ${items.size} 项..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#E2E8F0"))
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(0, 0, 0, dp(10))
+        }
+        card.addView(statusTv)
+
+        val progressBar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 1000
+            progress = 0
+            isIndeterminate = items.size == 1 && items[0].sizeBytes <= 0L
+            progressTintList = ColorStateList.valueOf(UiKit.Colors.BLUE)
+            progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#263044"))
+        }
+        card.addView(progressBar, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(10)
+        ).apply { bottomMargin = dp(8) })
+
+        val detailTv = TextView(activity).apply {
+            text = "准备中..."
+            textSize = 11.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(0, 0, 0, dp(14))
+        }
+        card.addView(detailTv)
+
+        var dlgRef: AlertDialog? = null
+        val cancelBtn = UiKit.createButton(activity, "取消下载", "#25293A", "#353A50", "#475569", "#E5E5EA", 12) {
+            cancelled.set(true)
+            statusTv.text = "正在取消并清理临时文件..."
+        }
+        card.addView(cancelBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
+
+        dlgRef = UiKit.showDarkCardDialog(activity, card, widthRatio = 0.88f, cancelable = false)
+
+        Thread {
+            var okCount = 0
+            var failCount = 0
+            var totalSavedBytes = 0L
+            var lastSavedRel = targetRelPath
+            var lastError = ""
+            var lastSavedName = ""
+
+            for ((idx, item) in items.withIndex()) {
+                if (cancelled.get()) break
+                val itemLabel = item.origName.ifBlank { item.displayTitle() }
+                mainHandler.post {
+                    statusTv.text = "第 ${idx + 1} / ${items.size} 项 · $itemLabel"
+                    if (!item.hotPresent) {
+                        detailTv.text = "正在从云盘无损回源拉取原图..."
+                    }
+                }
+                var lastUiTick = 0L
+                val res = MediaDownloader.downloadOriginalToAlbum(
+                    ctx = activity,
+                    serverUrl = serverUrl,
+                    token = token,
+                    item = item,
+                    targetRelPath = targetRelPath,
+                    onBytesProgress = { dl, tot ->
+                        val now = System.currentTimeMillis()
+                        if (now - lastUiTick >= 90L || (tot > 0L && dl >= tot)) {
+                            lastUiTick = now
+                            val frac = if (tot > 0L) (dl.toDouble() / tot.toDouble()).coerceIn(0.0, 1.0) else 0.5
+                            val overall = ((idx.toDouble() + frac) / items.size.toDouble() * 1000.0).toInt().coerceIn(0, 1000)
+                            val dlText = MediaDownloader.formatBytes(dl).ifBlank { "${dl}B" }
+                            val totText = MediaDownloader.formatBytes(tot)
+                            mainHandler.post {
+                                progressBar.isIndeterminate = false
+                                progressBar.progress = overall
+                                detailTv.text = if (totText.isNotBlank()) {
+                                    "$dlText / $totText · ${(overall / 10)}%"
+                                } else {
+                                    "已下载 $dlText · ${(overall / 10)}%"
+                                }
+                            }
+                        }
+                    },
+                    isCancelled = { cancelled.get() },
+                )
+                if (res.cancelled) break
+                if (res.ok) {
+                    okCount++
+                    totalSavedBytes += res.bytesWritten
+                    if (res.savedRelPath.isNotBlank()) lastSavedRel = res.savedRelPath
+                    lastSavedName = res.displayName
+                } else {
+                    failCount++
+                    lastError = res.error
+                }
+            }
+
+            mainHandler.post {
+                try { dlgRef?.dismiss() } catch (_: Exception) {}
+                val bytesLabel = MediaDownloader.formatBytes(totalSavedBytes)
+                val savedAlbumLabel = MediaDownloader.friendlyAlbumName(lastSavedRel)
+                when {
+                    cancelled.get() -> {
+                        val note = if (okCount > 0) "已取消，此前已完成 $okCount 项（存于 $savedAlbumLabel）" else "已取消下载"
+                        Toast.makeText(activity, note, Toast.LENGTH_LONG).show()
+                    }
+                    failCount == 0 && okCount == 1 -> {
+                        Toast.makeText(
+                            activity,
+                            "✅ 原图已保存到「$savedAlbumLabel」（$lastSavedName · $bytesLabel）",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    failCount == 0 && okCount > 1 -> {
+                        Toast.makeText(
+                            activity,
+                            "✅ 已保存 $okCount 项原图到「$savedAlbumLabel」（共 $bytesLabel）",
+                            Toast.LENGTH_LONG
+                        ).show()
+                        if (multiSelectMode) exitMultiSelect()
+                    }
+                    okCount > 0 && failCount > 0 -> {
+                        UiKit.showInfoDialog(
+                            ctx = activity,
+                            title = "下载完成（部分失败）",
+                            rows = listOf(
+                                "成功保存" to "$okCount 项（共 $bytesLabel）",
+                                "保存目录" to "$savedAlbumLabel（$lastSavedRel）",
+                                "失败数量" to "$failCount 项",
+                                "失败原因" to lastError.ifBlank { "网络或权限异常" },
+                            ),
+                            buttonLabel = "知道了",
+                        )
+                        if (multiSelectMode) exitMultiSelect()
+                    }
+                    else -> {
+                        Toast.makeText(activity, "❌ 下载失败：${lastError.ifBlank { "未知错误" }}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }.start()
     }
 
     // ==================== Cross-Library Copy / Move + Delete ====================
