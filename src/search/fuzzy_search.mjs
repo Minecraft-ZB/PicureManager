@@ -451,11 +451,13 @@ for (const c of DOMAIN_CONCEPTS) {
     const isShortAscii = !isChinese && alias.length <= 3;
     let boundaryRe = null;
     if (isPureNumChassis) {
-      // Guard pure-digit chassis codes (e.g. 463/464/465/222/223/970/971/991/992) against prices/phone/room numbers
-      boundaryRe = new RegExp(`(?<![a-z0-9¥￥第尾房门楼栋室号])${alias}(?![a-z0-9元块米万千百号楼室层点分秒%％])`, 'g');
+      // Guard pure-digit chassis codes (e.g. 463/464/971) against prices/phone/room numbers, while allowing 971topcar / 464amg!
+      const extraBlock = alias === '463' ? 'a' : '';
+      boundaryRe = new RegExp(`(?<![a-z0-9¥￥第尾房门楼栋室号])${alias}(?![0-9${extraBlock}元块米万千百号楼室层点分秒%％])`, 'g');
     } else if (isChassisConcept) {
-      // Exact alphanumeric boundary so e.g. w463 does not substring-match inside w463a
-      boundaryRe = new RegExp(`(?<![a-z0-9])${alias}(?![a-z0-9])`, 'g');
+      // Guard alphanumeric chassis codes against digit suffixes and w463 vs w463a, while allowing w464amg / w464brabus!
+      const extraBlock = alias === 'w463' ? 'a' : '';
+      boundaryRe = new RegExp(`(?<![a-z0-9])${alias}(?![0-9${extraBlock}])`, 'g');
     } else if (isShortAscii) {
       if (/^[a-z]+$/.test(alias)) {
         boundaryRe = new RegExp(`(?<![a-z])${alias}(?![a-z])`, 'g');
