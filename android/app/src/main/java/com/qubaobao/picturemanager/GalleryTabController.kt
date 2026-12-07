@@ -3189,9 +3189,38 @@ class GalleryTabController(
                 })
                 row.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
+                if (t.isCustom && !t.isDefault) {
+                    val removeShortcutBtn = TextView(activity).apply {
+                        text = "✕"
+                        textSize = 12f
+                        setTextColor(UiKit.Colors.TEXT_TERTIARY)
+                        setPadding(dp(8), dp(6), dp(4), dp(6))
+                        setOnClickListener {
+                            UiKit.hapticTick(this)
+                            Prefs.removeCustomDownloadDir(activity, t.relativePath)
+                            allTargets.removeAll { it.relativePath.equals(t.relativePath, ignoreCase = true) }
+                            if (selectedRelPath.equals(t.relativePath, ignoreCase = true)) {
+                                selectedRelPath = allTargets.firstOrNull()?.relativePath ?: Prefs.DEFAULT_DOWNLOAD_REL_PATH
+                            }
+                            renderTargets()
+                            Toast.makeText(activity, "已从列表移除快捷相册（不删除本地照片）", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    row.addView(removeShortcutBtn)
+                }
+
                 listCol.addView(row, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
                 ).apply { bottomMargin = dp(7) })
+            }
+            if (!LocalSyncManager.hasMediaPermissions(activity)) {
+                listCol.addView(TextView(activity).apply {
+                    text = "提示：开启相册读取权限后，可自动扫描并列出手机现有全部相册；当前也可直接保存或点右上角「＋ 新建相册」。"
+                    textSize = 11f
+                    setTextColor(UiKit.Colors.TEXT_TERTIARY)
+                    setLineSpacing(dp(2).toFloat(), 1.0f)
+                    setPadding(dp(4), dp(4), dp(4), dp(4))
+                })
             }
         }
         renderTargets()

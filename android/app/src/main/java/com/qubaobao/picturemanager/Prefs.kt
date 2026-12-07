@@ -672,4 +672,20 @@ object Prefs {
             .putStringSet(KEY_CUSTOM_DOWNLOAD_DIRS, cur)
             .apply()
     }
+
+    fun removeCustomDownloadDir(ctx: Context, relPath: String) {
+        val clean = relPath.trim().trim('/')
+        if (clean.isBlank()) return
+        val cur = getCustomDownloadDirs(ctx)
+        val removed = cur.removeAll { it.equals(clean, ignoreCase = true) }
+        if (removed) {
+            ctx.getSharedPreferences(NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putStringSet(KEY_CUSTOM_DOWNLOAD_DIRS, cur)
+                .apply()
+        }
+        if (getLastDownloadRelPath(ctx).equals(clean, ignoreCase = true)) {
+            setLastDownloadRelPath(ctx, DEFAULT_DOWNLOAD_REL_PATH)
+        }
+    }
 }

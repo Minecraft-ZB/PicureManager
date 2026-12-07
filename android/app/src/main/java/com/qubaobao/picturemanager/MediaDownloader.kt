@@ -218,7 +218,7 @@ object MediaDownloader {
             isCust = customPaths.any { it.equals(lastPath, ignoreCase = true) },
         )
 
-        // 2. Default QuBaoBao download album
+        // 2. Default QuBaoBao download album + Built-in Camera quick target
         addEntry(
             relPath = Prefs.DEFAULT_DOWNLOAD_REL_PATH,
             isLast = false,
@@ -231,11 +231,12 @@ object MediaDownloader {
             addEntry(relPath = cp, isLast = false, isDef = false, isCust = true)
         }
 
-        // 4. All discovered real phone albums sorted by count descending
+        // 4. All discovered real phone albums sorted by count descending (plus DCIM/Camera fallback if unread)
         val sortedDisc = discovered.values.sortedByDescending { it.second }
         for ((canon, _) in sortedDisc) {
             addEntry(relPath = canon, isLast = false, isDef = false, isCust = false)
         }
+        addEntry(relPath = "DCIM/Camera", isLast = false, isDef = false, isCust = false)
 
         return out
     }
@@ -252,7 +253,13 @@ object MediaDownloader {
                 .take(80)
             if (clean.isNotBlank()) {
                 val hasExt = clean.contains('.') && clean.substringAfterLast('.').length in 2..5
-                return if (hasExt) clean else "$clean.$ext"
+                if (!hasExt) return "$clean.$ext"
+                val curExt = clean.substringAfterLast('.').lowercase(Locale.US)
+                val sameFamily = curExt == ext ||
+                    (curExt == "jpeg" && ext == "jpg") ||
+                    (curExt == "jpg" && ext == "jpeg") ||
+                    (curExt == "heif" && ext == "heic")
+                return if (sameFamily) clean else "${clean.substringBeforeLast('.')}.$ext"
             }
         }
         val titleSeg = listOf(item.brand, item.model, item.kit)
