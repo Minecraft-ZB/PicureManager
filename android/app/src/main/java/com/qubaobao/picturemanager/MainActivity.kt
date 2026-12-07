@@ -2,6 +2,7 @@ package com.qubaobao.picturemanager
 
 import android.Manifest
 import android.app.AppOpsManager
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -25,6 +26,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -808,10 +810,11 @@ class MainActivity : AppCompatActivity() {
         }
         val aiHdrCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         aiHdrCol.addView(TextView(this).apply {
-            text = "自然语言兜底搜图（可命名保存多套方案）"
-            textSize = 14.5f
+            text = "自然语言兜底搜图"
+            textSize = 15f
             setTextColor(UiKit.Colors.TEXT_PRIMARY)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
         })
         aiActiveBadgeTv = TextView(this).apply {
             textSize = 12f
@@ -1570,8 +1573,7 @@ class MainActivity : AppCompatActivity() {
         if (!::aiProfilesListBox.isInitialized) return
         val profiles = Prefs.getAiSearchProfiles(this)
         val active = Prefs.getActiveAiSearchProfile(this)
-        val activeKindTag = if (active.isCustomApi()) "方案一·API" else "方案二·免费Web"
-        aiActiveBadgeTv.text = "当前默认：${active.name}（$activeKindTag）"
+        aiActiveBadgeTv.text = "当前默认：${active.name}"
 
         aiProfilesListBox.removeAllViews()
         profiles.forEachIndexed { idx, prof ->
@@ -1752,36 +1754,140 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
 
-        // Scheme 1 Fields: API URL + API Key + Optional Model
+        // Scheme 1 Fields: One-Tap Presets + API URL + API Key (with 1-tap Paste) + Optional Model
         val apiFieldsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        apiFieldsBox.addView(makeFieldLabel("API 地址（OpenAI 兼容接口）"))
+
+        data class ApiPreset(val label: String, val name: String, val url: String, val model: String)
+        val apiPresets = listOf(
+            ApiPreset("DeepSeek", "DeepSeek-V3", "https://api.deepseek.com/v1", "deepseek-chat"),
+            ApiPreset("通义千问", "通义千问 Plus", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
+            ApiPreset("硅基流动", "硅基流动 Qwen", "https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-72B-Instruct"),
+            ApiPreset("OpenAI", "GPT-4o mini", "https://api.openai.com/v1", "gpt-4o-mini"),
+            ApiPreset("OpenRouter", "OpenRouter Flash", "https://openrouter.ai/api/v1", "google/gemini-2.5-flash"),
+        )
+        val presetNames = apiPresets.mapTo(HashSet()) { it.name }
+        apiFieldsBox.addView(makeFieldLabel("一键填入常用接口（选填，只需再粘贴密钥）"))
+        val presetScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val presetRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+
         val apiUrlEt = UiKit.createDarkInput(
             this,
             "如 https://api.deepseek.com/v1",
             editing?.apiUrl.orEmpty(),
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI,
         )
-        apiFieldsBox.addView(apiUrlEt, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(10) })
-
-        apiFieldsBox.addView(makeFieldLabel("API 密钥（仅保存在本机，不落盘日志）"))
         val apiKeyEt = UiKit.createDarkInput(
             this,
             "例如 sk-xxxxxxxxxxxxxxxx",
             editing?.apiKey.orEmpty(),
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
         )
-        apiFieldsBox.addView(apiKeyEt, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(10) })
-
-        apiFieldsBox.addView(makeFieldLabel("模型名称（选填，留空自动识别）"))
         val modelEt = UiKit.createDarkInput(
             this,
             "如 deepseek-chat / qwen-plus / gpt-4o-mini",
             editing?.model.orEmpty(),
         )
+
+        val presetChipViews = mutableListOf<Pair<ApiPreset, TextView>>()
+        fun refreshPresetHighlight() {
+            val curUrl = apiUrlEt.text.toString().trim().trimEnd('/')
+            for ((preset, tv) in presetChipViews) {
+                val active = curUrl.equals(preset.url.trimEnd('/'), ignoreCase = true)
+                tv.setTextColor(if (active) Color.WHITE else Color.parseColor("#CBD5E1"))
+                tv.background = UiKit.clickableBg(
+                    this@MainActivity,
+                    if (active) Color.parseColor("#4F46E5") else UiKit.Colors.SURFACE_INSET,
+                    Color.parseColor("#4338CA"),
+                    if (active) Color.parseColor("#818CF8") else UiKit.Colors.SEPARATOR,
+                    14
+                )
+            }
+        }
+        for (preset in apiPresets) {
+            val chip = TextView(this).apply {
+                text = preset.label
+                textSize = 11.5f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(11), dp(6), dp(11), dp(6))
+                UiKit.attachSpringPress(this, 0.94f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    val curNm = nameEt.text.toString().trim()
+                    if (curNm.isEmpty() || curNm in presetNames) {
+                        nameEt.setText(preset.name)
+                    }
+                    apiUrlEt.setText(preset.url)
+                    modelEt.setText(preset.model)
+                    refreshPresetHighlight()
+                    Toast.makeText(this@MainActivity, "已填入 ${preset.label}，再粘贴 API 密钥即可", Toast.LENGTH_SHORT).show()
+                }
+            }
+            presetChipViews.add(Pair(preset, chip))
+            presetRow.addView(chip, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) })
+        }
+        refreshPresetHighlight()
+        presetScroll.addView(presetRow)
+        apiFieldsBox.addView(presetScroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        apiFieldsBox.addView(makeFieldLabel("API 地址（OpenAI 兼容接口）"))
+        apiFieldsBox.addView(apiUrlEt, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        val keyLabelRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(4))
+        }
+        keyLabelRow.addView(TextView(this).apply {
+            text = "API 密钥（仅保存在本机）"
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(2), 0, 0, 0)
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        keyLabelRow.addView(TextView(this).apply {
+            text = "📋 粘贴密钥"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(9), dp(3), dp(9), dp(3))
+            background = UiKit.clickableBg(
+                this@MainActivity,
+                Color.parseColor("#172554"),
+                Color.parseColor("#1E3A8A"),
+                Color.parseColor("#3B82F6"),
+                9
+            )
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString()?.trim().orEmpty()
+                if (clip.isBlank()) {
+                    Toast.makeText(this@MainActivity, "剪贴板为空，请先复制你的 API 密钥", Toast.LENGTH_SHORT).show()
+                } else {
+                    apiKeyEt.setText(clip)
+                    apiKeyEt.setSelection(clip.length)
+                    Toast.makeText(this@MainActivity, "✅ 已粘贴密钥（${Prefs.maskApiKey(clip)}）", Toast.LENGTH_SHORT).show()
+                }
+            }
+        })
+        apiFieldsBox.addView(keyLabelRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        apiFieldsBox.addView(apiKeyEt, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        apiFieldsBox.addView(makeFieldLabel("模型名称（选填，留空自动识别）"))
         apiFieldsBox.addView(modelEt, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
@@ -1836,7 +1942,7 @@ class MainActivity : AppCompatActivity() {
             UiKit.hapticTick(it)
             selectedProvider = Prefs.AI_PROVIDER_GEMINI_WEB
             if (nameEt.text.toString().trim().isEmpty()) {
-                nameEt.setText("新加坡免费 Gemini Web")
+                nameEt.setText("免费 Gemini Web")
             }
             renderProviderTabs()
         }

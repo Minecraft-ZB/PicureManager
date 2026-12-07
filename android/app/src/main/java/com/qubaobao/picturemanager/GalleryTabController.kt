@@ -1,6 +1,7 @@
 package com.qubaobao.picturemanager
 
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Outline
@@ -25,6 +26,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -131,6 +133,12 @@ class GalleryTabController(
     private var isAiResultMode: Boolean = false
     private var aiSearchSeq: Int = 0
     private lateinit var browserAiBtn: TextView
+    private lateinit var browserAiBanner: LinearLayout
+    private lateinit var browserAiSpinner: ProgressBar
+    private lateinit var browserAiTitleTv: TextView
+    private lateinit var browserAiBodyTv: TextView
+    private var browserAiTicker: Runnable? = null
+    private var browserAiStartMs: Long = 0L
     private var selectedFolders: LinkedHashSet<String> = LinkedHashSet()
     private var cachedFolders: List<FolderItem> = emptyList()
     private var multiSelectMode: Boolean = false
@@ -458,11 +466,12 @@ class GalleryTabController(
             setPadding(dp(14), dp(2), dp(6), dp(2))
         }
         globalSearchInput = EditText(activity).apply {
-            hint = "🔍 搜索所有已启用图库中的图片/动图/视频..."
+            hint = "🔍 搜关键词，或输入描述点 ✨ AI"
             textSize = 13.5f
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
             background = null
+            setPadding(0, 0, dp(6), 0)
             isSingleLine = true
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setOnEditorActionListener { v, actionId, _ ->
@@ -1205,6 +1214,78 @@ class GalleryTabController(
         renderSortFilterPills()
         toolBar.addView(sortFilterScroll)
 
+        // Row 4 (Collapsible): Polished Indigo AI Deep Search Status / Explanation Banner
+        browserAiBanner = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#181B38"), Color.parseColor("#4F46E5"), 12)
+            setPadding(dp(11), dp(8), dp(10), dp(8))
+            visibility = View.GONE
+        }
+        val aiBanHdr = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(4))
+        }
+        browserAiSpinner = ProgressBar(activity).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#818CF8"))
+            visibility = View.GONE
+        }
+        browserAiTitleTv = TextView(activity).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#A5B4FC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val aiBanSwitch = TextView(activity).apply {
+            text = "切换方案 ▾"
+            textSize = 11f
+            setTextColor(Color.parseColor("#E0E7FF"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = clickableBg(Color.parseColor("#2A2E5C"), Color.parseColor("#373C75"), Color.parseColor("#6366F1"), 9)
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                openAiProfileQuickPickerDialog {
+                    val q = browserSearchInput.text.toString().trim()
+                    if (q.isNotBlank()) runAiDeepSearchInBrowser(q)
+                }
+            }
+        }
+        val aiBanClose = TextView(activity).apply {
+            text = "✕"
+            textSize = 12f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(7), dp(2), dp(4), dp(2))
+            setOnClickListener {
+                stopBrowserAiTicker()
+                browserAiBanner.visibility = View.GONE
+                if (isAiResultMode) {
+                    activeQuery = ""
+                    browserSearchInput.setText("")
+                    loadPhotos(reset = true)
+                }
+            }
+        }
+        aiBanHdr.addView(browserAiSpinner, LinearLayout.LayoutParams(dp(15), dp(15)).apply { rightMargin = dp(6) })
+        aiBanHdr.addView(browserAiTitleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+        aiBanHdr.addView(aiBanSwitch, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(4) })
+        aiBanHdr.addView(aiBanClose)
+        browserAiBodyTv = TextView(activity).apply {
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#EEF2FF"))
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+        }
+        browserAiBanner.addView(aiBanHdr)
+        browserAiBanner.addView(browserAiBodyTv)
+        toolBar.addView(browserAiBanner, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8) })
+
         browserTopChrome.addView(toolBar)
         browserTopChrome.addView(View(activity).apply { setBackgroundColor(Color.parseColor("#243045")) },
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1))
@@ -1491,6 +1572,27 @@ class GalleryTabController(
         dlgRef = UiKit.showDarkCardDialog(activity, card, widthRatio = 0.88f)
     }
 
+    private fun stopBrowserAiTicker() {
+        browserAiTicker?.let { mainHandler.removeCallbacks(it) }
+        browserAiTicker = null
+    }
+
+    private fun startBrowserAiTicker(profile: AiSearchProfile) {
+        stopBrowserAiTicker()
+        browserAiStartMs = System.currentTimeMillis()
+        val eta = if (profile.isCustomApi()) "自定义 API 约 3~10 秒" else "免费通道约 15~35 秒"
+        val tick = object : Runnable {
+            override fun run() {
+                if (!::browserAiBanner.isInitialized || browserAiBanner.visibility != View.VISIBLE || browserAiSpinner.visibility != View.VISIBLE) return
+                val sec = ((System.currentTimeMillis() - browserAiStartMs) / 1000L).coerceAtLeast(0L)
+                browserAiBodyTv.text = "正在理解抽象描述并精排图库 · 已思考 ${sec}s（$eta）"
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+        browserAiTicker = tick
+        tick.run()
+    }
+
     private fun runAiDeepSearchInBrowser(query: String) {
         val url = Prefs.getServerUrl(activity)
         val tok = Prefs.getApiToken(activity)
@@ -1513,9 +1615,18 @@ class GalleryTabController(
         if (isGlobalSearchMode) {
             browserTitle.text = "✨ AI 搜图：$cleanQ"
         }
-        val eta = if (profile.isCustomApi()) "约3~10秒" else "约15~40秒"
-        browserSubTitle.text = "✨ 正在用「${profile.name}」深度搜图（$eta）..."
+        browserSubTitle.text = "✨ AI 深度搜图中..."
         if (::browserAiBtn.isInitialized) browserAiBtn.text = "✨ …"
+        if (::browserAiBanner.isInitialized) {
+            browserAiTitleTv.text = "✨ AI 正在思考 · ${profile.name}"
+            browserAiSpinner.visibility = View.VISIBLE
+            browserAiBanner.visibility = View.VISIBLE
+            startBrowserAiTicker(profile)
+        }
+        if (photoItems.isEmpty()) {
+            browserEmptyText.visibility = View.VISIBLE
+            browserEmptyText.text = "✨ AI 正在理解「$cleanQ」并在图库中深度筛选..."
+        }
         browserScrollDyAccum = 0
         if (browserChromeHidden) setBrowserChromeHidden(false, animate = true)
 
@@ -1533,6 +1644,7 @@ class GalleryTabController(
                 )
                 mainHandler.post {
                     if (seq != aiSearchSeq) return@post
+                    stopBrowserAiTicker()
                     isLoadingPhotos = false
                     if (::browserAiBtn.isInitialized) browserAiBtn.text = "✨ AI"
                     photoItems.clear()
@@ -1540,14 +1652,17 @@ class GalleryTabController(
                     totalMatches = res.items.size
                     hasMorePhotos = false
                     val secText = if (res.latencyMs >= 1000) String.format("%.1fs", res.latencyMs / 1000.0) else "${res.latencyMs}ms"
-                    val exp = res.explanation.ifBlank { res.intentSummary }
-                    browserSubTitle.text = if (exp.isNotBlank()) {
-                        "✨ ${res.total}项 ($secText) · $exp"
-                    } else {
-                        "✨ AI(${res.profileName}) · 共 ${res.total} 项 ($secText)"
+                    val exp = res.explanation.ifBlank { res.intentSummary }.ifBlank { "已完成 AI 深度语义筛选" }
+                    val fbTag = if (res.fallbackUsed) " · 扩词回退" else ""
+                    browserSubTitle.text = "✨ AI 深搜 · 共 ${res.total} 项 ($secText)"
+                    if (::browserAiBanner.isInitialized) {
+                        browserAiSpinner.visibility = View.GONE
+                        browserAiTitleTv.text = "✨ AI 理解 · ${res.profileName}$fbTag"
+                        browserAiBodyTv.text = exp
+                        browserAiBanner.visibility = View.VISIBLE
                     }
                     browserEmptyText.visibility = if (photoItems.isEmpty()) View.VISIBLE else View.GONE
-                    browserEmptyText.text = "AI 深度搜图暂未找到匹配图片\n${res.explanation.ifBlank { "试试换一种描述或长按「✨ AI」切换模型方案" }}"
+                    browserEmptyText.text = "AI 深度搜图暂未找到匹配图片\n$exp"
                     photoAdapter.notifyDataSetChanged()
                     if (photoItems.isNotEmpty()) {
                         photoGridLm.scrollToPositionWithOffset(0, 0)
@@ -1556,10 +1671,17 @@ class GalleryTabController(
             } catch (e: Exception) {
                 mainHandler.post {
                     if (seq != aiSearchSeq) return@post
+                    stopBrowserAiTicker()
                     isLoadingPhotos = false
                     if (::browserAiBtn.isInitialized) browserAiBtn.text = "✨ AI"
                     val err = e.message?.take(60) ?: "请求异常"
-                    browserSubTitle.text = "❌ AI 搜图失败：$err"
+                    browserSubTitle.text = "❌ AI 搜图失败"
+                    if (::browserAiBanner.isInitialized) {
+                        browserAiSpinner.visibility = View.GONE
+                        browserAiTitleTv.text = "❌ ${profile.name} 请求失败"
+                        browserAiBodyTv.text = "$err（点右侧「切换方案」可换用其他方案）"
+                        browserAiBanner.visibility = View.VISIBLE
+                    }
                     Toast.makeText(activity, "AI 搜图失败：$err", Toast.LENGTH_LONG).show()
                 }
             }
@@ -1723,6 +1845,8 @@ class GalleryTabController(
     }
 
     private fun closeBrowser() {
+        stopBrowserAiTicker()
+        if (::browserAiBanner.isInitialized) browserAiBanner.visibility = View.GONE
         exitMultiSelect()
         setBrowserChromeHidden(false, animate = false)
         albumsLayer.visibility = View.VISIBLE
@@ -1792,6 +1916,8 @@ class GalleryTabController(
         if (reset) {
             isAiResultMode = false
             aiSearchSeq++
+            stopBrowserAiTicker()
+            if (::browserAiBanner.isInitialized) browserAiBanner.visibility = View.GONE
             if (::browserAiBtn.isInitialized) browserAiBtn.text = "✨ AI"
         }
         isLoadingPhotos = true

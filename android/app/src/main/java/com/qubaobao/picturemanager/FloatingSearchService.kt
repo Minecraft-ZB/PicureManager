@@ -13,6 +13,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.PixelFormat
@@ -52,6 +53,7 @@ import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -341,6 +343,14 @@ class FloatingSearchService : Service() {
     private var updatePillBtn: Button? = null
     private var folderFilterBtn: TextView? = null
     private var aiSearchBtn: TextView? = null
+    private var aiResultBanner: LinearLayout? = null
+    private var aiResultTitleTv: TextView? = null
+    private var aiResultBodyTv: TextView? = null
+    private var aiLoadingOverlay: LinearLayout? = null
+    private var aiLoadingProfileTv: TextView? = null
+    private var aiLoadingTimerTv: TextView? = null
+    private var aiLoadingTicker: Runnable? = null
+    private var aiSearchStartedAtMs: Long = 0L
     private val quickChipViews = LinkedHashMap<String, TextView>()
     private var intentText: TextView? = null
     private var statusText: TextView? = null
@@ -421,6 +431,7 @@ class FloatingSearchService : Service() {
         LocalSyncManager.unregisterObserver(this)
         WeChatInputWatcherService.listener = null
         searchDebounce?.let { mainHandler.removeCallbacks(it) }
+        stopAiLoadingTicker()
         autoDebounce?.let { mainHandler.removeCallbacks(it) }
         autoHideStripRunnable?.let { mainHandler.removeCallbacks(it) }
         contactStripHideRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1689,20 +1700,20 @@ class FloatingSearchService : Service() {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { rightMargin = dp(6) })
 
+        // Split Ergonomic AI Deep Search Pill: [ ✨ AI深搜 | ▾ ] (1-tap search + 1-tap switch profile!)
+        val aiSplitPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(Color.parseColor("#4F46E5"), Color.parseColor("#818CF8"), 16)
+        }
         val aiPill = TextView(this).apply {
             text = "✨ AI深搜"
             textSize = 12.5f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(10), dp(5), dp(10), dp(5))
+            setPadding(dp(10), dp(5), dp(7), dp(5))
             maxLines = 1
-            background = clickableBg(
-                Color.parseColor("#4F46E5"),
-                Color.parseColor("#4338CA"),
-                Color.parseColor("#818CF8"),
-                16
-            )
-            UiKit.attachSpringPress(this, 0.94f)
+            UiKit.attachSpringPress(this, 0.95f)
             setOnClickListener {
                 UiKit.hapticTick(this)
                 triggerAiDeepSearch()
@@ -1713,8 +1724,27 @@ class FloatingSearchService : Service() {
                 true
             }
         }
+        val aiSplitDivider = View(this).apply {
+            setBackgroundColor(Color.parseColor("#66C7D2FE"))
+        }
+        val aiSwitchArrow = TextView(this).apply {
+            text = "▾"
+            contentDescription = "切换AI方案"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#E0E7FF"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(7), dp(5), dp(9), dp(5))
+            UiKit.attachSpringPress(this, 0.92f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                openAiProfileQuickPicker()
+            }
+        }
+        aiSplitPill.addView(aiPill)
+        aiSplitPill.addView(aiSplitDivider, LinearLayout.LayoutParams(dp(1), dp(14)))
+        aiSplitPill.addView(aiSwitchArrow)
         aiSearchBtn = aiPill
-        chipBar.addView(aiPill, LinearLayout.LayoutParams(
+        chipBar.addView(aiSplitPill, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { rightMargin = dp(6) })
@@ -1749,7 +1779,7 @@ class FloatingSearchService : Service() {
         chipBar.addView(chipScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         sheetCard.addView(chipBar)
 
-        // Row 3: Live Intent Understanding Line
+        // Row 3: Live Intent Understanding Line + Collapsible Multi-Line AI Result Banner
         val intentTv = TextView(this).apply {
             textSize = 11f
             setTextColor(Color.parseColor("#6EE7B7"))
@@ -1760,7 +1790,57 @@ class FloatingSearchService : Service() {
         intentText = intentTv
         sheetCard.addView(intentTv)
 
-        // Row 4: 3-Column Fast Thumbnail Grid (OVER_SCROLL_NEVER enables seamless list-top pull-down-to-close!)
+        val aiBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#181B38"), Color.parseColor("#4F46E5"), 12)
+            setPadding(dp(11), dp(8), dp(10), dp(8))
+            visibility = View.GONE
+        }
+        val aiBannerHdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(4))
+        }
+        val aiBannerTitle = TextView(this).apply {
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#A5B4FC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val aiBannerSwitchPill = TextView(this).apply {
+            text = "切换方案 ▾"
+            textSize = 11f
+            setTextColor(Color.parseColor("#E0E7FF"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(8), dp(3), dp(8), dp(3))
+            background = clickableBg(Color.parseColor("#2A2E5C"), Color.parseColor("#373C75"), Color.parseColor("#6366F1"), 9)
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                openAiProfileQuickPicker()
+            }
+        }
+        aiBannerHdr.addView(aiBannerTitle, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+        aiBannerHdr.addView(aiBannerSwitchPill)
+        val aiBannerBody = TextView(this).apply {
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#EEF2FF"))
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+        }
+        aiBanner.addView(aiBannerHdr)
+        aiBanner.addView(aiBannerBody)
+        aiResultBanner = aiBanner
+        aiResultTitleTv = aiBannerTitle
+        aiResultBodyTv = aiBannerBody
+        sheetCard.addView(aiBanner, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(6) })
+
+        // Row 4: 3-Column Fast Thumbnail Grid + Centered AI Thinking State Overlay
+        val gridHost = FrameLayout(this)
         val gridLm = GridLayoutManager(this@FloatingSearchService, 3)
         val rv = RecyclerView(this).apply {
             layoutManager = gridLm
@@ -1782,7 +1862,101 @@ class FloatingSearchService : Service() {
                 }
             }
         })
-        sheetCard.addView(rv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        gridHost.addView(rv, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+
+        val aiLoadingWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#E60F121C"))
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+            visibility = View.GONE
+            isClickable = true
+        }
+        val aiLoadingCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = roundedBg(Color.parseColor("#181B38"), Color.parseColor("#6366F1"), 16)
+            setPadding(dp(20), dp(18), dp(20), dp(16))
+        }
+        val spinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(Color.parseColor("#818CF8"))
+        }
+        aiLoadingCard.addView(spinner, LinearLayout.LayoutParams(dp(34), dp(34)).apply { bottomMargin = dp(10) })
+        aiLoadingCard.addView(TextView(this).apply {
+            text = "✨ AI 正在深度搜图"
+            textSize = 15.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+        val loadProfTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#A5B4FC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            background = roundedBg(Color.parseColor("#262A54"), Color.parseColor("#4F46E5"), 10)
+            gravity = Gravity.CENTER
+        }
+        aiLoadingProfileTv = loadProfTv
+        aiLoadingCard.addView(loadProfTv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(8); bottomMargin = dp(8) })
+        val loadTimerTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            gravity = Gravity.CENTER
+            setLineSpacing(dp(2).toFloat(), 1.0f)
+        }
+        aiLoadingTimerTv = loadTimerTv
+        aiLoadingCard.addView(loadTimerTv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        val loadActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+        }
+        val loadSwitchBtn = TextView(this).apply {
+            text = "切换方案"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#E0E7FF"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = clickableBg(Color.parseColor("#2A2E5C"), Color.parseColor("#373C75"), Color.parseColor("#6366F1"), 10)
+            setOnClickListener { openAiProfileQuickPicker() }
+        }
+        val loadCancelBtn = TextView(this).apply {
+            text = "取消"
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
+            background = clickableBg(Color.parseColor("#25293A"), Color.parseColor("#353A50"), Color.parseColor("#3F455E"), 10)
+            setOnClickListener {
+                searchSeq.incrementAndGet()
+                stopAiLoadingTicker()
+                aiLoadingOverlay?.visibility = View.GONE
+                aiSearchBtn?.text = "✨ AI深搜"
+                isAiSearchResultActive = false
+                statusText?.text = "取宝宝找图 · 已取消 AI 深搜"
+            }
+        }
+        loadActionRow.addView(loadSwitchBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(10) })
+        loadActionRow.addView(loadCancelBtn)
+        aiLoadingCard.addView(loadActionRow)
+        aiLoadingWrap.addView(aiLoadingCard, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        aiLoadingOverlay = aiLoadingWrap
+        gridHost.addView(aiLoadingWrap, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ))
+        sheetCard.addView(gridHost, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
         // Wire list-top seamless pull-down-to-close into ResizableSheetLayout!
         sheetCard.canChildScrollUp = { rv.canScrollVertically(-1) }
@@ -1982,6 +2156,13 @@ class FloatingSearchService : Service() {
                 updatePillBtn = null
                 folderFilterBtn = null
                 aiSearchBtn = null
+                stopAiLoadingTicker()
+                aiResultBanner = null
+                aiResultTitleTv = null
+                aiResultBodyTv = null
+                aiLoadingOverlay = null
+                aiLoadingProfileTv = null
+                aiLoadingTimerTv = null
                 isAiSearchResultActive = false
                 quickChipViews.clear()
                 intentText = null
@@ -2680,6 +2861,32 @@ class FloatingSearchService : Service() {
         wm.addView(overlay, lp)
     }
 
+    private fun stopAiLoadingTicker() {
+        aiLoadingTicker?.let { mainHandler.removeCallbacks(it) }
+        aiLoadingTicker = null
+    }
+
+    private fun startAiLoadingTicker(profile: AiSearchProfile) {
+        stopAiLoadingTicker()
+        aiSearchStartedAtMs = System.currentTimeMillis()
+        val etaHint = if (profile.isCustomApi()) "自定义 API 通常 3~10 秒" else "免费通道通常 15~35 秒"
+        val tick = object : Runnable {
+            override fun run() {
+                if (aiLoadingOverlay?.visibility != View.VISIBLE) return
+                val sec = ((System.currentTimeMillis() - aiSearchStartedAtMs) / 1000L).coerceAtLeast(0L)
+                val step = when {
+                    sec < 4L -> "正在理解你的抽象描述并扩写检索词..."
+                    sec < 14L -> "正在全库宽召回候选图并进行语义精排..."
+                    else -> "AI 正在仔细比对候选图片细节与标签..."
+                }
+                aiLoadingTimerTv?.text = "$step\n已思考 ${sec}s · $etaHint"
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+        aiLoadingTicker = tick
+        tick.run()
+    }
+
     private fun triggerAiDeepSearch() {
         val url = Prefs.getServerUrl(this)
         val tok = Prefs.getApiToken(this)
@@ -2690,15 +2897,15 @@ class FloatingSearchService : Service() {
         val query = searchInput?.text?.toString()?.trim().orEmpty()
         if (query.isBlank()) {
             searchInput?.let { inp ->
-                inp.hint = "输入抽象描述（如：大G车顶黑方盒子）再点 ✨ AI深搜"
+                inp.hint = "输入抽象描述，点 ✨ AI深搜"
                 showKeyboard(inp)
             }
-            Toast.makeText(this, "请先输入抽象描述，再点「✨ AI深搜」（长按可切换方案）", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "请先输入抽象描述，再点「✨ AI深搜」", Toast.LENGTH_SHORT).show()
             return
         }
         val profile = Prefs.getActiveAiSearchProfile(this)
         if (profile.isCustomApi() && (profile.apiUrl.isBlank() || profile.apiKey.isBlank())) {
-            Toast.makeText(this, "当前方案「${profile.name}」未填 API 地址或密钥，请长按切换方案或去设置补充", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "当前方案「${profile.name}」未填 API 地址或密钥，请切换方案或去设置补充", Toast.LENGTH_LONG).show()
             openAiProfileQuickPicker()
             return
         }
@@ -2717,8 +2924,12 @@ class FloatingSearchService : Service() {
 
         aiSearchBtn?.text = "✨ 思考中…"
         statusText?.text = "✨ AI深搜 · 思考中..."
-        val etaNote = if (profile.isCustomApi()) "约 3~10 秒" else "约 15~40 秒（免费通道）"
-        intentText?.text = "✨ 正在用「${profile.name}」深度理解描述并精排图库（$etaNote，长按按钮可切方案）"
+        intentText?.visibility = View.GONE
+        aiResultBanner?.visibility = View.GONE
+        val kindTag = if (profile.isCustomApi()) "方案一 · 自定义 API" else "方案二 · 新加坡免费通道"
+        aiLoadingProfileTv?.text = "${profile.name}（$kindTag）"
+        aiLoadingOverlay?.visibility = View.VISIBLE
+        startAiLoadingTicker(profile)
 
         Thread {
             try {
@@ -2733,6 +2944,8 @@ class FloatingSearchService : Service() {
                 )
                 mainHandler.post {
                     if (reqSeq != searchSeq.get()) return@post
+                    stopAiLoadingTicker()
+                    aiLoadingOverlay?.visibility = View.GONE
                     aiSearchBtn?.text = "✨ AI深搜"
                     currentItems = res.items
                     currentTotalMatches = res.items.size
@@ -2743,17 +2956,25 @@ class FloatingSearchService : Service() {
                     val note = res.explanation.ifBlank { res.intentSummary }.ifBlank {
                         if (res.expandedQueries.isNotEmpty()) "已扩词：${res.expandedQueries.take(3).joinToString(" / ")}" else "已完成 AI 深度筛选"
                     }
-                    val fbTag = if (res.fallbackUsed) " [扩词回退]" else ""
-                    intentText?.text = "✨ ${res.profileName}$fbTag：$note"
+                    val fbTag = if (res.fallbackUsed) " · 扩词回退" else ""
+                    aiResultTitleTv?.text = "✨ AI 理解 · ${res.profileName}$fbTag"
+                    aiResultBodyTv?.text = note
+                    aiResultBanner?.visibility = View.VISIBLE
+                    intentText?.visibility = View.GONE
                 }
             } catch (e: Exception) {
                 mainHandler.post {
                     if (reqSeq != searchSeq.get()) return@post
+                    stopAiLoadingTicker()
+                    aiLoadingOverlay?.visibility = View.GONE
                     aiSearchBtn?.text = "✨ AI深搜"
                     isAiSearchResultActive = false
                     val errMsg = e.message?.take(60) ?: "请求异常"
                     statusText?.text = "✨ AI深搜失败"
-                    intentText?.text = "❌ ${profile.name}：$errMsg（长按「✨ AI深搜」可切换其他方案）"
+                    aiResultTitleTv?.text = "❌ ${profile.name} 请求失败"
+                    aiResultBodyTv?.text = "$errMsg（点右侧「切换方案」可换用其他方案）"
+                    aiResultBanner?.visibility = View.VISIBLE
+                    intentText?.visibility = View.GONE
                     Toast.makeText(this@FloatingSearchService, "AI 搜图失败：$errMsg", Toast.LENGTH_LONG).show()
                 }
             }
@@ -2773,6 +2994,10 @@ class FloatingSearchService : Service() {
         val reqSeq = searchSeq.incrementAndGet()
         isLoadingMore = false
         isAiSearchResultActive = false
+        stopAiLoadingTicker()
+        aiLoadingOverlay?.visibility = View.GONE
+        aiResultBanner?.visibility = View.GONE
+        intentText?.visibility = View.VISIBLE
         aiSearchBtn?.text = "✨ AI深搜"
         currentLoadedQuery = query
         currentLoadedScope = scope

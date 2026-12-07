@@ -32,7 +32,7 @@ data class AiSearchProfile(
             val m = model.trim()
             if (m.isNotBlank()) "$host · $m · $masked" else "$host · 自动模型 · $masked"
         } else {
-            "新加坡免费 Gemini Web · 0费用 · 免密钥"
+            "新加坡内置通道 · 0 费用 · 免密钥"
         }
     }
 }
@@ -499,7 +499,7 @@ object Prefs {
     private fun defaultBuiltinAiProfile(): AiSearchProfile {
         return AiSearchProfile(
             id = DEFAULT_AI_PROFILE_ID,
-            name = "新加坡免费 Gemini Web（0费用）",
+            name = "免费 Gemini Web",
             provider = AI_PROVIDER_GEMINI_WEB,
         )
     }
@@ -540,10 +540,15 @@ object Prefs {
                         AI_PROVIDER_OPENAI
                     }
                     if (id.isNotBlank() && name.isNotBlank()) {
+                        val migratedName = if (id == DEFAULT_AI_PROFILE_ID && name == "新加坡免费 Gemini Web（0费用）") {
+                            "免费 Gemini Web"
+                        } else {
+                            name
+                        }
                         out.add(
                             AiSearchProfile(
                                 id = id,
-                                name = name,
+                                name = migratedName,
                                 provider = provider,
                                 apiUrl = o.optString("api_url").trim(),
                                 apiKey = o.optString("api_key").trim(),
