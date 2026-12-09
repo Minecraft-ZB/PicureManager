@@ -1,0 +1,1291 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>趣宝宝图床 · 全球 HTTPS 外链上传</title>
+<style>
+  :root {
+    --bg: #080b12;
+    --card: #121723;
+    --card-2: #171e2d;
+    --inset: #0c1019;
+    --border: rgba(148, 163, 184, 0.16);
+    --border-strong: rgba(129, 140, 248, 0.45);
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --subtle: #64748b;
+    --blue: #0a84ff;
+    --blue-h: #2594ff;
+    --indigo: #6366f1;
+    --indigo-h: #818cf8;
+    --green: #10b981;
+    --red: #f87171;
+    --radius: 18px;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background:
+      radial-gradient(900px 420px at 15% -10%, rgba(99, 102, 241, 0.18), transparent 60%),
+      radial-gradient(760px 380px at 90% 0%, rgba(10, 132, 255, 0.14), transparent 60%),
+      var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: #93c5fd; text-decoration: none; }
+  .hidden { display: none !important; }
+
+  /* Auth Shell */
+  .auth-wrap {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
+  }
+  .auth-card {
+    width: 100%;
+    max-width: 420px;
+    background: rgba(18, 23, 35, 0.92);
+    border: 1px solid var(--border);
+    border-radius: 22px;
+    padding: 28px 24px 24px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    backdrop-filter: blur(18px);
+  }
+  .brand-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .brand-icon {
+    width: 42px;
+    height: 42px;
+    border-radius: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+    background: linear-gradient(135deg, #4f46e5, #0a84ff);
+    box-shadow: 0 8px 24px rgba(99, 102, 241, 0.35);
+    flex-shrink: 0;
+  }
+  .brand-title {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    margin: 0;
+  }
+  .brand-sub {
+    font-size: 12.5px;
+    color: var(--muted);
+    margin: 3px 0 0;
+  }
+
+  .seg {
+    display: flex;
+    gap: 4px;
+    padding: 4px;
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+  }
+  .seg button {
+    flex: 1;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 10px;
+    border-radius: 9px;
+    cursor: pointer;
+    transition: all 0.16s ease;
+    white-space: nowrap;
+  }
+  .seg button.active {
+    background: #232b3e;
+    color: var(--text);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  }
+
+  .field { margin-top: 12px; }
+  .field label {
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--muted);
+    margin: 0 0 6px 2px;
+  }
+  .input {
+    width: 100%;
+    padding: 11px 13px;
+    border-radius: 12px;
+    border: 1px solid var(--border);
+    background: var(--inset);
+    color: var(--text);
+    font-size: 14px;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .input:focus {
+    border-color: var(--indigo-h);
+    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.18);
+  }
+  .btn {
+    border: 1px solid transparent;
+    border-radius: 12px;
+    padding: 11px 16px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    color: var(--text);
+    background: #1f2738;
+    transition: transform 0.1s ease, background 0.15s ease, opacity 0.15s ease;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+  .btn:hover { background: #2a344a; }
+  .btn:active { transform: scale(0.98); }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(135deg, #4f46e5, #0a84ff);
+    border-color: rgba(165, 180, 252, 0.35);
+  }
+  .btn-primary:hover { filter: brightness(1.08); }
+  .btn-blue { background: var(--blue); }
+  .btn-blue:hover { background: var(--blue-h); }
+  .btn-indigo { background: #4f46e5; }
+  .btn-indigo:hover { background: #6366f1; }
+  .btn-danger {
+    background: rgba(239, 68, 68, 0.14);
+    border-color: rgba(248, 113, 113, 0.32);
+    color: #fca5a5;
+  }
+  .btn-danger:hover { background: rgba(239, 68, 68, 0.24); }
+  .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 9px; }
+
+  .err-box {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border-radius: 11px;
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(248, 113, 113, 0.3);
+    color: #fecaca;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+  .auth-footnote {
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--subtle);
+    line-height: 1.6;
+  }
+
+  /* Studio Shell */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(8, 11, 18, 0.84);
+    backdrop-filter: blur(18px);
+    border-bottom: 1px solid var(--border);
+  }
+  .topbar-inner {
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .top-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .top-brand .brand-icon { width: 34px; height: 34px; font-size: 17px; border-radius: 10px; }
+  .top-title { font-size: 16px; font-weight: 700; }
+  .top-pill {
+    font-size: 11.5px;
+    color: #c7d2fe;
+    background: rgba(99, 102, 241, 0.16);
+    border: 1px solid rgba(129, 140, 248, 0.3);
+    padding: 3px 9px;
+    border-radius: 999px;
+  }
+  .user-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .user-chip {
+    font-size: 12px;
+    color: var(--muted);
+    background: var(--card);
+    border: 1px solid var(--border);
+    padding: 6px 11px;
+    border-radius: 999px;
+  }
+  .user-chip strong { color: var(--text); font-weight: 600; }
+
+  .main {
+    max-width: 1040px;
+    margin: 0 auto;
+    padding: 20px 16px 64px;
+  }
+
+  .panel {
+    background: rgba(18, 23, 35, 0.88);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px;
+    margin-bottom: 18px;
+  }
+
+  .controls-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .ctrl-item label {
+    display: block;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--muted);
+    margin: 0 0 6px 2px;
+  }
+
+  .dropzone {
+    border: 2px dashed rgba(129, 140, 248, 0.38);
+    border-radius: 18px;
+    background: linear-gradient(180deg, rgba(16, 22, 36, 0.9), rgba(11, 15, 25, 0.92));
+    padding: 38px 20px;
+    text-align: center;
+    cursor: pointer;
+    transition: border-color 0.16s ease, background 0.16s ease, transform 0.12s ease;
+  }
+  .dropzone:hover, .dropzone.dragover {
+    border-color: #818cf8;
+    background: linear-gradient(180deg, rgba(35, 42, 76, 0.45), rgba(14, 21, 38, 0.95));
+  }
+  .dropzone.dragover { transform: scale(1.005); }
+  .dz-icon { font-size: 36px; margin-bottom: 8px; }
+  .dz-title { font-size: 16.5px; font-weight: 700; margin: 0 0 6px; }
+  .dz-sub { font-size: 12.5px; color: var(--muted); margin: 0; line-height: 1.6; }
+  .dz-kbd {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: #1e293b;
+    border: 1px solid var(--border);
+    color: #e2e8f0;
+    font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+
+  .section-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+    flex-wrap: wrap;
+  }
+  .section-title {
+    font-size: 15.5px;
+    font-weight: 700;
+    margin: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .badge {
+    font-size: 11.5px;
+    color: var(--muted);
+    background: var(--inset);
+    border: 1px solid var(--border);
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-weight: 600;
+  }
+
+  /* Upload result list */
+  .upload-list { display: flex; flex-direction: column; gap: 10px; }
+  .up-card {
+    display: grid;
+    grid-template-columns: 74px minmax(0, 1fr);
+    gap: 12px;
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 12px;
+    align-items: center;
+  }
+  .up-thumb {
+    width: 74px;
+    height: 74px;
+    border-radius: 10px;
+    object-fit: cover;
+    background: var(--inset);
+    border: 1px solid var(--border);
+  }
+  .up-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 5px;
+  }
+  .up-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .up-meta { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+  .prog-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--inset);
+    overflow: hidden;
+    margin: 6px 0;
+  }
+  .prog-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #4f46e5, #0a84ff);
+    transition: width 0.14s ease;
+  }
+  .url-line {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    color: #93c5fd;
+    background: var(--inset);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7px 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    margin-bottom: 8px;
+  }
+  .url-line:hover { border-color: var(--border-strong); }
+  .copy-row { display: flex; flex-wrap: wrap; gap: 6px; }
+
+  /* History Grid */
+  .search-input {
+    width: 220px;
+    max-width: 100%;
+    padding: 7px 12px;
+    font-size: 12.5px;
+    border-radius: 10px;
+  }
+  .hist-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 12px;
+  }
+  .hist-card {
+    background: var(--card-2);
+    border: 1px solid var(--border);
+    border-radius: 15px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .hist-img-wrap {
+    position: relative;
+    height: 154px;
+    background: var(--inset);
+    overflow: hidden;
+  }
+  .hist-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    cursor: zoom-in;
+  }
+  .hist-tag {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(8, 11, 18, 0.78);
+    border: 1px solid var(--border);
+    color: #e2e8f0;
+    backdrop-filter: blur(8px);
+  }
+  .hist-body {
+    padding: 11px 12px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    flex: 1;
+  }
+  .hist-title {
+    font-size: 13px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .hist-sub { font-size: 11.5px; color: var(--muted); }
+  .hist-actions {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 5px;
+    margin-top: auto;
+  }
+  .hist-actions .btn-sm { padding: 6px 4px; font-size: 11.5px; }
+
+  .empty-state {
+    text-align: center;
+    padding: 40px 16px;
+    color: var(--subtle);
+    font-size: 13.5px;
+    line-height: 1.7;
+  }
+
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: 28px;
+    transform: translateX(-50%) translateY(16px);
+    background: rgba(15, 23, 42, 0.96);
+    border: 1px solid rgba(129, 140, 248, 0.45);
+    color: #f8fafc;
+    padding: 10px 18px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s ease;
+    z-index: 99;
+    max-width: calc(100vw - 32px);
+    text-align: center;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  @media (max-width: 760px) {
+    .controls-grid { grid-template-columns: 1fr; gap: 10px; }
+    .up-card { grid-template-columns: 58px minmax(0, 1fr); }
+    .up-thumb { width: 58px; height: 58px; }
+    .dropzone { padding: 28px 14px; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Auth Gate (Registered Email Accounts Only) -->
+<div id="authWrap" class="auth-wrap">
+  <div class="auth-card">
+    <div class="brand-row">
+      <div class="brand-icon">🖼️</div>
+      <div>
+        <h1 class="brand-title">趣宝宝图床</h1>
+        <p class="brand-sub">全球 HTTPS CDN + 广州直连 · 无需安装 App</p>
+      </div>
+    </div>
+
+    <div class="seg" style="margin-bottom: 14px;">
+      <button id="tabLogin" class="active" type="button">邮箱登录</button>
+      <button id="tabReg" type="button">邀请码注册</button>
+    </div>
+
+    <form id="loginForm">
+      <div class="field">
+        <label for="loginEmail">图库邮箱账号</label>
+        <input id="loginEmail" class="input" type="email" autocomplete="email" placeholder="name@example.com" required />
+      </div>
+      <div class="field">
+        <label for="loginPwd">登录密码</label>
+        <input id="loginPwd" class="input" type="password" autocomplete="current-password" placeholder="请输入密码" required />
+      </div>
+      <button id="loginBtn" class="btn btn-primary" style="width:100%;margin-top:16px;" type="submit">登录图床</button>
+    </form>
+
+    <form id="regForm" class="hidden">
+      <div class="field">
+        <label for="regInvite">管理员邀请码</label>
+        <input id="regInvite" class="input" type="text" placeholder="请输入管理员发放的邀请码" required />
+      </div>
+      <div class="field">
+        <label for="regEmail">注册邮箱</label>
+        <input id="regEmail" class="input" type="email" autocomplete="email" placeholder="name@example.com" required />
+      </div>
+      <div class="field">
+        <label for="regName">昵称（可选）</label>
+        <input id="regName" class="input" type="text" placeholder="例如：小张" />
+      </div>
+      <div class="field">
+        <label for="regPwd">设置密码（6~72位）</label>
+        <input id="regPwd" class="input" type="password" autocomplete="new-password" placeholder="至少 6 位密码" required minlength="6" />
+      </div>
+      <button id="regBtn" class="btn btn-primary" style="width:100%;margin-top:16px;" type="submit">注册并进入图床</button>
+    </form>
+
+    <div id="authErr" class="err-box hidden"></div>
+
+    <div class="auth-footnote">
+      仅限已注册图库邮箱账号使用。通过本页上传的图片会自动归入您账号下的 <strong>「🌐 公共图床」</strong> 图库（默认关闭微信搜图、默认不消耗 AI 打标），支持随时一键撤销外链。
+    </div>
+  </div>
+</div>
+
+<!-- Authenticated Upload Studio -->
+<div id="studioWrap" class="hidden">
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="top-brand">
+        <div class="brand-icon">🖼️</div>
+        <span class="top-title">趣宝宝图床</span>
+        <span class="top-pill">🌐 公共图床</span>
+      </div>
+      <div class="user-bar">
+        <span id="userChip" class="user-chip">加载中...</span>
+        <span id="quotaChip" class="user-chip">容量 --</span>
+        <button id="logoutBtn" class="btn btn-sm" type="button">退出登录</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="panel">
+      <div class="controls-grid">
+        <div class="ctrl-item">
+          <label>外链有效期</label>
+          <div class="seg" id="segExpire">
+            <button type="button" data-val="0" class="active">永久</button>
+            <button type="button" data-val="30">30 天</button>
+            <button type="button" data-val="7">7 天</button>
+          </div>
+        </div>
+        <div class="ctrl-item">
+          <label>复制线路</label>
+          <div class="seg" id="segRoute">
+            <button type="button" data-val="global" class="active">🌐 全球 HTTPS</button>
+            <button type="button" data-val="cn">⚡ 广州直连</button>
+          </div>
+        </div>
+        <div class="ctrl-item">
+          <label>批量复制格式</label>
+          <div class="seg" id="segFmt">
+            <button type="button" data-val="url" class="active">直链</button>
+            <button type="button" data-val="markdown">MD</button>
+            <button type="button" data-val="html">HTML</button>
+            <button type="button" data-val="bbcode">BBC</button>
+          </div>
+        </div>
+      </div>
+
+      <input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/avif,image/bmp" multiple class="hidden" />
+      <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="选择或拖拽图片上传">
+        <div class="dz-icon">☁️</div>
+        <div class="dz-title">点击选图、拖拽图片到此，或直接 <span class="dz-kbd">Ctrl + V</span> 粘贴截图</div>
+        <p class="dz-sub">
+          支持 JPG / PNG / WebP / GIF / AVIF / BMP，单张最大 <span id="maxMbLabel">30</span> MB，支持多图同时上传<br />
+          上传后自动归入您账号的「🌐 公共图床」（关闭微信搜图 · 不打标签）并即时生成大陆与海外高速外链
+        </p>
+      </div>
+    </section>
+
+    <section id="recentPanel" class="panel hidden">
+      <div class="section-hdr">
+        <h2 class="section-title">⚡ 本次上传结果 <span id="recentCount" class="badge">0</span></h2>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="copyAllBtn" class="btn btn-sm btn-blue" type="button">📋 一键复制全部</button>
+          <button id="clearRecentBtn" class="btn btn-sm" type="button">清空列表</button>
+        </div>
+      </div>
+      <div id="uploadList" class="upload-list"></div>
+    </section>
+
+    <section class="panel">
+      <div class="section-hdr">
+        <h2 class="section-title">🔗 我的图床外链 <span id="histCount" class="badge">0</span></h2>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <input id="histFilter" class="input search-input" type="search" placeholder="筛选文件名或短码..." />
+          <button id="refreshHistBtn" class="btn btn-sm" type="button">↻ 刷新</button>
+        </div>
+      </div>
+      <div id="histGrid" class="hist-grid"></div>
+      <div id="histEmpty" class="empty-state hidden">
+        暂无生效中的图床外链<br />把图片拖到上方或直接粘贴截图，即可生成全球可访问外链
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(function () {
+  const state = {
+    user: null,
+    maxFileBytes: 30 * 1024 * 1024,
+    expireDays: 0,
+    route: 'global',
+    batchFmt: 'url',
+    recentShares: [],
+    historyShares: [],
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const authWrap = $('authWrap');
+  const studioWrap = $('studioWrap');
+  const authErr = $('authErr');
+  const tabLogin = $('tabLogin');
+  const tabReg = $('tabReg');
+  const loginForm = $('loginForm');
+  const regForm = $('regForm');
+  const dropzone = $('dropzone');
+  const fileInput = $('fileInput');
+  const recentPanel = $('recentPanel');
+  const uploadList = $('uploadList');
+  const histGrid = $('histGrid');
+  const histEmpty = $('histEmpty');
+  const histFilter = $('histFilter');
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function showAuthErr(msg) {
+    if (!msg) {
+      authErr.classList.add('hidden');
+      authErr.textContent = '';
+    } else {
+      authErr.textContent = msg;
+      authErr.classList.remove('hidden');
+    }
+  }
+
+  function fmtBytes(n) {
+    const v = Number(n || 0);
+    if (v >= 1024 * 1024 * 1024) return (v / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
+    if (v >= 1024 * 1024) return (v / (1024 * 1024)).toFixed(1) + ' MB';
+    if (v >= 1024) return Math.round(v / 1024) + ' KB';
+    return v + ' B';
+  }
+
+  function fmtExpiry(ms) {
+    if (!ms || Number(ms) <= 0) return '永久有效';
+    const d = new Date(Number(ms));
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return '至 ' + y + '-' + m + '-' + day;
+  }
+
+  function pickUrl(share) {
+    if (state.route === 'cn' && share.cn_url) return share.cn_url;
+    return share.url || share.cn_url || (location.origin + share.path);
+  }
+
+  function formatLink(share, mode) {
+    const u = pickUrl(share);
+    const alt = String(share.title || share.item_id || 'image')
+      .replace(/[\r\n\[\]()<>"'`]+/g, ' ')
+      .trim() || 'image';
+    if (mode === 'markdown') return '![' + alt + '](' + u + ')';
+    if (mode === 'html') return '<img src="' + u + '" alt="' + alt + '" />';
+    if (mode === 'bbcode') return '[img]' + u + '[/img]';
+    return u;
+  }
+
+  async function copyText(text, label) {
+    if (!text) return showToast('暂无可复制的内容');
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      showToast('✅ 已复制' + label);
+    } catch {
+      showToast('复制失败，请手动选中复制');
+    }
+  }
+
+  function updateUserHeader(data) {
+    if (data && data.user) state.user = data.user;
+    if (data && data.max_file_bytes) state.maxFileBytes = Number(data.max_file_bytes);
+    $('maxMbLabel').textContent = String(Math.round(state.maxFileBytes / (1024 * 1024)));
+    if (state.user) {
+      const uc = $('userChip');
+      uc.textContent = '';
+      const strong = document.createElement('strong');
+      strong.textContent = state.user.email || state.user.display_name || '已登录';
+      uc.appendChild(document.createTextNode('👤 '));
+      uc.appendChild(strong);
+      $('quotaChip').textContent = '容量 ' + fmtBytes(state.user.used_bytes) + ' / ' + fmtBytes(state.user.quota_max_bytes);
+    }
+  }
+
+  function enterStudio(data) {
+    updateUserHeader(data);
+    authWrap.classList.add('hidden');
+    studioWrap.classList.remove('hidden');
+    loadHistory();
+  }
+
+  function enterAuth() {
+    state.user = null;
+    state.recentShares = [];
+    state.historyShares = [];
+    studioWrap.classList.add('hidden');
+    authWrap.classList.remove('hidden');
+    showAuthErr('');
+  }
+
+  // Auth tab toggle
+  tabLogin.onclick = () => {
+    tabLogin.classList.add('active');
+    tabReg.classList.remove('active');
+    loginForm.classList.remove('hidden');
+    regForm.classList.add('hidden');
+    showAuthErr('');
+  };
+  tabReg.onclick = () => {
+    tabReg.classList.add('active');
+    tabLogin.classList.remove('active');
+    regForm.classList.remove('hidden');
+    loginForm.classList.add('hidden');
+    showAuthErr('');
+  };
+
+  loginForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showAuthErr('');
+    const btn = $('loginBtn');
+    btn.disabled = true;
+    btn.textContent = '登录中...';
+    try {
+      const r = await fetch('/api/imagehost/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: $('loginEmail').value.trim(),
+          password: $('loginPwd').value,
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        $('loginPwd').value = '';
+        enterStudio(j);
+      } else {
+        showAuthErr(j.error || '登录失败，请检查邮箱与密码');
+      }
+    } catch {
+      showAuthErr('网络连接异常，请稍后重试');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '登录图床';
+    }
+  });
+
+  regForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    showAuthErr('');
+    const btn = $('regBtn');
+    btn.disabled = true;
+    btn.textContent = '注册中...';
+    try {
+      const r = await fetch('/api/imagehost/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          invite_code: $('regInvite').value.trim(),
+          email: $('regEmail').value.trim(),
+          display_name: $('regName').value.trim(),
+          password: $('regPwd').value,
+        }),
+      });
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        $('regPwd').value = '';
+        showToast('✅ 注册成功，已进入独立图床');
+        enterStudio(j);
+      } else {
+        showAuthErr(j.error || '注册失败，请确认邀请码与邮箱');
+      }
+    } catch {
+      showAuthErr('网络连接异常，请稍后重试');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '注册并进入图床';
+    }
+  });
+
+  $('logoutBtn').onclick = async () => {
+    await fetch('/api/imagehost/logout', { method: 'POST' }).catch(() => {});
+    enterAuth();
+    showToast('已退出登录');
+  };
+
+  // Segmented controls
+  function bindSeg(containerId, onChange) {
+    const box = $(containerId);
+    box.querySelectorAll('button').forEach((btn) => {
+      btn.onclick = () => {
+        box.querySelectorAll('button').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        onChange(btn.dataset.val);
+      };
+    });
+  }
+  bindSeg('segExpire', (v) => { state.expireDays = Number(v || 0); });
+  bindSeg('segRoute', (v) => {
+    state.route = v === 'cn' ? 'cn' : 'global';
+    renderRecent();
+    renderHistory();
+  });
+  bindSeg('segFmt', (v) => { state.batchFmt = v || 'url'; });
+
+  // Client-side image metadata & lightweight JPEG thumbnail for App Gallery
+  function readImageDimsAndThumb(file) {
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.onload = () => {
+        const w = img.naturalWidth || 0;
+        const h = img.naturalHeight || 0;
+        let thumbBlob = null;
+        try {
+          const maxSide = 360;
+          const scale = Math.min(1, maxSide / Math.max(w || 1, h || 1));
+          const tw = Math.max(1, Math.round(w * scale));
+          const th = Math.max(1, Math.round(h * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = tw;
+          canvas.height = th;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#0c1019';
+          ctx.fillRect(0, 0, tw, th);
+          ctx.drawImage(img, 0, 0, tw, th);
+          canvas.toBlob((blob) => {
+            URL.revokeObjectURL(url);
+            resolve({ w, h, thumbBlob: blob });
+          }, 'image/jpeg', 0.82);
+          return;
+        } catch {
+          thumbBlob = null;
+        }
+        URL.revokeObjectURL(url);
+        resolve({ w, h, thumbBlob });
+      };
+      img.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve({ w: 0, h: 0, thumbBlob: null });
+      };
+      img.src = url;
+    });
+  }
+
+  function renderRecent() {
+    if (state.recentShares.length === 0) {
+      recentPanel.classList.add('hidden');
+      uploadList.textContent = '';
+      return;
+    }
+    recentPanel.classList.remove('hidden');
+    $('recentCount').textContent = String(state.recentShares.length);
+    uploadList.textContent = '';
+
+    for (const item of state.recentShares) {
+      const card = document.createElement('div');
+      card.className = 'up-card';
+
+      const thumb = document.createElement('img');
+      thumb.className = 'up-thumb';
+      thumb.alt = item.name;
+      thumb.src = item.share ? item.share.path : (item.localUrl || '');
+      card.appendChild(thumb);
+
+      const body = document.createElement('div');
+      body.style.minWidth = '0';
+
+      const head = document.createElement('div');
+      head.className = 'up-head';
+      const nameEl = document.createElement('div');
+      nameEl.className = 'up-name';
+      nameEl.textContent = item.name;
+      const metaEl = document.createElement('div');
+      metaEl.className = 'up-meta';
+      metaEl.textContent = item.status === 'uploading'
+        ? '上传中 ' + item.progress + '%'
+        : item.status === 'error'
+          ? '失败'
+          : fmtBytes(item.size) + (item.deduplicated ? ' · 秒传' : '');
+      head.appendChild(nameEl);
+      head.appendChild(metaEl);
+      body.appendChild(head);
+
+      if (item.status === 'uploading') {
+        const track = document.createElement('div');
+        track.className = 'prog-track';
+        const fill = document.createElement('div');
+        fill.className = 'prog-fill';
+        fill.style.width = item.progress + '%';
+        track.appendChild(fill);
+        body.appendChild(track);
+      } else if (item.status === 'error') {
+        const err = document.createElement('div');
+        err.style.color = '#fca5a5';
+        err.style.fontSize = '12px';
+        err.textContent = '⚠️ ' + (item.error || '上传失败');
+        body.appendChild(err);
+      } else if (item.share) {
+        const uLine = document.createElement('div');
+        uLine.className = 'url-line';
+        const chosenUrl = pickUrl(item.share);
+        uLine.textContent = chosenUrl;
+        uLine.title = '点击复制直链';
+        uLine.onclick = () => copyText(chosenUrl, '图片直链');
+        body.appendChild(uLine);
+
+        const row = document.createElement('div');
+        row.className = 'copy-row';
+        const btns = [
+          ['📋 直链', 'url', 'btn-blue'],
+          ['📝 Markdown', 'markdown', 'btn-indigo'],
+          ['🌐 HTML', 'html', ''],
+          ['🏷️ BBCode', 'bbcode', ''],
+        ];
+        for (const [label, mode, cls] of btns) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'btn btn-sm ' + cls;
+          b.textContent = label;
+          b.onclick = () => copyText(formatLink(item.share, mode), label.replace(/^[^\s]+\s*/, ''));
+          row.appendChild(b);
+        }
+        body.appendChild(row);
+      }
+      card.appendChild(body);
+      uploadList.appendChild(card);
+    }
+  }
+
+  function uploadOneFile(file) {
+    return new Promise(async (resolve) => {
+      const entry = {
+        name: file.name || ('paste_' + Date.now() + '.png'),
+        size: file.size || 0,
+        localUrl: URL.createObjectURL(file),
+        status: 'uploading',
+        progress: 5,
+        share: null,
+        deduplicated: false,
+        error: '',
+      };
+      state.recentShares.unshift(entry);
+      renderRecent();
+
+      if (file.size > state.maxFileBytes) {
+        entry.status = 'error';
+        entry.error = '超过单文件大小上限（' + Math.round(state.maxFileBytes / 1024 / 1024) + ' MB）';
+        renderRecent();
+        return resolve();
+      }
+
+      const info = await readImageDimsAndThumb(file);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/imagehost/upload', true);
+      xhr.setRequestHeader('X-Filename', encodeURIComponent(entry.name));
+      xhr.setRequestHeader('X-Mime-Type', file.type || 'application/octet-stream');
+      if (info.w > 0) xhr.setRequestHeader('X-Width', String(info.w));
+      if (info.h > 0) xhr.setRequestHeader('X-Height', String(info.h));
+      xhr.setRequestHeader('X-Expires-Days', String(state.expireDays));
+
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable && ev.total > 0) {
+          entry.progress = Math.min(98, Math.max(8, Math.round((ev.loaded / ev.total) * 100)));
+          renderRecent();
+        }
+      };
+
+      xhr.onload = async () => {
+        let j = {};
+        try { j = JSON.parse(xhr.responseText || '{}'); } catch {}
+        if (xhr.status === 401) {
+          enterAuth();
+          showAuthErr('登录已失效，请重新登录');
+          return resolve();
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && j.ok && j.share) {
+          entry.status = 'done';
+          entry.progress = 100;
+          entry.share = j.share;
+          entry.deduplicated = Boolean(j.deduplicated);
+          if (state.user && j.used_bytes !== undefined) {
+            state.user.used_bytes = j.used_bytes;
+            if (j.quota_max_bytes) state.user.quota_max_bytes = j.quota_max_bytes;
+            updateUserHeader();
+          }
+          renderRecent();
+          // Best-effort background thumbnail upload so Android App Gallery renders instant grid thumbs
+          if (info.thumbBlob && j.thumb_upload_url) {
+            fetch(j.thumb_upload_url, {
+              method: 'POST',
+              headers: { 'Content-Type': 'image/jpeg' },
+              body: info.thumbBlob,
+            }).catch(() => {});
+          }
+        } else {
+          entry.status = 'error';
+          entry.error = j.error || ('上传失败（HTTP ' + xhr.status + '）');
+          renderRecent();
+        }
+        resolve();
+      };
+      xhr.onerror = () => {
+        entry.status = 'error';
+        entry.error = '网络中断，请重试';
+        renderRecent();
+        resolve();
+      };
+      xhr.send(file);
+    });
+  }
+
+  async function handleFiles(fileList) {
+    const files = Array.from(fileList || []).filter((f) => f && f.size > 0);
+    if (files.length === 0) return;
+    // Upload with concurrency = 3
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(3, files.length) }, async () => {
+      while (idx < files.length) {
+        const cur = files[idx++];
+        await uploadOneFile(cur);
+      }
+    });
+    await Promise.all(workers);
+    const doneCnt = state.recentShares.filter((x) => x.status === 'done').length;
+    if (doneCnt > 0) {
+      showToast('✅ 上传完成，可直接一键复制外链');
+      loadHistory();
+    }
+  }
+
+  // Dropzone, file picker, and global Ctrl+V paste
+  dropzone.onclick = () => fileInput.click();
+  dropzone.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } };
+  fileInput.onchange = () => {
+    if (fileInput.files && fileInput.files.length > 0) {
+      handleFiles(fileInput.files);
+      fileInput.value = '';
+    }
+  };
+  ['dragenter', 'dragover'].forEach((ev) => {
+    dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.add('dragover'); });
+  });
+  ['dragleave', 'drop'].forEach((ev) => {
+    dropzone.addEventListener(ev, (e) => { e.preventDefault(); dropzone.classList.remove('dragover'); });
+  });
+  dropzone.addEventListener('drop', (e) => {
+    if (e.dataTransfer && e.dataTransfer.files) handleFiles(e.dataTransfer.files);
+  });
+  window.addEventListener('paste', (e) => {
+    if (studioWrap.classList.contains('hidden')) return;
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    const items = (e.clipboardData && e.clipboardData.items) || [];
+    const pasted = [];
+    for (const it of items) {
+      if (it.kind === 'file' && it.type && it.type.startsWith('image/')) {
+        const f = it.getAsFile();
+        if (f) pasted.push(f);
+      }
+    }
+    if (pasted.length > 0) {
+      e.preventDefault();
+      handleFiles(pasted);
+    }
+  });
+
+  $('copyAllBtn').onclick = () => {
+    const okList = state.recentShares.filter((x) => x.status === 'done' && x.share);
+    if (okList.length === 0) return showToast('暂无已上传成功的外链');
+    const text = okList.map((x) => formatLink(x.share, state.batchFmt)).join('\n');
+    copyText(text, '全部 ' + okList.length + ' 条外链');
+  };
+  $('clearRecentBtn').onclick = () => {
+    state.recentShares = [];
+    renderRecent();
+  };
+
+  // History list
+  async function loadHistory() {
+    try {
+      const r = await fetch('/api/imagehost/shares?limit=120');
+      if (r.status === 401) {
+        enterAuth();
+        return;
+      }
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        state.historyShares = Array.isArray(j.shares) ? j.shares : [];
+        renderHistory();
+      }
+    } catch {}
+  }
+
+  function renderHistory() {
+    const q = (histFilter.value || '').trim().toLowerCase();
+    const list = q
+      ? state.historyShares.filter((s) =>
+          String(s.title || '').toLowerCase().includes(q) ||
+          String(s.code || '').toLowerCase().includes(q) ||
+          String(s.url || '').toLowerCase().includes(q)
+        )
+      : state.historyShares;
+
+    $('histCount').textContent = String(list.length);
+    histGrid.textContent = '';
+
+    if (list.length === 0) {
+      histEmpty.classList.remove('hidden');
+      return;
+    }
+    histEmpty.classList.add('hidden');
+
+    for (const s of list) {
+      const card = document.createElement('div');
+      card.className = 'hist-card';
+
+      const imgWrap = document.createElement('div');
+      imgWrap.className = 'hist-img-wrap';
+      const img = document.createElement('img');
+      img.className = 'hist-img';
+      img.loading = 'lazy';
+      img.alt = s.title || s.code;
+      img.src = s.path;
+      img.onclick = () => window.open(pickUrl(s), '_blank', 'noopener');
+      imgWrap.appendChild(img);
+
+      const tag = document.createElement('span');
+      tag.className = 'hist-tag';
+      tag.textContent = s.ext.toUpperCase() + ' · 访问 ' + (s.hit_count || 0);
+      imgWrap.appendChild(tag);
+      card.appendChild(imgWrap);
+
+      const body = document.createElement('div');
+      body.className = 'hist-body';
+
+      const title = document.createElement('div');
+      title.className = 'hist-title';
+      title.textContent = s.title || s.item_id;
+      title.title = s.title || s.item_id;
+      body.appendChild(title);
+
+      const sub = document.createElement('div');
+      sub.className = 'hist-sub';
+      sub.textContent = fmtExpiry(s.expires_at) + ' · ' + (state.route === 'cn' ? '广州直连' : '全球 HTTPS');
+      body.appendChild(sub);
+
+      const acts = document.createElement('div');
+      acts.className = 'hist-actions';
+
+      const bUrl = document.createElement('button');
+      bUrl.type = 'button';
+      bUrl.className = 'btn btn-sm btn-blue';
+      bUrl.textContent = '直链';
+      bUrl.onclick = () => copyText(formatLink(s, 'url'), '直链');
+
+      const bMd = document.createElement('button');
+      bMd.type = 'button';
+      bMd.className = 'btn btn-sm btn-indigo';
+      bMd.textContent = 'MD';
+      bMd.onclick = () => copyText(formatLink(s, 'markdown'), 'Markdown');
+
+      const bHtml = document.createElement('button');
+      bHtml.type = 'button';
+      bHtml.className = 'btn btn-sm';
+      bHtml.textContent = 'HTML';
+      bHtml.onclick = () => copyText(formatLink(s, 'html'), 'HTML');
+
+      const bRev = document.createElement('button');
+      bRev.type = 'button';
+      bRev.className = 'btn btn-sm btn-danger';
+      bRev.textContent = '撤销';
+      bRev.onclick = async () => {
+        if (!confirm('确认撤销这条图床外链？\n撤销后外链将失效，原图仍保留在「🌐 公共图床」图库中。')) return;
+        const rr = await fetch('/api/imagehost/shares/' + encodeURIComponent(s.code), { method: 'DELETE' });
+        const rj = await rr.json().catch(() => ({}));
+        if (rr.ok && rj.ok) {
+          showToast('✅ 外链已撤销');
+          state.historyShares = state.historyShares.filter((x) => x.code !== s.code);
+          state.recentShares = state.recentShares.filter((x) => !x.share || x.share.code !== s.code);
+          renderRecent();
+          renderHistory();
+        } else {
+          showToast(rj.error || '撤销失败');
+        }
+      };
+
+      acts.appendChild(bUrl);
+      acts.appendChild(bMd);
+      acts.appendChild(bHtml);
+      acts.appendChild(bRev);
+      body.appendChild(acts);
+      card.appendChild(body);
+      histGrid.appendChild(card);
+    }
+  }
+
+  histFilter.oninput = () => renderHistory();
+  $('refreshHistBtn').onclick = () => { loadHistory(); showToast('已刷新外链列表'); };
+
+  // Bootstrap session check
+  (async () => {
+    try {
+      const r = await fetch('/api/imagehost/me');
+      const j = await r.json().catch(() => ({}));
+      if (r.ok && j.ok) {
+        enterStudio(j);
+      } else {
+        enterAuth();
+      }
+    } catch {
+      enterAuth();
+    }
+  })();
+})();
+</script>
+</body>
+</html>

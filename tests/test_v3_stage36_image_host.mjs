@@ -340,6 +340,176 @@ try {
     assert.equal(afterDelOrig.status, 404);
   });
 
+  await test('独立网页图床入口 (/imagehost)：仅限已注册邮箱账号登录、自动归入关闭搜图与打标的「🌐 公共图床」且隔离多账号', async () => {
+    // 1. Standalone HTML loads without auth, no-store, valid inline JS
+    const htmlResp = await fetch(`${baseUrl}/imagehost`);
+    assert.equal(htmlResp.status, 200);
+    assert.equal(htmlResp.headers.get('cache-control'), 'no-store');
+    const htmlText = await htmlResp.text();
+    assert.ok(htmlText.includes('趣宝宝图床'));
+    const scriptMatch = htmlText.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+    new Function(scriptMatch[1]);
+
+    // 2. Unauthenticated -> 401; raw owner PM_API_TOKEN (non-email legacy token) & staff token -> 403!
+    assert.equal((await fetch(`${baseUrl}/api/imagehost/me`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/imagehost/me`, { headers: ownerHeaders })).status, 403);
+    assert.equal((await fetch(`${baseUrl}/api/imagehost/me`, { headers: staffHeaders })).status, 403);
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/imagehost/upload`, {
+          method: 'POST',
+          headers: { ...ownerHeaders, 'X-Filename': 'blocked.png', 'X-Mime-Type': 'image/png' },
+          body: FAKE_PNG_ORIG,
+        })
+      ).status,
+      403
+    );
+
+    // 3. Owner issues an invite code; User A registers via /api/imagehost/register (rejected without invite code!)
+    const noInv = await fetch(`${baseUrl}/api/imagehost/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'guest@example.invalid', password: 'password123' }),
+    });
+    assert.equal(noInv.status, 403);
+
+    const invRes = await fetch(`${baseUrl}/api/admin/invites`, {
+      method: 'POST',
+      headers: { ...ownerHeaders, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ max_uses: 5, note: 'imagehost test' }),
+    }).then((r) => r.json());
+    assert.equal(invRes.ok, true);
+    const inviteCode = invRes.invite.code;
+
+    const regA = await fetch(`${baseUrl}/api/imagehost/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        invite_code: inviteCode,
+        email: 'alice@example.invalid',
+        password: 'password123',
+        display_name: 'Alice',
+      }),
+    });
+    assert.equal(regA.status, 201);
+    const cookieA = (regA.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(cookieA.startsWith('pm_session='));
+
+    // Also test login flow & session cookie
+    const loginA = await fetch(`${baseUrl}/api/imagehost/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'alice@example.invalid', password: 'password123' }),
+    });
+    assert.equal(loginA.status, 200);
+    const cookieALogin = (loginA.headers.get('set-cookie') || '').split(';')[0];
+    const aliceHdr = { Cookie: cookieALogin };
+
+    const meA = await fetch(`${baseUrl}/api/imagehost/me`, { headers: aliceHdr }).then((r) => r.json());
+    assert.equal(meA.ok, true);
+    assert.equal(meA.user.email, 'alice@example.invalid');
+
+    // 4. Reject unsafe non-image upload (.html / .svg) with 415
+    const badFmt = await fetch(`${baseUrl}/api/imagehost/upload`, {
+      method: 'POST',
+      headers: { ...aliceHdr, 'X-Filename': 'evil.html', 'X-Mime-Type': 'text/html' },
+      body: '<script>alert(1)</script>',
+    });
+    assert.equal(badFmt.status, 415);
+
+    // 5. Upload PNG via standalone portal -> auto-creates Alice's "🌐 公共图床" library (WeChat search OFF + AI tag OFF!)
+    const ihUp = await fetch(`${baseUrl}/api/imagehost/upload`, {
+      method: 'POST',
+      headers: {
+        ...aliceHdr,
+        'X-Filename': encodeURIComponent('web_screenshot.png'),
+        'X-Mime-Type': 'image/png',
+        'X-Width': '1280',
+        'X-Height': '720',
+        'X-Expires-Days': '30',
+      },
+      body: FAKE_PNG_ORIG,
+    });
+    assert.equal(ihUp.status, 201);
+    const ihJson = await ihUp.json();
+    assert.equal(ihJson.ok, true);
+    assert.equal(ihJson.library_name, '🌐 公共图床');
+    assert.ok(ihJson.share.url.startsWith('https://img.example.invalid/i/'));
+    assert.ok(ihJson.share.cn_url.startsWith('http://cn-origin.example.invalid/i/'));
+
+    // Upload optional thumbnail
+    const ihThumb = await fetch(`${baseUrl}${ihJson.thumb_upload_url}`, {
+      method: 'POST',
+      headers: aliceHdr,
+      body: FAKE_JPG_PREVIEW,
+    });
+    assert.equal(ihThumb.status, 200);
+
+    // Verify Alice's "🌐 公共图床" library exists in her libraries list with enabled=false, auto_suggest=false, ai_auto_classify=false, tag_profile=manual_only!
+    const aliceLibs = await fetch(`${baseUrl}/api/libraries`, { headers: aliceHdr }).then((r) => r.json());
+    const ihLib = aliceLibs.libraries.find((l) => l.id === ihJson.library_id);
+    assert.ok(ihLib);
+    assert.equal(ihLib.name, '🌐 公共图床');
+    assert.equal(ihLib.enabled, false);
+    assert.equal(ihLib.auto_suggest_enabled, false);
+    assert.equal(ihLib.ai_auto_classify, false);
+    assert.equal(ihLib.tag_profile, 'manual_only');
+    assert.equal(ihLib.is_upload_target, false);
+    assert.equal(ihLib.item_count, 1);
+
+    // Verify WeChat search (no library_id) does NOT return the uploaded image, while browsing ihLib directly DOES!
+    const wechatSearch = await fetch(`${baseUrl}/api/search?q=web_screenshot`, { headers: aliceHdr }).then((r) => r.json());
+    assert.equal(wechatSearch.total, 0);
+    const libBrowse = await fetch(`${baseUrl}/api/search?library_id=${ihLib.id}`, { headers: aliceHdr }).then((r) => r.json());
+    assert.equal(libBrowse.total, 1);
+    assert.equal(libBrowse.items[0].tag_status, 'disabled');
+
+    // Verify AI tagging queue received ZERO jobs for this image!
+    const tagClaim = await fetch(`${baseUrl}/api/tagging/claim`, {
+      method: 'POST',
+      headers: { 'X-API-Token': process.env.PM_TAGGER_TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ limit: 10, worker_id: 'test-worker' }),
+    }).then((r) => r.json());
+    assert.equal(tagClaim.items.filter((x) => x.library_id === ihLib.id).length, 0);
+
+    // Verify unauthenticated public link serves exact uploaded bytes
+    const pubGet = await fetch(`${baseUrl}${ihJson.share.path}`);
+    assert.equal(pubGet.status, 200);
+    assert.deepEqual(Buffer.from(await pubGet.arrayBuffer()), FAKE_PNG_ORIG);
+
+    // 6. Register User B (Bob) -> strict multi-account isolation (Bob cannot see or revoke Alice's shares!)
+    const regB = await fetch(`${baseUrl}/api/imagehost/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        invite_code: inviteCode,
+        email: 'bob@example.invalid',
+        password: 'password123',
+        display_name: 'Bob',
+      }),
+    });
+    assert.equal(regB.status, 201);
+    const bobHdr = { Cookie: (regB.headers.get('set-cookie') || '').split(';')[0] };
+    const bobShares = await fetch(`${baseUrl}/api/imagehost/shares`, { headers: bobHdr }).then((r) => r.json());
+    assert.equal(bobShares.total, 0);
+    const bobRevokeAlice = await fetch(`${baseUrl}/api/imagehost/shares/${ihJson.share.code}`, {
+      method: 'DELETE',
+      headers: bobHdr,
+    });
+    assert.equal(bobRevokeAlice.status, 403);
+
+    // 7. Alice revokes her share -> link immediately 404, image stays safely inside Alice's "🌐 公共图床"
+    const aliceRev = await fetch(`${baseUrl}/api/imagehost/shares/${ihJson.share.code}`, {
+      method: 'DELETE',
+      headers: aliceHdr,
+    }).then((r) => r.json());
+    assert.equal(aliceRev.ok, true);
+    assert.equal((await fetch(`${baseUrl}${ihJson.share.path}`)).status, 404);
+    const stillInLib = await fetch(`${baseUrl}/api/search?library_id=${ihLib.id}`, { headers: aliceHdr }).then((r) => r.json());
+    assert.equal(stillInLib.total, 1);
+  });
+
   console.log(`\nALL ${passed} STAGE 3.6 PUBLIC IMAGE HOST TESTS PASSED!\n`);
 } finally {
   await new Promise((resolve) => server.close(resolve));

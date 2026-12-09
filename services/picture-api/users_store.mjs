@@ -990,7 +990,67 @@ export class UsersStore {
     const map = user.enabled_libraries || {};
     if (map[libId] !== undefined) return Boolean(map[libId]);
     if (libId === LIB_LEGACY_SAMPLES || libId === LIB_LEGACY_PRIVATE) return false;
+    if (this.librariesData.libraries[libId]?.is_imagehost_lib) return false;
     return true;
+  }
+
+  findUserImageHostLibrary(userId) {
+    const uid = String(userId || '').trim();
+    if (!uid) return null;
+    return (
+      Object.values(this.librariesData.libraries).find(
+        (l) => l.owner_id === uid && l.kind === 'custom' && l.is_imagehost_lib === true
+      ) ||
+      Object.values(this.librariesData.libraries).find(
+        (l) => l.owner_id === uid && l.kind === 'custom' && l.name === '🌐 公共图床'
+      ) ||
+      null
+    );
+  }
+
+  ensureUserImageHostLibrary(userId) {
+    const user = this.getUser(userId);
+    if (!user) return null;
+    if (!user.enabled_libraries || typeof user.enabled_libraries !== 'object') {
+      user.enabled_libraries = {};
+    }
+
+    let lib = this.findUserImageHostLibrary(user.id);
+    if (lib) {
+      if (!lib.is_imagehost_lib) {
+        lib.is_imagehost_lib = true;
+        this.saveLibraries();
+      }
+      this.ensureCustomLibDirs(lib.id);
+      return lib;
+    }
+
+    // Auto-provision dedicated per-account "🌐 公共图床" library:
+    // - Visible in that account's App Gallery for easy management
+    // - WeChat floating search OFF (`enabled_libraries[libId] = false`)
+    // - WeChat auto-suggest OFF (`auto_suggest_enabled = false`)
+    // - AI auto-tagging OFF (`ai_auto_classify = false`, `tag_profile = 'manual_only'`)
+    const libId = this.generateLibId();
+    lib = {
+      id: libId,
+      name: '🌐 公共图床',
+      kind: 'custom',
+      is_imagehost_lib: true,
+      owner_id: user.id,
+      shareable: false,
+      ai_auto_classify: false,
+      tag_profile: 'manual_only',
+      auto_suggest_enabled: false,
+      deletable: true,
+      shares: {},
+      created_at: new Date().toISOString(),
+    };
+    this.librariesData.libraries[libId] = lib;
+    this.ensureCustomLibDirs(libId);
+    user.enabled_libraries[libId] = false;
+    this.saveLibraries();
+    this.saveUsers();
+    return lib;
   }
 
   /**

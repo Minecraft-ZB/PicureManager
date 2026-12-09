@@ -42,6 +42,12 @@ const APK_ROOT = path.resolve(process.env.APK_ROOT || '/data/apk');
 const USERS_ROOT = path.resolve(process.env.USERS_ROOT || '/data/users');
 const CATALOG_PATH = path.resolve(process.env.CATALOG_PATH || '/data/catalog/search_catalog.json');
 const INDEX_HTML_PATH = path.join(__dirname, 'public', 'index.html');
+const IMAGEHOST_HTML_PATH = path.join(__dirname, 'public', 'imagehost.html');
+const IMAGEHOST_MAX_UPLOAD_BYTES = Math.min(
+  Number(process.env.PM_IMAGEHOST_MAX_BYTES || 30 * 1024 * 1024),
+  Number(process.env.PM_SINGLE_UPLOAD_MAX_BYTES || 128 * 1024 * 1024)
+);
+const IMAGEHOST_ALLOWED_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'gif', 'avif', 'bmp']);
 const MAX_UPLOAD_BYTES = Number(process.env.MAX_UPLOAD_BYTES || 12 * 1024 * 1024 * 1024); // 12 GiB max single video/file
 const SINGLE_UPLOAD_MAX_BYTES = Number(process.env.PM_SINGLE_UPLOAD_MAX_BYTES || 128 * 1024 * 1024); // 128 MiB single-shot; larger uses chunked resumable
 const MAX_THUMB_BYTES = 1024 * 1024;
@@ -1371,6 +1377,55 @@ const PUBLIC_IMAGE_CORS_HEADERS = {
   'Content-Disposition': 'inline',
 };
 
+function buildSessionCookieHeader(req, tokenValue, maxAgeSec = 2592000) {
+  const isHttps = String(req.headers['x-forwarded-proto'] || '').toLowerCase().includes('https');
+  const secureFlag = isHttps ? '; Secure' : '';
+  return `${SESSION_COOKIE_NAME}=${tokenValue}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${secureFlag}`;
+}
+
+function resolveImageHostEmailAuth(req, urlObj) {
+  const auth = resolveAuth(req, urlObj);
+  if (!auth) {
+    return { ok: false, status: 401, error: '请先登录已注册的图库邮箱账号' };
+  }
+  if (auth.role === 'staff' || auth.role === 'tagger' || auth.role === 'cold') {
+    return { ok: false, status: 403, error: '当前口令无权使用独立图床上传入口' };
+  }
+  if (auth.authType !== 'session' || !auth.email) {
+    return { ok: false, status: 403, error: '独立图床入口仅支持已注册图库邮箱账号登录' };
+  }
+  return { ok: true, auth };
+}
+
+function buildImageHostUserPayload(auth, req) {
+  const user = usersStore.getUser(auth.userId);
+  const usedBytes = usersStore.getUserUsedBytes(auth.userId);
+  const quotaMaxBytes = usersStore.getUserQuotaBytes(auth.userId);
+  const lib = usersStore.findUserImageHostLibrary(auth.userId);
+  const libItemCount = lib ? usersStore.getCustomLibItems(lib.id).length : 0;
+  const reqOrigin = resolveRequestOrigin(req);
+  return {
+    user: {
+      id: auth.userId,
+      email: auth.email || user?.email || '',
+      display_name: auth.displayName || user?.display_name || auth.email || '用户',
+      used_bytes: usedBytes,
+      quota_max_bytes: quotaMaxBytes,
+    },
+    library: {
+      id: lib?.id || '',
+      name: lib?.name || '🌐 公共图床',
+      item_count: libItemCount,
+      auto_suggest_enabled: false,
+      ai_auto_classify: false,
+    },
+    public_base_url: PUBLIC_IMAGE_BASE_URL || reqOrigin,
+    cn_base_url: CN_IMAGE_BASE_URL || reqOrigin,
+    global_cdn_configured: Boolean(PUBLIC_IMAGE_BASE_URL),
+    max_file_bytes: IMAGEHOST_MAX_UPLOAD_BYTES,
+  };
+}
+
 function resolveRequestOrigin(req) {
   const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http';
   const host = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`).split(',')[0].trim();
@@ -1788,6 +1843,285 @@ export function createAppServer() {
       if (pathname === '/login' && req.method === 'GET') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
         return res.end(LOGIN_HTML);
+      }
+
+      // ==================== Standalone Web Image-Host Portal (Registered Email Accounts Only) ====================
+
+      if ((pathname === '/imagehost' || pathname === '/imagehost/') && req.method === 'GET') {
+        const html = fs.readFileSync(IMAGEHOST_HTML_PATH, 'utf8');
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+          'X-Frame-Options': 'DENY',
+        });
+        return res.end(html);
+      }
+
+      if (pathname === '/api/imagehost/login' && req.method === 'POST') {
+        let body = {};
+        try {
+          body = JSON.parse((await readBody(req, 16384)) || '{}');
+        } catch {
+          return sendJson(res, 400, { ok: false, error: '请求格式错误' });
+        }
+        const result = usersStore.loginWithEmail({
+          email: body.email,
+          password: body.password,
+          deviceLabel: 'Web ImageHost',
+        });
+        if (!result.ok) {
+          return sendJson(res, result.status, { ok: false, error: result.error });
+        }
+        const fakeAuth = {
+          userId: result.user.id,
+          email: result.user.email,
+          displayName: result.user.display_name,
+        };
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Set-Cookie': buildSessionCookieHeader(req, result.token, 2592000),
+        });
+        return res.end(JSON.stringify({ ok: true, ...buildImageHostUserPayload(fakeAuth, req) }));
+      }
+
+      if (pathname === '/api/imagehost/register' && req.method === 'POST') {
+        let body = {};
+        try {
+          body = JSON.parse((await readBody(req, 16384)) || '{}');
+        } catch {
+          return sendJson(res, 400, { ok: false, error: '请求格式错误' });
+        }
+        const result = usersStore.registerUser({
+          email: body.email,
+          password: body.password,
+          inviteCode: body.invite_code,
+          displayName: body.display_name,
+          deviceLabel: 'Web ImageHost',
+        });
+        if (!result.ok) {
+          return sendJson(res, result.status, { ok: false, error: result.error });
+        }
+        const fakeAuth = {
+          userId: result.user.id,
+          email: result.user.email,
+          displayName: result.user.display_name,
+        };
+        res.writeHead(result.status, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Set-Cookie': buildSessionCookieHeader(req, result.token, 2592000),
+        });
+        return res.end(JSON.stringify({ ok: true, ...buildImageHostUserPayload(fakeAuth, req) }));
+      }
+
+      if (pathname === '/api/imagehost/logout' && req.method === 'POST') {
+        const auth = resolveAuth(req, urlObj);
+        if (auth?.rawSessionToken) {
+          usersStore.revokeSessionToken(auth.rawSessionToken);
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Cache-Control': 'no-store',
+          'Set-Cookie': buildSessionCookieHeader(req, '', 0),
+        });
+        return res.end(JSON.stringify({ ok: true }));
+      }
+
+      if (pathname === '/api/imagehost/me' && req.method === 'GET') {
+        const gate = resolveImageHostEmailAuth(req, urlObj);
+        if (!gate.ok) return sendJson(res, gate.status, { ok: false, error: gate.error });
+        return sendJson(res, 200, { ok: true, ...buildImageHostUserPayload(gate.auth, req) });
+      }
+
+      if (pathname === '/api/imagehost/upload' && req.method === 'POST') {
+        const gate = resolveImageHostEmailAuth(req, urlObj);
+        if (!gate.ok) return sendJson(res, gate.status, { ok: false, error: gate.error });
+        const ihAuth = gate.auth;
+
+        const origName = safeDecodeHeader(req.headers['x-filename']) || 'image.jpg';
+        const mimeHdr = String(req.headers['x-mime-type'] || req.headers['content-type'] || '').trim();
+        const width = Math.max(0, Number(req.headers['x-width'] || 0));
+        const height = Math.max(0, Number(req.headers['x-height'] || 0));
+        const expiresDaysRaw = Number(req.headers['x-expires-days'] || urlObj.searchParams.get('expires_days') || 0);
+        const expiresDays = Number.isFinite(expiresDaysRaw) && expiresDaysRaw > 0
+          ? Math.min(3650, Math.floor(expiresDaysRaw))
+          : 0;
+        const expiresAt = expiresDays > 0 ? Date.now() + expiresDays * 24 * 60 * 60 * 1000 : 0;
+
+        const fmt = resolveSafeMediaFormat(origName, mimeHdr);
+        if (!fmt || !IMAGEHOST_ALLOWED_EXTS.has(fmt.ext)) {
+          return sendJson(res, 415, {
+            ok: false,
+            error: `独立图床仅支持图片格式（JPG/PNG/WebP/GIF/AVIF/BMP），不支持：${origName}`,
+          });
+        }
+
+        const ownerUsed = usersStore.getUserUsedBytes(ihAuth.userId);
+        const ownerQuota = usersStore.getUserQuotaBytes(ihAuth.userId);
+        const remainingQuota = ownerQuota - ownerUsed;
+        if (remainingQuota <= 0) {
+          return sendJson(res, 413, { ok: false, error: '当前账号图库存储空间已满' });
+        }
+        const contentLen = Number(req.headers['content-length'] || 0);
+        if (contentLen > IMAGEHOST_MAX_UPLOAD_BYTES) {
+          return sendJson(res, 413, {
+            ok: false,
+            error: `单张图片超过上限（最大 ${Math.round(IMAGEHOST_MAX_UPLOAD_BYTES / 1024 / 1024)} MB）`,
+          });
+        }
+        if (contentLen > 0 && contentLen > remainingQuota) {
+          return sendJson(res, 413, { ok: false, error: '账号剩余存储空间不足' });
+        }
+        ensureDiskHeadroomForUpload(contentLen);
+
+        const tmpPath = path.join(
+          usersStore.db.chunksDir,
+          `.ih_${process.pid}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`
+        );
+        let streamed;
+        try {
+          streamed = await streamRequestToTempFile(req, tmpPath, Math.min(IMAGEHOST_MAX_UPLOAD_BYTES, remainingQuota));
+        } catch (err) {
+          if (err?.code === 'LIMIT_EXCEEDED') {
+            return sendJson(res, 413, {
+              ok: false,
+              error: `图片超出单文件限制（最大 ${Math.round(IMAGEHOST_MAX_UPLOAD_BYTES / 1024 / 1024)} MB）或剩余空间`,
+            });
+          }
+          return sendJson(res, 400, { ok: false, error: `上传中断：${err.message}` });
+        }
+
+        if (streamed.bytes === 0) {
+          try { fs.unlinkSync(tmpPath); } catch {}
+          return sendJson(res, 400, { ok: false, error: '不能上传空文件' });
+        }
+
+        const lib = usersStore.ensureUserImageHostLibrary(ihAuth.userId);
+        if (!lib) {
+          try { fs.unlinkSync(tmpPath); } catch {}
+          return sendJson(res, 500, { ok: false, error: '无法初始化「🌐 公共图床」图库' });
+        }
+
+        const assetId = streamed.sha256.slice(0, 16);
+        const { blobPath } = usersStore.ingestFileIntoCas(tmpPath, {
+          sha256: streamed.sha256,
+          ext: fmt.ext,
+          mime: fmt.mime,
+          mediaKind: fmt.mediaKind,
+          sizeBytes: streamed.bytes,
+          dhash: '',
+        });
+        usersStore.linkBlobToLibrary(lib.id, assetId, fmt.ext, blobPath);
+
+        const today = new Date().toISOString().slice(0, 10);
+        const resUpsert = usersStore.upsertUploadedAsset(lib, ihAuth.userId, {
+          id: assetId,
+          sha256: streamed.sha256,
+          folder: '网页图床',
+          orig_name: origName,
+          ext: fmt.ext,
+          mime: fmt.mime,
+          media_kind: fmt.mediaKind,
+          size_bytes: streamed.bytes,
+          duration_ms: 0,
+          w: width,
+          h: height,
+          cap: today,
+          taken_at_ms: 0,
+          dhash: '',
+          summary: origName,
+        });
+
+        const { share, reused } = usersStore.db.createOrUpdatePublicShare({
+          ownerUserId: ihAuth.userId,
+          libraryId: lib.id,
+          itemId: assetId,
+          variant: 'original',
+          ext: fmt.ext,
+          mime: fmt.mime,
+          isPrivateItem: false,
+          title: origName,
+          expiresAt,
+        });
+
+        const reqOrigin = resolveRequestOrigin(req);
+        const payload = formatPublicSharePayload(share, req);
+        return sendJson(res, resUpsert.deduplicated ? 200 : 201, {
+          ok: true,
+          deduplicated: resUpsert.deduplicated,
+          reused,
+          item_id: assetId,
+          library_id: lib.id,
+          library_name: lib.name,
+          size_bytes: streamed.bytes,
+          thumb_upload_url: `/api/imagehost/thumb?id=${assetId}`,
+          public_base_url: PUBLIC_IMAGE_BASE_URL || reqOrigin,
+          cn_base_url: CN_IMAGE_BASE_URL || reqOrigin,
+          used_bytes: usersStore.getUserUsedBytes(ihAuth.userId),
+          quota_max_bytes: ownerQuota,
+          share: { ...payload, size_bytes: streamed.bytes },
+        });
+      }
+
+      if (pathname === '/api/imagehost/thumb' && req.method === 'POST') {
+        const gate = resolveImageHostEmailAuth(req, urlObj);
+        if (!gate.ok) return sendJson(res, gate.status, { ok: false, error: gate.error });
+        const assetId = String(urlObj.searchParams.get('id') || '').trim().toLowerCase();
+        if (!/^[0-9a-f]{16}$/.test(assetId)) {
+          return sendJson(res, 400, { ok: false, error: 'Invalid asset id' });
+        }
+        const lib = usersStore.findUserImageHostLibrary(gate.auth.userId);
+        if (!lib) return sendJson(res, 404, { ok: false, error: 'Image host library not found' });
+        const refRow = usersStore.db.getLibraryItem(lib.id, assetId);
+        if (!refRow) return sendJson(res, 404, { ok: false, error: 'Item not found in image host library' });
+
+        const libDir = usersStore.ensureCustomLibDirs(lib.id);
+        const tmpThumb = path.join(libDir, 'thumbs', `.tmp_ih_${assetId}_${Date.now()}`);
+        try {
+          const streamed = await streamRequestToTempFile(req, tmpThumb, MAX_THUMB_BYTES);
+          if (streamed.bytes < 64) {
+            try { fs.unlinkSync(tmpThumb); } catch {}
+            return sendJson(res, 400, { ok: false, error: 'Thumbnail too small' });
+          }
+          const dstThumb = path.join(libDir, 'thumbs', `${assetId}.jpg`);
+          fs.renameSync(tmpThumb, dstThumb);
+          if (refRow.sha256) {
+            const ht = usersStore.db.getHotThumbPath(refRow.sha256);
+            if (ht) linkOrCopyFile(dstThumb, ht);
+          }
+          usersStore.markAssetHasThumb(lib.id, assetId);
+          return sendJson(res, 200, { ok: true, id: assetId, bytes: streamed.bytes });
+        } catch (err) {
+          return sendJson(res, 400, { ok: false, error: `缩略图上传失败：${err.message}` });
+        }
+      }
+
+      if (pathname === '/api/imagehost/shares' && req.method === 'GET') {
+        const gate = resolveImageHostEmailAuth(req, urlObj);
+        if (!gate.ok) return sendJson(res, gate.status, { ok: false, error: gate.error });
+        const limit = Math.min(200, Math.max(1, Number(urlObj.searchParams.get('limit') || 100)));
+        const rows = usersStore.db.listPublicSharesByOwner(gate.auth.userId, { limit });
+        const reqOrigin = resolveRequestOrigin(req);
+        const shares = rows.map((row) => formatPublicSharePayload(row, req));
+        return sendJson(res, 200, {
+          ok: true,
+          public_base_url: PUBLIC_IMAGE_BASE_URL || reqOrigin,
+          cn_base_url: CN_IMAGE_BASE_URL || reqOrigin,
+          global_cdn_configured: Boolean(PUBLIC_IMAGE_BASE_URL),
+          total: shares.length,
+          shares,
+        });
+      }
+
+      const mIhShareOne = pathname.match(/^\/api\/imagehost\/shares\/([a-zA-Z0-9]{10,20})$/);
+      if (mIhShareOne && req.method === 'DELETE') {
+        const gate = resolveImageHostEmailAuth(req, urlObj);
+        if (!gate.ok) return sendJson(res, gate.status, { ok: false, error: gate.error });
+        const r = usersStore.db.revokePublicShare(mIhShareOne[1], gate.auth.userId, false);
+        if (!r.ok) return sendJson(res, r.status || 404, { ok: false, error: r.error });
+        return sendJson(res, 200, r);
       }
 
       if (pathname === '/api/login' && req.method === 'POST') {

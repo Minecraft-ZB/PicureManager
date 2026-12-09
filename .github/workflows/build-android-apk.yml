@@ -39,11 +39,13 @@ jobs:
           node tests/test_v3_stage36_image_host.mjs
           node -e "
             const fs = require('node:fs');
-            const html = fs.readFileSync('services/picture-api/public/index.html', 'utf8');
-            const m = html.match(/<script>([\s\S]*?)<\/script>/);
-            if (!m) throw new Error('Missing inline script');
-            new Function(m[1]);
-            console.log('index.html inline JS syntax OK');
+            for (const f of ['services/picture-api/public/index.html', 'services/picture-api/public/imagehost.html']) {
+              const html = fs.readFileSync(f, 'utf8');
+              const m = html.match(/<script>([\s\S]*?)<\/script>/);
+              if (!m) throw new Error('Missing inline script in ' + f);
+              new Function(m[1]);
+              console.log(f + ' inline JS syntax OK');
+            }
           "
       - name: Run homophone & mixed-script search regression tests
         run: |
