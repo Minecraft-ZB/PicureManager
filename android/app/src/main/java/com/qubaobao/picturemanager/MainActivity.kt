@@ -40,6 +40,8 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
+import java.net.URI
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -60,6 +62,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var accountActionRow: LinearLayout
     private lateinit var aiProfilesListBox: LinearLayout
     private lateinit var aiActiveBadgeTv: TextView
+    private lateinit var imageHostProfilesListBox: LinearLayout
     private lateinit var localSyncBtn: TextView
     private lateinit var trashBtn: TextView
     private lateinit var settingsSyncProgressCard: SyncProgressCardView
@@ -153,6 +156,9 @@ class MainActivity : AppCompatActivity() {
         renderSyncButtonUi()
         if (::aiProfilesListBox.isInitialized) {
             renderAiProfilesUi()
+        }
+        if (::imageHostProfilesListBox.isInitialized) {
+            renderImageHostProfilesUi()
         }
         activeSyncDialogHandle?.refreshCleanupUi?.invoke()
         if (Prefs.isConfigured(this)) {
@@ -895,15 +901,64 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
         ).apply { bottomMargin = dp(10) })
 
+        toolsCard.addView(UiKit.createHairlineDivider(this), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 1
+        ).apply { topMargin = dp(2); bottomMargin = dp(12) })
+
+        val imageHostHdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        imageHostHdr.addView(TextView(this).apply {
+            text = "🌐 图床管理"
+            textSize = 15f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+
+        val addImageHostBtn = TextView(this).apply {
+            text = "+ 添加"
+            textSize = 12.5f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            background = UiKit.clickableBg(
+                this@MainActivity,
+                Color.parseColor("#4F46E5"),
+                Color.parseColor("#4338CA"),
+                Color.parseColor("#818CF8"),
+                11
+            )
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                openImageHostProfileEditorDialog(existing = null)
+            }
+        }
+        imageHostHdr.addView(addImageHostBtn)
+        toolsCard.addView(imageHostHdr)
+
+        imageHostProfilesListBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        toolsCard.addView(imageHostProfilesListBox, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+        renderImageHostProfilesUi()
+
         val imageHostMgrBtn = UiKit.createButton(
-            this, "🔗 图床外链管理（全球 HTTPS + 广州直连）", "#1D1B38", "#28254D", "#6366F1", "#E0E7FF", 13
+            this, "🔗 图床外链管理", "#1D1B38", "#28254D", "#6366F1", "#E0E7FF", 13
         ) { galleryController.openPublicSharesManager() }.apply {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         toolsCard.addView(imageHostMgrBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
-        ).apply { bottomMargin = dp(10) })
+        ).apply { bottomMargin = dp(12) })
+
+        toolsCard.addView(UiKit.createHairlineDivider(this), LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 1
+        ).apply { bottomMargin = dp(12) })
 
         val resetStatsBtn = UiKit.createButton(
             this, "📊 重置发图频次统计", "#222531", "#2D3140", "#35394A", "#F2F2F7", 13
@@ -1123,6 +1178,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             galleryController.resetBrowserChrome(animate = false)
             setBottomDockHidden(false, animate = animate)
+            if (idx == 2 && ::imageHostProfilesListBox.isInitialized) {
+                renderImageHostProfilesUi()
+            }
         }
         suppressUnexpectedKeyboard()
     }
@@ -2055,6 +2113,731 @@ class MainActivity : AppCompatActivity() {
             renderAiProfilesUi()
             dlgRef?.dismiss()
             Toast.makeText(this@MainActivity, "✅ 已保存方案「${saved.name}」", Toast.LENGTH_SHORT).show()
+        }
+        btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(44), 1.35f))
+        card.addView(btnRow)
+
+        dlgRef = UiKit.showDarkCardDialog(this, scroll, widthRatio = 0.92f)
+    }
+
+    private enum class HostFieldKey {
+        ENDPOINT,
+        TOKEN,
+        ACCESS_KEY,
+        BUCKET_OR_REPO,
+        REGION_OR_BRANCH,
+        PATH_PREFIX,
+        CUSTOM_DOMAIN,
+        FILE_FIELD,
+        URL_JSON_PATH,
+        DELETE_URL_JSON_PATH,
+        HEADERS_JSON,
+        EXTRA_FORM_JSON,
+    }
+
+    private data class HostFieldSpec(
+        val key: HostFieldKey,
+        val label: String,
+        val hint: String,
+        val inputType: Int = InputType.TYPE_CLASS_TEXT,
+        val withPaste: Boolean = false,
+    )
+
+    /**
+     * Public entry point for [GalleryTabController] to open the image host editor when no host is configured.
+     */
+    fun openImageHostEditorFromExternal(onSaved: (() -> Unit)? = null) {
+        openImageHostProfileEditorDialog(existing = null, onSaved = onSaved)
+    }
+
+    private fun renderImageHostProfilesUi() {
+        if (!::imageHostProfilesListBox.isInitialized) return
+        val profiles = ImageHostStorage.getProfiles(this)
+        val activeId = ImageHostStorage.getActiveProfileId(this)
+
+        imageHostProfilesListBox.removeAllViews()
+        if (profiles.isEmpty()) {
+            imageHostProfilesListBox.addView(TextView(this).apply {
+                text = "未配置图床"
+                textSize = 12.5f
+                setTextColor(UiKit.Colors.TEXT_TERTIARY)
+                setPadding(dp(12), dp(11), dp(12), dp(11))
+                background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_INSET, UiKit.Colors.SEPARATOR, 12)
+            }, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ))
+            return
+        }
+
+        profiles.forEachIndexed { idx, prof ->
+            val isSelected = prof.id == activeId
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(11), dp(10), dp(10), dp(10))
+                background = UiKit.clickableBg(
+                    this@MainActivity,
+                    if (isSelected) Color.parseColor("#1D1B3A") else UiKit.Colors.SURFACE_INSET,
+                    UiKit.Colors.SURFACE_CARD_PRESSED,
+                    if (isSelected) Color.parseColor("#818CF8") else UiKit.Colors.SEPARATOR,
+                    12
+                )
+                UiKit.attachSpringPress(this, 0.98f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    if (!isSelected) {
+                        ImageHostStorage.setActiveProfileId(this@MainActivity, prof.id)
+                        renderImageHostProfilesUi()
+                        Toast.makeText(
+                            this@MainActivity,
+                            "已切换默认图床：${prof.name.ifBlank { prof.type.label }}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+
+            val radioTv = TextView(this).apply {
+                text = if (isSelected) "✓" else ""
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                background = UiKit.roundedBg(
+                    this@MainActivity,
+                    if (isSelected) Color.parseColor("#6366F1") else Color.TRANSPARENT,
+                    if (isSelected) Color.parseColor("#A5B4FC") else UiKit.Colors.TEXT_TERTIARY,
+                    11
+                )
+            }
+            row.addView(radioTv, LinearLayout.LayoutParams(dp(22), dp(22)).apply { rightMargin = dp(10) })
+
+            val infoCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            val titleRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(TextView(this).apply {
+                text = prof.name.ifBlank { prof.type.label }
+                textSize = 13.5f
+                setTextColor(if (isSelected) Color.WHITE else UiKit.Colors.TEXT_PRIMARY)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+
+            titleRow.addView(TextView(this).apply {
+                text = prof.type.shortLabel
+                textSize = 10f
+                setTextColor(Color.parseColor("#93C5FD"))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = UiKit.roundedBg(
+                    this@MainActivity,
+                    Color.parseColor("#172554"),
+                    Color.parseColor("#3B82F6"),
+                    7
+                )
+            })
+
+            if (isSelected) {
+                titleRow.addView(TextView(this).apply {
+                    text = "默认"
+                    textSize = 10f
+                    setTextColor(Color.parseColor("#6EE7B7"))
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setPadding(dp(6), dp(2), dp(6), dp(2))
+                    background = UiKit.roundedBg(
+                        this@MainActivity,
+                        Color.parseColor("#064E3B"),
+                        Color.parseColor("#10B981"),
+                        7
+                    )
+                }, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { leftMargin = dp(4) })
+            }
+            infoCol.addView(titleRow)
+
+            infoCol.addView(TextView(this).apply {
+                text = prof.subtitle().ifBlank { prof.type.label }
+                textSize = 11.5f
+                setTextColor(if (isSelected) Color.parseColor("#C7D2FE") else UiKit.Colors.TEXT_SECONDARY)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(3), 0, 0)
+            })
+            row.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(8) })
+
+            val editBtn = TextView(this).apply {
+                text = "编辑"
+                textSize = 12f
+                setTextColor(Color.parseColor("#E0E7FF"))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = UiKit.clickableBg(
+                    this@MainActivity,
+                    Color.parseColor("#252836"),
+                    Color.parseColor("#373B4E"),
+                    Color.parseColor("#3E445B"),
+                    9
+                )
+                UiKit.attachSpringPress(this, 0.94f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    openImageHostProfileEditorDialog(existing = prof)
+                }
+            }
+            row.addView(editBtn)
+
+            imageHostProfilesListBox.addView(row, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (idx < profiles.lastIndex) bottomMargin = dp(8)
+            })
+        }
+    }
+
+    private fun hostFieldSpecsFor(type: ImageHostProviderType): List<HostFieldSpec> {
+        val uriType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        val secretType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+        val plainType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        return when (type) {
+            ImageHostProviderType.SELF_HOSTED -> listOf(
+                HostFieldSpec(HostFieldKey.ENDPOINT, "服务器地址（可选）", "https://img.example.com", uriType),
+                HostFieldSpec(HostFieldKey.TOKEN, "API 口令（可选）", "留空沿用当前登录口令", secretType, withPaste = true),
+            )
+            ImageHostProviderType.LSKY_PRO -> listOf(
+                HostFieldSpec(HostFieldKey.ENDPOINT, "接口地址", "https://host/api/v1/upload", uriType),
+                HostFieldSpec(HostFieldKey.TOKEN, "Token（可选）", "Bearer Token", secretType, withPaste = true),
+                HostFieldSpec(HostFieldKey.BUCKET_OR_REPO, "策略 ID（可选）", "strategy_id", plainType),
+            )
+            ImageHostProviderType.SMMS -> listOf(
+                HostFieldSpec(HostFieldKey.TOKEN, "API Token", "SM.MS API Token", secretType, withPaste = true),
+                HostFieldSpec(HostFieldKey.ENDPOINT, "接口地址（可选）", "https://smms.app/api/v2/upload", uriType),
+            )
+            ImageHostProviderType.IMGBB -> listOf(
+                HostFieldSpec(HostFieldKey.TOKEN, "API Key", "ImgBB API Key", secretType, withPaste = true),
+            )
+            ImageHostProviderType.IMGUR -> listOf(
+                HostFieldSpec(HostFieldKey.TOKEN, "Access Token（可选）", "Bearer Access Token", secretType, withPaste = true),
+                HostFieldSpec(HostFieldKey.ACCESS_KEY, "Client-ID（可选）", "Client-ID", secretType, withPaste = true),
+            )
+            ImageHostProviderType.CHEVERETO -> listOf(
+                HostFieldSpec(HostFieldKey.ENDPOINT, "接口地址", "https://host/api/1/upload", uriType),
+                HostFieldSpec(HostFieldKey.TOKEN, "API Key", "Chevereto API Key", secretType, withPaste = true),
+            )
+            ImageHostProviderType.GITHUB -> listOf(
+                HostFieldSpec(HostFieldKey.BUCKET_OR_REPO, "仓库（owner/repo）", "owner/repo", plainType),
+                HostFieldSpec(HostFieldKey.REGION_OR_BRANCH, "分支", "main", plainType),
+                HostFieldSpec(HostFieldKey.PATH_PREFIX, "目录前缀（可选）", "images", plainType),
+                HostFieldSpec(HostFieldKey.TOKEN, "PAT Token", "GitHub PAT Token", secretType, withPaste = true),
+                HostFieldSpec(HostFieldKey.CUSTOM_DOMAIN, "自定义域名（可选）", "https://img.example.com", uriType),
+            )
+            ImageHostProviderType.S3 -> listOf(
+                HostFieldSpec(HostFieldKey.ENDPOINT, "Endpoint", "https://<id>.r2.cloudflarestorage.com", uriType),
+                HostFieldSpec(HostFieldKey.BUCKET_OR_REPO, "Bucket", "bucket-name", plainType),
+                HostFieldSpec(HostFieldKey.REGION_OR_BRANCH, "Region", "auto", plainType),
+                HostFieldSpec(HostFieldKey.ACCESS_KEY, "Access Key", "Access Key ID", secretType, withPaste = true),
+                HostFieldSpec(HostFieldKey.TOKEN, "Secret Key", "Secret Access Key", secretType, withPaste = true),
+                HostFieldSpec(HostFieldKey.CUSTOM_DOMAIN, "公开访问域名", "https://img.example.com", uriType),
+                HostFieldSpec(HostFieldKey.PATH_PREFIX, "目录前缀（可选）", "uploads", plainType),
+            )
+            ImageHostProviderType.CUSTOM_HTTP -> listOf(
+                HostFieldSpec(HostFieldKey.ENDPOINT, "上传接口 URL", "https://img.example.com/api/v1/upload", uriType),
+                HostFieldSpec(HostFieldKey.FILE_FIELD, "文件字段名", "file", plainType),
+                HostFieldSpec(HostFieldKey.URL_JSON_PATH, "URL 提取路径", "data.url", plainType),
+                HostFieldSpec(HostFieldKey.DELETE_URL_JSON_PATH, "删除链接路径（可选）", "data.delete_url", plainType),
+                HostFieldSpec(HostFieldKey.HEADERS_JSON, "请求头 JSON（可选）", "{\"Authorization\":\"Bearer ...\"}", plainType),
+                HostFieldSpec(HostFieldKey.EXTRA_FORM_JSON, "附加表单 JSON（可选）", "{\"album\":\"default\"}", plainType),
+            )
+        }
+    }
+
+    private fun isValidHttpUrl(raw: String): Boolean {
+        if (raw.isBlank()) return false
+        return try {
+            val uri = URI(raw.trim())
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            (scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun isValidJsonObject(raw: String): Boolean {
+        return try {
+            JSONObject(raw.trim())
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun buildValidatedImageHostDraft(
+        existing: ImageHostProfile?,
+        type: ImageHostProviderType,
+        rawName: String,
+        values: Map<HostFieldKey, String>,
+        pathStyle: Boolean,
+    ): Pair<ImageHostProfile?, String?> {
+        fun v(key: HostFieldKey): String = values[key]?.trim().orEmpty()
+        val endpoint = v(HostFieldKey.ENDPOINT)
+        val token = v(HostFieldKey.TOKEN)
+        val accessKey = v(HostFieldKey.ACCESS_KEY)
+        val bucketOrRepo = v(HostFieldKey.BUCKET_OR_REPO)
+        val regionOrBranch = v(HostFieldKey.REGION_OR_BRANCH)
+        val pathPrefix = v(HostFieldKey.PATH_PREFIX)
+        val customDomain = v(HostFieldKey.CUSTOM_DOMAIN)
+        val fileField = v(HostFieldKey.FILE_FIELD)
+        val urlJsonPath = v(HostFieldKey.URL_JSON_PATH)
+        val deleteUrlJsonPath = v(HostFieldKey.DELETE_URL_JSON_PATH)
+        val headersJson = v(HostFieldKey.HEADERS_JSON)
+        val extraFormJson = v(HostFieldKey.EXTRA_FORM_JSON)
+
+        when (type) {
+            ImageHostProviderType.SELF_HOSTED -> {
+                if (endpoint.isNotEmpty() && !isValidHttpUrl(endpoint)) {
+                    return Pair(null, "服务器地址需以 http:// 或 https:// 开头")
+                }
+            }
+            ImageHostProviderType.LSKY_PRO -> {
+                if (!isValidHttpUrl(endpoint)) return Pair(null, "请填写有效的接口地址")
+            }
+            ImageHostProviderType.SMMS -> {
+                if (token.isEmpty()) return Pair(null, "请填写 API Token")
+                if (endpoint.isNotEmpty() && !isValidHttpUrl(endpoint)) {
+                    return Pair(null, "接口地址需以 http:// 或 https:// 开头")
+                }
+            }
+            ImageHostProviderType.IMGBB -> {
+                if (token.isEmpty()) return Pair(null, "请填写 API Key")
+            }
+            ImageHostProviderType.IMGUR -> {
+                if (token.isEmpty() && accessKey.isEmpty()) {
+                    return Pair(null, "请填写 Access Token 或 Client-ID")
+                }
+            }
+            ImageHostProviderType.CHEVERETO -> {
+                if (!isValidHttpUrl(endpoint)) return Pair(null, "请填写有效的接口地址")
+                if (token.isEmpty()) return Pair(null, "请填写 API Key")
+            }
+            ImageHostProviderType.GITHUB -> {
+                val parts = bucketOrRepo.split("/")
+                if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) {
+                    return Pair(null, "请按 owner/repo 格式填写仓库")
+                }
+                if (token.isEmpty()) return Pair(null, "请填写 PAT Token")
+                if (customDomain.isNotEmpty()) {
+                    val sanitizedTemplateUrl = customDomain
+                        .replace("{repo}", "x")
+                        .replace("{branch}", "x")
+                        .replace("{path}", "x")
+                    if (!isValidHttpUrl(sanitizedTemplateUrl)) {
+                        return Pair(null, "自定义域名需以 http:// 或 https:// 开头")
+                    }
+                }
+            }
+            ImageHostProviderType.S3 -> {
+                if (!isValidHttpUrl(endpoint)) return Pair(null, "请填写有效的 Endpoint")
+                if (bucketOrRepo.isEmpty()) return Pair(null, "请填写 Bucket")
+                if (accessKey.isEmpty()) return Pair(null, "请填写 Access Key")
+                if (token.isEmpty()) return Pair(null, "请填写 Secret Key")
+                if (customDomain.isNotEmpty() && !isValidHttpUrl(customDomain)) {
+                    return Pair(null, "公开访问域名需以 http:// 或 https:// 开头")
+                }
+            }
+            ImageHostProviderType.CUSTOM_HTTP -> {
+                if (!isValidHttpUrl(endpoint)) return Pair(null, "请填写有效的上传接口 URL")
+                if (headersJson.isNotEmpty() && !isValidJsonObject(headersJson)) {
+                    return Pair(null, "请求头 JSON 格式无效")
+                }
+                if (extraFormJson.isNotEmpty() && !isValidJsonObject(extraFormJson)) {
+                    return Pair(null, "附加表单 JSON 格式无效")
+                }
+            }
+        }
+
+        val finalName = rawName.trim().ifBlank { type.label }
+        val baseId = existing?.id.orEmpty()
+        val draft = when (type) {
+            ImageHostProviderType.SELF_HOSTED -> ImageHostProfile(
+                id = baseId, name = finalName, type = type,
+                endpoint = endpoint, token = token,
+            )
+            ImageHostProviderType.LSKY_PRO -> ImageHostProfile(
+                id = baseId, name = finalName, type = type,
+                endpoint = endpoint, token = token, bucketOrRepo = bucketOrRepo,
+            )
+            ImageHostProviderType.SMMS -> ImageHostProfile(
+                id = baseId, name = finalName, type = type,
+                endpoint = endpoint, token = token,
+            )
+            ImageHostProviderType.IMGBB -> ImageHostProfile(
+                id = baseId, name = finalName, type = type,
+                token = token,
+            )
+            ImageHostProviderType.IMGUR -> ImageHostProfile(
+                id = baseId, name = finalName, type = type,
+                token = token, accessKey = accessKey,
+            )
+            ImageHostProviderType.CHEVERETO -> ImageHostProfile(
+                id = baseId, name = finalName, type = type,
+                endpoint = endpoint, token = token,
+            )
+            ImageHostProviderType.GITHUB -> ImageHostProfile(
+                id = baseId, name = finalName, type = type,
+                token = token,
+                bucketOrRepo = bucketOrRepo,
+                regionOrBranch = regionOrBranch.ifBlank { "main" },
+                pathPrefix = pathPrefix,
+                customDomain = customDomain,
+            )
+            ImageHostProviderType.S3 -> ImageHostProfile(
+                id = baseId, name = finalName, type = type,
+                endpoint = endpoint,
+                token = token,
+                accessKey = accessKey,
+                bucketOrRepo = bucketOrRepo,
+                regionOrBranch = regionOrBranch.ifBlank { "auto" },
+                pathPrefix = pathPrefix,
+                customDomain = customDomain,
+                pathStyle = pathStyle,
+            )
+            ImageHostProviderType.CUSTOM_HTTP -> ImageHostProfile(
+                id = baseId, name = finalName, type = type,
+                endpoint = endpoint,
+                fileField = fileField.ifBlank { "file" },
+                headersJson = headersJson,
+                extraFormJson = extraFormJson,
+                urlJsonPath = urlJsonPath.ifBlank { "data.url" },
+                deleteUrlJsonPath = deleteUrlJsonPath,
+            )
+        }
+        return Pair(draft, null)
+    }
+
+    private fun openImageHostProfileEditorDialog(
+        existing: ImageHostProfile?,
+        onSaved: (() -> Unit)? = null,
+    ) {
+        var selectedType = existing?.type ?: ImageHostProviderType.SELF_HOSTED
+        var pathStyleVal = existing?.pathStyle ?: true
+        var testSeq = 0
+
+        val scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(18), dp(18), dp(16))
+        }
+        scroll.addView(card)
+
+        card.addView(TextView(this).apply {
+            text = if (existing == null) "🌐 添加图床" else "🌐 编辑图床"
+            textSize = 17.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(0, 0, 0, dp(12))
+        })
+
+        // Horizontal type chip selector
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val chipRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        chipScroll.addView(chipRow)
+        card.addView(chipScroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(12) })
+
+        fun makeLabelTv(title: String): TextView = TextView(this).apply {
+            text = title
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(2), 0, 0, dp(4))
+        }
+
+        // Common Name field
+        card.addView(makeLabelTv("名称"))
+        val nameEt = UiKit.createDarkInput(this, selectedType.label, existing?.name.orEmpty())
+        card.addView(nameEt, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        // Pre-allocate inputs per underlying property so switching chips preserves typed values
+        val initialValues = mapOf(
+            HostFieldKey.ENDPOINT to existing?.endpoint.orEmpty(),
+            HostFieldKey.TOKEN to existing?.token.orEmpty(),
+            HostFieldKey.ACCESS_KEY to existing?.accessKey.orEmpty(),
+            HostFieldKey.BUCKET_OR_REPO to existing?.bucketOrRepo.orEmpty(),
+            HostFieldKey.REGION_OR_BRANCH to if (existing != null && (existing.type == ImageHostProviderType.GITHUB || existing.type == ImageHostProviderType.S3)) {
+                existing.regionOrBranch
+            } else {
+                ""
+            },
+            HostFieldKey.PATH_PREFIX to existing?.pathPrefix.orEmpty(),
+            HostFieldKey.CUSTOM_DOMAIN to existing?.customDomain.orEmpty(),
+            HostFieldKey.FILE_FIELD to if (existing != null && existing.type == ImageHostProviderType.CUSTOM_HTTP) existing.fileField else "",
+            HostFieldKey.URL_JSON_PATH to if (existing != null && existing.type == ImageHostProviderType.CUSTOM_HTTP) existing.urlJsonPath else "",
+            HostFieldKey.DELETE_URL_JSON_PATH to existing?.deleteUrlJsonPath.orEmpty(),
+            HostFieldKey.HEADERS_JSON to existing?.headersJson.orEmpty(),
+            HostFieldKey.EXTRA_FORM_JSON to existing?.extraFormJson.orEmpty(),
+        )
+        val inputs = HostFieldKey.values().associateWith { key ->
+            UiKit.createDarkInput(this, "", initialValues[key].orEmpty())
+        }
+
+        val (pathStyleRow, _) = UiKit.createSwitchRow(
+            ctx = this,
+            title = "Path-Style 路径",
+            checked = pathStyleVal,
+            accentColor = UiKit.Colors.INDIGO,
+        ) { enabled ->
+            pathStyleVal = enabled
+        }
+        val pathStyleBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(this@MainActivity, UiKit.Colors.SURFACE_INSET, UiKit.Colors.STROKE_SUBTLE, 12)
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+            addView(pathStyleRow)
+        }
+
+        val fieldsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        card.addView(fieldsBox)
+
+        val testStatusTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
+            setPadding(dp(2), dp(2), dp(2), dp(10))
+        }
+        card.addView(testStatusTv)
+
+        fun buildLabelRowWithPaste(label: String, targetEt: EditText): View {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, dp(4))
+            }
+            row.addView(TextView(this).apply {
+                text = label
+                textSize = 12f
+                setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(2), 0, 0, 0)
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(TextView(this).apply {
+                text = "📋 粘贴"
+                textSize = 11f
+                setTextColor(Color.parseColor("#93C5FD"))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                background = UiKit.clickableBg(
+                    this@MainActivity,
+                    Color.parseColor("#172554"),
+                    Color.parseColor("#1E3A8A"),
+                    Color.parseColor("#3B82F6"),
+                    8
+                )
+                UiKit.attachSpringPress(this, 0.94f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                        ?.getItemAt(0)?.coerceToText(this@MainActivity)?.toString()?.trim().orEmpty()
+                    if (clip.isBlank()) {
+                        Toast.makeText(this@MainActivity, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                    } else {
+                        targetEt.setText(clip)
+                        targetEt.setSelection(clip.length)
+                        Toast.makeText(this@MainActivity, "已粘贴", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            })
+            return row
+        }
+
+        fun renderTypeFields() {
+            nameEt.hint = selectedType.label
+            fieldsBox.removeAllViews()
+            for (spec in hostFieldSpecsFor(selectedType)) {
+                val et = inputs[spec.key] ?: continue
+                et.hint = spec.hint
+                et.inputType = spec.inputType
+                et.typeface = android.graphics.Typeface.DEFAULT
+                et.isSingleLine = true
+                if (spec.withPaste) {
+                    fieldsBox.addView(buildLabelRowWithPaste(spec.label, et), LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                    ))
+                } else {
+                    fieldsBox.addView(makeLabelTv(spec.label))
+                }
+                fieldsBox.addView(et, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) })
+            }
+            if (selectedType == ImageHostProviderType.S3) {
+                fieldsBox.addView(pathStyleBox, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(10) })
+            }
+        }
+
+        var dlgRef: AlertDialog? = null
+        lateinit var testConnBtn: TextView
+
+        val typeChips = mutableListOf<Pair<ImageHostProviderType, TextView>>()
+        fun refreshTypeChips() {
+            for ((t, tv) in typeChips) {
+                val active = t == selectedType
+                tv.setTextColor(if (active) Color.WHITE else Color.parseColor("#CBD5E1"))
+                tv.background = UiKit.clickableBg(
+                    this@MainActivity,
+                    if (active) Color.parseColor("#4F46E5") else UiKit.Colors.SURFACE_INSET,
+                    Color.parseColor("#4338CA"),
+                    if (active) Color.parseColor("#818CF8") else UiKit.Colors.SEPARATOR,
+                    14
+                )
+            }
+        }
+
+        val allTypes = ImageHostProviderType.values()
+        allTypes.forEachIndexed { idx, providerType ->
+            val chip = TextView(this).apply {
+                text = providerType.shortLabel
+                textSize = 12f
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(11), dp(6), dp(11), dp(6))
+                UiKit.attachSpringPress(this, 0.94f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    if (selectedType != providerType) {
+                        selectedType = providerType
+                        testSeq++
+                        testStatusTv.visibility = View.GONE
+                        testConnBtn.isEnabled = true
+                        testConnBtn.alpha = 1f
+                        refreshTypeChips()
+                        renderTypeFields()
+                    }
+                }
+            }
+            typeChips.add(Pair(providerType, chip))
+            chipRow.addView(chip, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (idx < allTypes.lastIndex) rightMargin = dp(6)
+            })
+        }
+        refreshTypeChips()
+        renderTypeFields()
+        chipScroll.post {
+            val activeChip = typeChips.firstOrNull { it.first == selectedType }?.second ?: return@post
+            val targetX = (activeChip.left - dp(24)).coerceAtLeast(0)
+            chipScroll.smoothScrollTo(targetX, 0)
+        }
+
+        fun collectValues(): Map<HostFieldKey, String> =
+            inputs.mapValues { (_, et) -> et.text.toString() }
+
+        testConnBtn = UiKit.createButton(this, "⚡ 测试连接", "#1E293B", "#2B3A52", "#475569", "#7DD3FC", 12) {
+            val (draft, err) = buildValidatedImageHostDraft(
+                existing = existing,
+                type = selectedType,
+                rawName = nameEt.text.toString(),
+                values = collectValues(),
+                pathStyle = pathStyleVal,
+            )
+            if (draft == null) {
+                Toast.makeText(this@MainActivity, err ?: "请检查配置", Toast.LENGTH_SHORT).show()
+                return@createButton
+            }
+            val fallbackUrl = Prefs.getServerUrl(this@MainActivity)
+            val fallbackTok = Prefs.getApiToken(this@MainActivity)
+            if (draft.type == ImageHostProviderType.SELF_HOSTED && draft.endpoint.isBlank() && fallbackUrl.isBlank()) {
+                Toast.makeText(this@MainActivity, "请先配置图库服务器或填写服务器地址", Toast.LENGTH_SHORT).show()
+                return@createButton
+            }
+            val seq = ++testSeq
+            testConnBtn.isEnabled = false
+            testConnBtn.alpha = 0.6f
+            testStatusTv.visibility = View.VISIBLE
+            testStatusTv.text = "⏳ 正在测试连接..."
+            testStatusTv.setTextColor(UiKit.Colors.BLUE)
+            Thread {
+                val res = try {
+                    ImageHostClient.testConnection(this@MainActivity, draft, fallbackUrl, fallbackTok)
+                } catch (e: Exception) {
+                    ImageHostTestResult(false, e.message?.take(60) ?: "测试异常")
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || dlgRef?.isShowing != true) return@runOnUiThread
+                    if (seq != testSeq) return@runOnUiThread
+                    testConnBtn.isEnabled = true
+                    testConnBtn.alpha = 1f
+                    val msg = res.message.ifBlank { if (res.ok) "连接成功" else "连接失败" }
+                    testStatusTv.text = if (res.ok) "✅ $msg" else "❌ $msg"
+                    testStatusTv.setTextColor(if (res.ok) UiKit.Colors.GREEN else UiKit.Colors.RED)
+                    Toast.makeText(this@MainActivity, if (res.ok) "✅ $msg" else "❌ $msg", Toast.LENGTH_SHORT).show()
+                }
+            }.start()
+        }
+        card.addView(testConnBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        ).apply { bottomMargin = dp(10) })
+
+        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val cancelBtn = UiKit.createButton(this, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) {
+            dlgRef?.dismiss()
+        }
+        btnRow.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(44), 0.9f).apply { rightMargin = dp(8) })
+
+        if (existing != null) {
+            val delBtn = UiKit.createButton(this, "删除", "#5C1B1B", "#7F1D1D", "#F87171", "#FCA5A5", 12) {
+                UiKit.showConfirmDialog(
+                    ctx = this@MainActivity,
+                    title = "删除图床",
+                    message = "确定删除「${existing.name.ifBlank { existing.type.label }}」吗？",
+                    confirmLabel = "删除",
+                    destructive = true,
+                ) {
+                    ImageHostStorage.deleteProfile(this@MainActivity, existing.id)
+                    renderImageHostProfilesUi()
+                    dlgRef?.dismiss()
+                    Toast.makeText(this@MainActivity, "已删除", Toast.LENGTH_SHORT).show()
+                }
+            }
+            btnRow.addView(delBtn, LinearLayout.LayoutParams(0, dp(44), 0.75f).apply { rightMargin = dp(8) })
+        }
+
+        val saveBtn = UiKit.createButton(this, "保存", "#4F46E5", "#4338CA", "#818CF8", "#FFFFFF", 12) {
+            val (draft, err) = buildValidatedImageHostDraft(
+                existing = existing,
+                type = selectedType,
+                rawName = nameEt.text.toString(),
+                values = collectValues(),
+                pathStyle = pathStyleVal,
+            )
+            if (draft == null) {
+                Toast.makeText(this@MainActivity, err ?: "请检查配置", Toast.LENGTH_SHORT).show()
+                return@createButton
+            }
+            val isActive = existing != null && existing.id == ImageHostStorage.getActiveProfileId(this@MainActivity)
+            val saved = ImageHostStorage.saveProfile(
+                this@MainActivity,
+                draft,
+                setActive = existing == null || isActive,
+            )
+            renderImageHostProfilesUi()
+            dlgRef?.dismiss()
+            Toast.makeText(this@MainActivity, "已保存「${saved.name}」", Toast.LENGTH_SHORT).show()
+            onSaved?.invoke()
         }
         btnRow.addView(saveBtn, LinearLayout.LayoutParams(0, dp(44), 1.35f))
         card.addView(btnRow)

@@ -44,6 +44,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class GalleryTabController(
     private val activity: AppCompatActivity,
@@ -4801,6 +4802,229 @@ class GalleryTabController(
         }
     }
 
+    private fun isVideoItem(item: PictureItem): Boolean {
+        if (item.mediaKind.equals("video", ignoreCase = true)) return true
+        if (item.mime.startsWith("video/", ignoreCase = true)) return true
+        return item.ext.lowercase(Locale.US) in setOf("mp4", "mov", "mkv", "webm", "avi", "m4v")
+    }
+
+    private fun cleanupImageHostTempDir(maxAgeMs: Long = 0L) {
+        val dir = File(activity.cacheDir, "imghost_tmp")
+        val files = dir.listFiles() ?: return
+        val now = System.currentTimeMillis()
+        for (f in files) {
+            if (!f.isFile) continue
+            if (maxAgeMs <= 0L || now - f.lastModified() >= maxAgeMs) {
+                try {
+                    f.delete()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private fun formatShareCreatedAt(createdAtMs: Long): String {
+        if (createdAtMs <= 0L) return "刚刚"
+        return try {
+            SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(createdAtMs))
+        } catch (_: Exception) {
+            "最近"
+        }
+    }
+
+    private fun makeShareActionChip(
+        label: String,
+        bgHex: String,
+        textHex: String,
+        onClick: () -> Unit,
+    ): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 11.5f
+            setTextColor(Color.parseColor(textHex))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            background = UiKit.clickableBg(
+                activity,
+                Color.parseColor(bgHex),
+                UiKit.Colors.SURFACE_CARD_PRESSED,
+                UiKit.Colors.SEPARATOR,
+                9
+            )
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                onClick()
+            }
+        }
+    }
+
+    private fun resolveExternalUploadMeta(item: PictureItem, variant: String): Triple<String, String, String> {
+        val wantOriginal = variant == "original" || item.previewUrl.isBlank() || item.previewUrl == item.originalUrl
+        val relUrl = if (wantOriginal) item.originalUrl.ifBlank { item.previewUrl } else item.previewUrl
+        val relExt = relUrl.substringBefore('?').substringAfterLast('/', "")
+            .substringAfterLast('.', "").lowercase(Locale.US)
+        val candidateExt = if (wantOriginal) {
+            item.ext.trim().lowercase(Locale.US).ifBlank { relExt }.ifBlank { "jpg" }
+        } else {
+            relExt.ifBlank { "jpg" }
+        }
+        val candidateName = if (wantOriginal) {
+            item.origName.trim().ifBlank { "${item.id}.$candidateExt" }
+        } else {
+            "preview.$candidateExt"
+        }
+        val candidateMime = if (wantOriginal) {
+            item.mime.trim().ifBlank { ImageHostClient.guessMimeType(candidateName, "image/jpeg") }
+        } else {
+            ImageHostClient.guessMimeType(candidateName, "image/jpeg")
+        }
+        val safeExt = ImageHostClient.resolveSafeFileExt(candidateName, candidateMime)
+            .ifBlank { candidateExt }
+            .ifBlank { "jpg" }
+        val mimeType = ImageHostClient.guessMimeType(candidateName, candidateMime)
+        val cleanBase = item.origName.substringBeforeLast('.').trim()
+            .ifBlank { item.id }
+            .replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")
+            .take(48)
+            .ifBlank { item.id }
+        val uploadFileName = if (wantOriginal) "$cleanBase.$safeExt" else "${cleanBase}_preview.$safeExt"
+        return Triple(relUrl, uploadFileName, mimeType)
+    }
+
+    private fun formatExternalRecordOutput(rec: ExternalImageShareRecord, mode: String): String {
+        if (mode == "url") return rec.url
+        val fallback by lazy { ImageHostStorage.formatShareLinks(rec.url, rec.title) }
+        return when (mode) {
+            "markdown" -> rec.markdown.ifBlank { fallback.first }
+            "html" -> rec.html.ifBlank { fallback.second }
+            "bbcode" -> rec.bbcode.ifBlank { fallback.third }
+            else -> rec.url
+        }
+    }
+
+    private fun formatShareLines(entries: List<Pair<String, String>>, mode: String): String {
+        if (entries.isEmpty()) return ""
+        return entries.joinToString("\n") { (url, title) ->
+            if (mode == "url") return@joinToString url
+            val (md, html, bb) = ImageHostStorage.formatShareLinks(url, title)
+            when (mode) {
+                "markdown" -> md
+                "html" -> html
+                "bbcode" -> bb
+                else -> url
+            }
+        }
+    }
+
+    private fun confirmAndDeleteExternalRecord(
+        rec: ExternalImageShareRecord,
+        isAlive: () -> Boolean,
+        onDeleted: () -> Unit,
+    ) {
+        val profile = ImageHostStorage.getProfileById(activity, rec.profileId)
+        val providerType = profile?.type ?: ImageHostProviderType.fromId(rec.providerType)
+        val isManualWebDelete = providerType == ImageHostProviderType.IMGBB || providerType == ImageHostProviderType.CHEVERETO
+
+        if (isManualWebDelete && rec.deleteUrl.isNotBlank()) {
+            var dlgRef: AlertDialog? = null
+            val card = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+                setPadding(dp(20), dp(20), dp(20), dp(18))
+            }
+            card.addView(TextView(activity).apply {
+                text = "移出外链记录"
+                textSize = 17f
+                setTextColor(UiKit.Colors.TEXT_PRIMARY)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+            })
+            card.addView(TextView(activity).apply {
+                text = "该图床不支持接口删图，仅移出本地记录。"
+                textSize = 13.5f
+                setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                setLineSpacing(dp(4).toFloat(), 1.0f)
+                setPadding(0, dp(8), 0, dp(14))
+            })
+            val copyDelBtn = UiKit.createButton(activity, "📋 复制删除页链接", "#1E293B", "#334155", "#475569", "#93C5FD", 12) {
+                copyTextToClipboard("删除页链接", rec.deleteUrl)
+            }
+            card.addView(copyDelBtn, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+            ).apply { bottomMargin = dp(10) })
+            val row = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+            val cancelBtn = UiKit.createButton(activity, "取消", "#232632", "#2F3342", "#35394A", "#E5E5EA", 12) {
+                dlgRef?.dismiss()
+            }
+            val removeBtn = UiKit.createButton(activity, "移出本地", "#FF453A", "#D9382E", null, "#FFFFFF", 12) {
+                dlgRef?.dismiss()
+                ImageHostStorage.removeExternalShare(activity, rec.id)
+                Toast.makeText(activity, "✅ 已移出本地记录", Toast.LENGTH_SHORT).show()
+                if (isAlive()) onDeleted()
+            }
+            row.addView(cancelBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(10) })
+            row.addView(removeBtn, LinearLayout.LayoutParams(0, dp(42), 1.15f))
+            card.addView(row)
+            dlgRef = UiKit.showDarkCardDialog(activity, card, widthRatio = 0.88f)
+            return
+        }
+
+        val supportsRemote = !isManualWebDelete && (rec.deleteUrl.isNotBlank() || rec.deleteToken.isNotBlank())
+        val msg = if (supportsRemote) {
+            "将尝试从外部图床删除并移出本地记录。确认？"
+        } else {
+            "该图床不支持远端删图，仅移出本地记录。确认？"
+        }
+        UiKit.showConfirmDialog(
+            ctx = activity,
+            title = "删除外链记录",
+            message = msg,
+            confirmLabel = "确认删除",
+            cancelLabel = "取消",
+            destructive = true,
+        ) {
+            if (!supportsRemote) {
+                ImageHostStorage.removeExternalShare(activity, rec.id)
+                Toast.makeText(activity, "✅ 已移出本地记录", Toast.LENGTH_SHORT).show()
+                if (isAlive()) onDeleted()
+                return@showConfirmDialog
+            }
+            ioPool.execute {
+                val (ok, err) = try {
+                    ImageHostClient.deleteRemote(profile, rec)
+                } catch (e: Exception) {
+                    Pair(false, e.message ?: "网络异常")
+                }
+                if (ok) {
+                    ImageHostStorage.removeExternalShare(activity, rec.id)
+                }
+                mainHandler.post {
+                    if (!isAlive() || activity.isFinishing || activity.isDestroyed) return@post
+                    if (ok) {
+                        Toast.makeText(activity, "✅ 已删除外链", Toast.LENGTH_SHORT).show()
+                        onDeleted()
+                    } else {
+                        UiKit.showConfirmDialog(
+                            ctx = activity,
+                            title = "远端删除失败",
+                            message = "${err.ifBlank { "接口返回失败" }}，是否仅移出本地记录？",
+                            confirmLabel = "仅移出本地",
+                            cancelLabel = "保留",
+                            destructive = true,
+                        ) {
+                            ImageHostStorage.removeExternalShare(activity, rec.id)
+                            Toast.makeText(activity, "✅ 已移出本地记录", Toast.LENGTH_SHORT).show()
+                            if (isAlive()) onDeleted()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun openPublicShareDialog(items: List<PictureItem>) {
         if (items.isEmpty()) return
         val serverUrl = Prefs.getServerUrl(activity)
@@ -4814,39 +5038,83 @@ class GalleryTabController(
             Toast.makeText(activity, "所选项目缺少图库标识，无法生成外链", Toast.LENGTH_SHORT).show()
             return
         }
-        val hasPrivate = validItems.any { it.isPrivate }
-        if (hasPrivate) {
+        val profiles = ImageHostStorage.getProfiles(activity)
+        if (profiles.isEmpty()) {
             UiKit.showConfirmDialog(
                 ctx = activity,
-                title = "确认公开私密图片外链",
-                message = "所选内容包含私密/家庭图库图片。生成图床外链后，任何拿到该链接的人都可直接访问（可随时在「图床外链管理」一键撤销）。确定继续吗？",
-                confirmLabel = "确认生成外链",
+                title = "未配置图床",
+                message = "请先添加图床后再生成外链。",
+                confirmLabel = "去添加",
+                cancelLabel = "取消",
+            ) {
+                val main = activity as? MainActivity
+                if (main != null) {
+                    main.openImageHostEditorFromExternal { openPublicShareDialog(validItems) }
+                } else {
+                    Toast.makeText(activity, "请前往设置页添加图床", Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+
+        val activeProfile = ImageHostStorage.getActiveProfile(activity) ?: profiles.first()
+        val hasPrivate = validItems.any { it.isPrivate }
+        if (hasPrivate) {
+            val isExternal = activeProfile.type != ImageHostProviderType.SELF_HOSTED
+            val msg = if (isExternal) {
+                "含私密图片，外链将上传至外部图床，删图后不会自动撤回。确认继续？"
+            } else {
+                "含私密图片，生成外链后拿到链接即可访问（可在「图床外链管理」撤销）。确认继续？"
+            }
+            UiKit.showConfirmDialog(
+                ctx = activity,
+                title = "确认公开私密图片",
+                message = msg,
+                confirmLabel = "确认继续",
                 cancelLabel = "取消",
                 destructive = true,
             ) {
-                showPublicShareModal(validItems, confirmPrivate = true)
+                showPublicShareModal(validItems, confirmPrivate = true, initialExternalConfirmed = isExternal)
             }
         } else {
-            showPublicShareModal(validItems, confirmPrivate = false)
+            showPublicShareModal(validItems, confirmPrivate = false, initialExternalConfirmed = false)
         }
     }
 
-    private fun showPublicShareModal(items: List<PictureItem>, confirmPrivate: Boolean) {
+    private fun showPublicShareModal(
+        items: List<PictureItem>,
+        confirmPrivate: Boolean,
+        initialExternalConfirmed: Boolean = false,
+    ) {
         val serverUrl = Prefs.getServerUrl(activity)
         val token = Prefs.getApiToken(activity)
         val isBatch = items.size > 1
+        val hasPrivate = items.any { it.isPrivate }
+        cleanupImageHostTempDir(30 * 60 * 1000L)
+
+        var profiles = ImageHostStorage.getProfiles(activity)
+        if (profiles.isEmpty()) return
+        var selectedProfile = ImageHostStorage.getActiveProfile(activity) ?: profiles.first()
+        var externalPrivateConfirmed = initialExternalConfirmed
 
         var selectedVariant = "preview" // "preview" | "original"
         var selectedExpireDays = 0 // 0 = permanent, 30, 7
         var useCnRoute = false // false = Global HTTPS CDN, true = Guangzhou CN Direct
         var currentShares: List<PublicShareInfo> = emptyList()
-        var requestSeq = 0
+        val externalRecords = mutableListOf<ExternalImageShareRecord>()
+        val failedItems = mutableListOf<Pair<PictureItem, String>>()
+        var isUploadingExternal = false
+        var externalParamsDirty = false
+        val reqSeq = AtomicInteger(0)
+        val dialogAlive = AtomicBoolean(true)
 
+        val scroll = ScrollView(activity).apply { isVerticalScrollBarEnabled = false }
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
             setPadding(dp(18), dp(16), dp(18), dp(16))
         }
+        scroll.addView(card)
 
         // Header row: Title + "管理全部 ›" + Close X
         var dlgRef: AlertDialog? = null
@@ -4856,7 +5124,7 @@ class GalleryTabController(
             setPadding(0, 0, 0, dp(6))
         }
         hdr.addView(TextView(activity).apply {
-            text = if (isBatch) "🔗 批量图床外链（${items.size} 项）" else "🔗 图床外链"
+            text = if (isBatch) "🔗 批量图床外链（${items.size}）" else "🔗 图床外链"
             textSize = 17.5f
             setTextColor(UiKit.Colors.TEXT_PRIMARY)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -4896,24 +5164,117 @@ class GalleryTabController(
         hdr.addView(closeX, LinearLayout.LayoutParams(dp(30), dp(30)))
         card.addView(hdr)
 
+        fun makeFieldLabel(txt: String): TextView = TextView(activity).apply {
+            text = txt
+            textSize = 11.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(2), dp(2), 0, dp(5))
+        }
+
+        // Channel Selector Bar
+        card.addView(makeFieldLabel("图床渠道"))
+        val channelBarRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val channelScroll = HorizontalScrollView(activity).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val channelChipsRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        channelScroll.addView(channelChipsRow)
+        val addHostChip = TextView(activity).apply {
+            text = "＋ 添加"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = UiKit.clickableBg(activity, Color.parseColor("#172554"), Color.parseColor("#1E3A8A"), Color.parseColor("#3B82F6"), 11)
+            UiKit.attachSpringPress(this, 0.94f)
+        }
+        channelBarRow.addView(channelScroll, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            rightMargin = dp(6)
+        })
+        channelBarRow.addView(addHostChip)
+        card.addView(channelBarRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(6) })
+
         val subBadgeTv = TextView(activity).apply {
-            text = "🌐 全球 HTTPS CDN（大陆 + 海外流畅访问）· 附广州直连备用"
             textSize = 11.5f
             setTextColor(Color.parseColor("#94A3B8"))
-            setPadding(dp(2), 0, dp(2), dp(10))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), 0, dp(2), dp(9))
         }
         card.addView(subBadgeTv)
 
-        fun addFieldLabel(txt: String) {
-            card.addView(TextView(activity).apply {
-                text = txt
-                textSize = 11.5f
-                setTextColor(UiKit.Colors.TEXT_SECONDARY)
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                setPadding(dp(2), dp(2), 0, dp(5))
-            })
-        }
+        // Control 1: Variant
+        card.addView(makeFieldLabel("画质版本"))
+        var onVariantSelected: (Int) -> Unit = {}
+        val variantSeg = UiKit.createSegmentedControl(
+            ctx = activity,
+            options = listOf("高清图（秒开省流）", "无损原图"),
+            initialSelected = 0,
+        ) { idx -> onVariantSelected(idx) }
+        card.addView(variantSeg, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(9) })
 
+        // Control 2: Expiry (SELF_HOSTED + IMGBB)
+        val expirySection = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        expirySection.addView(makeFieldLabel("链接有效期"))
+        var onExpirySelected: (Int) -> Unit = {}
+        val expirySeg = UiKit.createSegmentedControl(
+            ctx = activity,
+            options = listOf("永久", "30 天", "7 天"),
+            initialSelected = 0,
+        ) { idx -> onExpirySelected(idx) }
+        expirySection.addView(expirySeg, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(9) })
+        card.addView(expirySection)
+
+        // Control 3: Route (SELF_HOSTED only)
+        val routeSection = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        routeSection.addView(makeFieldLabel("访问线路"))
+        var onRouteSelected: (Int) -> Unit = {}
+        val routeSeg = UiKit.createSegmentedControl(
+            ctx = activity,
+            options = listOf("🌐 全球 HTTPS", "⚡ 广州直连"),
+            initialSelected = 0,
+        ) { idx -> onRouteSelected(idx) }
+        routeSection.addView(routeSeg, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+        card.addView(routeSection)
+
+        // Progress Row (External upload)
+        val progressRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_INSET, UiKit.Colors.SEPARATOR, 10)
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            visibility = View.GONE
+        }
+        val progressSpinner = ProgressBar(activity, null, android.R.attr.progressBarStyleSmall).apply {
+            indeterminateTintList = ColorStateList.valueOf(UiKit.Colors.BLUE)
+        }
+        val progressTv = TextView(activity).apply {
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        progressRow.addView(progressSpinner, LinearLayout.LayoutParams(dp(18), dp(18)).apply { rightMargin = dp(8) })
+        progressRow.addView(progressTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        card.addView(progressRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        // Live Preview Card
         val urlPreviewTv = TextView(activity).apply {
             text = "正在生成图床外链..."
             textSize = 12.5f
@@ -4928,155 +5289,78 @@ class GalleryTabController(
             text = "正在连接图床引擎..."
             textSize = 11.5f
             setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(4), dp(6), dp(4), dp(10))
         }
-
-        fun pickUrl(s: PublicShareInfo): String = if (useCnRoute && s.cnUrl.isNotBlank()) s.cnUrl else s.url
-        fun buildFormattedOutput(mode: String): String {
-            if (currentShares.isEmpty()) return ""
-            return currentShares.joinToString("\n") { s ->
-                val u = pickUrl(s)
-                val alt = s.title.replace(Regex("[\\[\\]()<>\"'\\r\\n]+"), " ").trim().ifBlank { s.itemId }
-                when (mode) {
-                    "markdown" -> "![$alt]($u)"
-                    "html" -> "<img src=\"$u\" alt=\"$alt\" />"
-                    "bbcode" -> "[img]$u[/img]"
-                    else -> u
-                }
-            }
-        }
-
-        fun refreshPreviewUi() {
-            if (currentShares.isEmpty()) return
-            val routeLabel = if (useCnRoute) "⚡ 广州直连" else "🌐 全球 HTTPS"
-            val variantLabel = if (selectedVariant == "original") "无损原图" else "高清图"
-            if (isBatch) {
-                val previewLines = currentShares.take(3).map { pickUrl(it) }
-                val suffix = if (currentShares.size > 3) "\n… 等共 ${currentShares.size} 条外链（点此复制全部）" else ""
-                urlPreviewTv.text = previewLines.joinToString("\n") + suffix
-                val exp = formatShareExpiry(currentShares.first().expiresAt)
-                metaTv.text = "$routeLabel · $variantLabel · 共 ${currentShares.size} 条 · $exp"
-            } else {
-                val s = currentShares.first()
-                urlPreviewTv.text = pickUrl(s)
-                val exp = formatShareExpiry(s.expiresAt)
-                val privTag = if (s.isPrivate) " · 🔒 私密已授权" else ""
-                metaTv.text = "$routeLabel · $variantLabel · 已访问 ${s.hitCount} 次 · $exp$privTag"
-            }
-        }
-
-        urlPreviewTv.setOnClickListener {
-            UiKit.hapticTick(urlPreviewTv)
-            if (currentShares.isNotEmpty()) {
-                copyTextToClipboard(if (isBatch) "全部直链（${currentShares.size}条）" else "图片直链", buildFormattedOutput("url"))
-            }
-        }
-
-        fun fetchOrUpdateShares() {
-            val mySeq = ++requestSeq
-            urlPreviewTv.text = "正在生成图床外链..."
-            metaTv.text = "同步服务器配置中..."
-            val pairs = items.map { it.libraryId to it.id }
-            ioPool.execute {
-                try {
-                    val resp = ApiClient.createPublicShares(
-                        serverUrl = serverUrl,
-                        token = token,
-                        items = pairs,
-                        variant = selectedVariant,
-                        expiresDays = selectedExpireDays,
-                        confirmPrivate = confirmPrivate,
-                    )
-                    mainHandler.post {
-                        if (mySeq != requestSeq) return@post
-                        if (!resp.ok || resp.shares.isEmpty()) {
-                            urlPreviewTv.text = "⚠️ ${resp.error.ifBlank { "生成外链失败" }}"
-                            metaTv.text = "请检查网络或账号权限后重试"
-                            return@post
-                        }
-                        currentShares = resp.shares
-                        if (!resp.globalCdnConfigured) {
-                            subBadgeTv.text = "⚡ 当前使用源站外链（服务端尚未绑定独立 HTTPS 图床域名）"
-                        }
-                        refreshPreviewUi()
-                    }
-                } catch (e: Exception) {
-                    mainHandler.post {
-                        if (mySeq != requestSeq) return@post
-                        urlPreviewTv.text = "⚠️ 生成失败：${e.message}"
-                        metaTv.text = "请检查网络连接"
-                    }
-                }
-            }
-        }
-
-        // Control 1: Variant
-        addFieldLabel("画质版本")
-        val variantSeg = UiKit.createSegmentedControl(
-            ctx = activity,
-            options = listOf("高清图（秒开省流）", "无损原图"),
-            initialSelected = 0,
-        ) { idx ->
-            selectedVariant = if (idx == 1) "original" else "preview"
-            fetchOrUpdateShares()
-        }
-        card.addView(variantSeg, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(9) })
-
-        // Control 2: Expiry
-        addFieldLabel("链接有效期")
-        val expirySeg = UiKit.createSegmentedControl(
-            ctx = activity,
-            options = listOf("永久", "30 天", "7 天"),
-            initialSelected = 0,
-        ) { idx ->
-            selectedExpireDays = when (idx) {
-                1 -> 30
-                2 -> 7
-                else -> 0
-            }
-            fetchOrUpdateShares()
-        }
-        card.addView(expirySeg, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(9) })
-
-        // Control 3: Route (Global HTTPS CDN vs Mainland Fast Direct)
-        addFieldLabel("访问线路")
-        val routeSeg = UiKit.createSegmentedControl(
-            ctx = activity,
-            options = listOf("🌐 全球 HTTPS", "⚡ 广州直连"),
-            initialSelected = 0,
-        ) { idx ->
-            useCnRoute = idx == 1
-            refreshPreviewUi()
-        }
-        card.addView(routeSeg, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { bottomMargin = dp(10) })
-
-        // Live Preview Card
         card.addView(urlPreviewTv, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         card.addView(metaTv)
 
+        // External Primary Upload / Retry Row
+        val externalBtnRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+        }
+        var onUploadBtnClick: () -> Unit = {}
+        var onRetryBtnClick: () -> Unit = {}
+        val uploadActionBtn = UiKit.createButton(activity, "🚀 开始上传", "#0A84FF", "#0070E0", "#5AC8FA", "#FFFFFF", 12) {
+            onUploadBtnClick()
+        }
+        val retryBtn = UiKit.createButton(activity, "🔄 重试失败", "#D97706", "#B45309", "#F59E0B", "#FFFFFF", 12) {
+            onRetryBtnClick()
+        }.apply { visibility = View.GONE }
+        val uploadBtnLp = LinearLayout.LayoutParams(0, dp(42), 1f)
+        val retryBtnLp = LinearLayout.LayoutParams(0, dp(42), 1f)
+        externalBtnRow.addView(uploadActionBtn, uploadBtnLp)
+        externalBtnRow.addView(retryBtn, retryBtnLp)
+        card.addView(externalBtnRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
         // 2x2 One-Tap Copy Grid
+        val copyGridBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val copyRow1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val copyRow2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+
+        fun isSelfMode(): Boolean = selectedProfile.type == ImageHostProviderType.SELF_HOSTED
+        fun activeSelfServerUrl(): String = selectedProfile.endpoint.trim().trimEnd('/').ifBlank { serverUrl }
+        fun activeSelfToken(): String = selectedProfile.token.trim().ifBlank { token }
+        fun pickSelfUrl(s: PublicShareInfo): String = if (useCnRoute && s.cnUrl.isNotBlank()) s.cnUrl else s.url
+
+        fun buildFormattedOutput(mode: String): String {
+            return if (isSelfMode()) {
+                val entries = currentShares.map { s -> pickSelfUrl(s) to s.title.ifBlank { s.itemId } }
+                formatShareLines(entries, mode)
+            } else {
+                if (externalRecords.isEmpty()) "" else externalRecords.joinToString("\n") { formatExternalRecordOutput(it, mode) }
+            }
+        }
+
+        fun currentLinkCount(): Int = if (isSelfMode()) currentShares.size else externalRecords.size
+
+        urlPreviewTv.setOnClickListener {
+            UiKit.hapticTick(urlPreviewTv)
+            val cnt = currentLinkCount()
+            if (cnt > 0) {
+                copyTextToClipboard(if (cnt > 1) "全部直链（${cnt}条）" else "图片直链", buildFormattedOutput("url"))
+            }
+        }
+
         val btnDirect = UiKit.createButton(activity, "📋 复制直链", "#0A84FF", "#0070E0", "#5AC8FA", "#FFFFFF", 12) {
-            copyTextToClipboard(if (isBatch) "全部直链" else "图片直链", buildFormattedOutput("url"))
+            val cnt = currentLinkCount()
+            copyTextToClipboard(if (cnt > 1) "全部直链" else "图片直链", buildFormattedOutput("url"))
         }
         val btnMd = UiKit.createButton(activity, "📝 Markdown", "#4F46E5", "#4338CA", "#818CF8", "#FFFFFF", 12) {
             copyTextToClipboard("Markdown 外链", buildFormattedOutput("markdown"))
         }
         copyRow1.addView(btnDirect, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(8) })
         copyRow1.addView(btnMd, LinearLayout.LayoutParams(0, dp(42), 1f))
-        card.addView(copyRow1, LinearLayout.LayoutParams(
+        copyGridBox.addView(copyRow1, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) })
 
-        val copyRow2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
         val btnHtml = UiKit.createButton(activity, "🌐 HTML <img>", "#1E293B", "#334155", "#475569", "#E2E8F0", 12) {
             copyTextToClipboard("HTML 图片标签", buildFormattedOutput("html"))
         }
@@ -5085,59 +5369,557 @@ class GalleryTabController(
         }
         copyRow2.addView(btnHtml, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
         copyRow2.addView(btnBb, LinearLayout.LayoutParams(0, dp(40), 1f))
-        card.addView(copyRow2, LinearLayout.LayoutParams(
+        copyGridBox.addView(copyRow2, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(10) })
+        card.addView(copyGridBox)
 
-        // Bottom Row: Revoke (single) / Done
+        // Bottom Row: Revoke/Delete (single) + Done
         val bottomRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        if (!isBatch) {
-            val revokeBtn = UiKit.createButton(activity, "🗑️ 撤销外链", "#32161B", "#4B1D24", "#991B1B", "#FCA5A5", 12) {
-                val targetShare = currentShares.firstOrNull() ?: return@createButton
-                UiKit.showConfirmDialog(
-                    ctx = activity,
-                    title = "撤销此图床外链",
-                    message = "撤销后原站立即停止提供访问（已缓存的 CDN 节点也会很快失效），原图本身不会被删除。",
-                    confirmLabel = "确认撤销",
-                    cancelLabel = "取消",
-                    destructive = true,
-                ) {
-                    ioPool.execute {
-                        val (ok, err) = try {
-                            ApiClient.revokePublicShare(serverUrl, token, targetShare.code)
-                        } catch (e: Exception) {
-                            Pair(false, e.message ?: "网络异常")
-                        }
-                        mainHandler.post {
-                            if (ok) {
-                                Toast.makeText(activity, "✅ 外链已撤销失效", Toast.LENGTH_SHORT).show()
-                                dlgRef?.dismiss()
-                            } else {
-                                Toast.makeText(activity, err.ifBlank { "撤销失败" }, Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    }
-                }
-            }
-            bottomRow.addView(revokeBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
+        var onRevokeBtnClick: () -> Unit = {}
+        val revokeBtn = UiKit.createButton(activity, "🗑️ 撤销外链", "#32161B", "#4B1D24", "#991B1B", "#FCA5A5", 12) {
+            onRevokeBtnClick()
         }
         val doneBtn = UiKit.createButton(activity, "完成", "#232632", "#2F3342", "#35394A", "#F2F2F7", 12) {
             dlgRef?.dismiss()
         }
-        bottomRow.addView(doneBtn, LinearLayout.LayoutParams(0, dp(40), if (isBatch) 1f else 1.1f))
+        bottomRow.addView(revokeBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
+        bottomRow.addView(doneBtn, LinearLayout.LayoutParams(0, dp(40), 1.1f))
         card.addView(bottomRow)
 
-        dlgRef = UiKit.showDarkCardDialog(activity, card, widthRatio = 0.92f)
-        fetchOrUpdateShares()
+        fun refreshSelfPreviewUi() {
+            if (currentShares.isEmpty()) return
+            val routeLabel = if (useCnRoute) "⚡ 广州直连" else "🌐 全球 HTTPS"
+            val variantLabel = if (selectedVariant == "original") "无损原图" else "高清图"
+            if (isBatch) {
+                val previewLines = currentShares.take(3).map { pickSelfUrl(it) }
+                val suffix = if (currentShares.size > 3) "\n… 等共 ${currentShares.size} 条（点此复制全部）" else ""
+                urlPreviewTv.text = previewLines.joinToString("\n") + suffix
+                val exp = formatShareExpiry(currentShares.first().expiresAt)
+                metaTv.text = "$routeLabel · $variantLabel · 共 ${currentShares.size} 条 · $exp"
+            } else {
+                val s = currentShares.first()
+                urlPreviewTv.text = pickSelfUrl(s)
+                val exp = formatShareExpiry(s.expiresAt)
+                val privTag = if (s.isPrivate) " · 🔒私密" else ""
+                metaTv.text = "$routeLabel · $variantLabel · 访问 ${s.hitCount} 次 · $exp$privTag"
+            }
+        }
+
+        fun syncExternalUi() {
+            val uploadable = items.filter { !isVideoItem(it) }
+            val videoCount = items.size - uploadable.size
+            if (uploadable.isEmpty()) {
+                progressRow.visibility = View.GONE
+                urlPreviewTv.text = "当前图床仅支持图片"
+                metaTv.text = "所选均为视频，当前图床不支持"
+                uploadActionBtn.visibility = View.GONE
+                retryBtn.visibility = View.GONE
+                externalBtnRow.visibility = View.GONE
+                copyGridBox.visibility = View.GONE
+                revokeBtn.visibility = View.GONE
+                return
+            }
+
+            if (isUploadingExternal) {
+                progressRow.visibility = View.VISIBLE
+                externalBtnRow.visibility = View.GONE
+                copyGridBox.visibility = if (externalRecords.isNotEmpty()) View.VISIBLE else View.GONE
+                revokeBtn.visibility = View.GONE
+                if (externalRecords.isNotEmpty()) {
+                    val lines = externalRecords.take(3).map { it.url }
+                    val suffix = if (externalRecords.size > 3) "\n… 已完成 ${externalRecords.size} 条" else ""
+                    urlPreviewTv.text = lines.joinToString("\n") + suffix
+                }
+                return
+            }
+
+            progressRow.visibility = View.GONE
+            val variantLabel = if (selectedVariant == "original") "无损原图" else "高清图"
+            val expNote = if (selectedProfile.type == ImageHostProviderType.IMGBB) {
+                if (selectedExpireDays > 0) " · ${selectedExpireDays} 天" else " · 永久"
+            } else {
+                ""
+            }
+            val videoNote = if (videoCount > 0) " · 已过滤 $videoCount 个视频" else ""
+
+            if (externalRecords.isEmpty() && failedItems.isEmpty()) {
+                urlPreviewTv.text = "待上传至「${selectedProfile.name}」"
+                metaTv.text = "${selectedProfile.type.shortLabel} · $variantLabel$expNote · ${uploadable.size} 张$videoNote"
+                uploadActionBtn.text = if (uploadable.size > 1) "🚀 开始上传（${uploadable.size} 张）" else "🚀 开始上传"
+                uploadActionBtn.visibility = View.VISIBLE
+                retryBtn.visibility = View.GONE
+                copyGridBox.visibility = View.GONE
+                revokeBtn.visibility = View.GONE
+            } else {
+                if (externalRecords.isNotEmpty()) {
+                    val lines = externalRecords.take(3).map { it.url }
+                    val suffix = if (externalRecords.size > 3) "\n… 等共 ${externalRecords.size} 条（点此复制全部）" else ""
+                    urlPreviewTv.text = lines.joinToString("\n") + suffix
+                    val failNote = if (failedItems.isNotEmpty()) " · ${failedItems.size} 张失败" else ""
+                    val dirtyNote = if (externalParamsDirty) " · 参数已变更" else ""
+                    metaTv.text = "${selectedProfile.name} · 成功 ${externalRecords.size} 张$failNote$dirtyNote$videoNote"
+                    copyGridBox.visibility = View.VISIBLE
+                    revokeBtn.text = "🗑️ 删除外链"
+                    revokeBtn.visibility = if (!isBatch) View.VISIBLE else View.GONE
+                } else {
+                    val errPreview = failedItems.firstOrNull()?.second.orEmpty().ifBlank { "上传失败" }
+                    urlPreviewTv.text = "⚠️ $errPreview"
+                    metaTv.text = "${selectedProfile.name} · ${failedItems.size} 张上传失败$videoNote"
+                    copyGridBox.visibility = View.GONE
+                    revokeBtn.visibility = View.GONE
+                }
+
+                if (failedItems.isNotEmpty()) {
+                    retryBtn.text = "🔄 重试失败（${failedItems.size}）"
+                    retryBtn.visibility = View.VISIBLE
+                } else {
+                    retryBtn.visibility = View.GONE
+                }
+
+                if (externalParamsDirty) {
+                    uploadActionBtn.text = "🔄 重新上传"
+                    uploadActionBtn.visibility = View.VISIBLE
+                } else {
+                    uploadActionBtn.visibility = View.GONE
+                }
+            }
+
+            val bothBtns = uploadActionBtn.visibility == View.VISIBLE && retryBtn.visibility == View.VISIBLE
+            uploadBtnLp.rightMargin = if (bothBtns) dp(8) else 0
+            uploadActionBtn.layoutParams = uploadBtnLp
+            externalBtnRow.visibility = if (uploadActionBtn.visibility == View.VISIBLE || retryBtn.visibility == View.VISIBLE) {
+                View.VISIBLE
+            } else {
+                View.GONE
+            }
+        }
+
+        fun fetchSelfHostedShares() {
+            val mySeq = reqSeq.incrementAndGet()
+            val targetUrl = activeSelfServerUrl()
+            val targetTok = activeSelfToken()
+            if (targetUrl.isBlank() || targetTok.isBlank()) {
+                urlPreviewTv.text = "⚠️ 请先配置服务器地址与口令"
+                metaTv.text = "当前图床配置不完整"
+                return
+            }
+            urlPreviewTv.text = "正在生成图床外链..."
+            metaTv.text = "同步服务器配置中..."
+            val pairs = items.map { it.libraryId to it.id }
+            ioPool.execute {
+                try {
+                    val resp = ApiClient.createPublicShares(
+                        serverUrl = targetUrl,
+                        token = targetTok,
+                        items = pairs,
+                        variant = selectedVariant,
+                        expiresDays = selectedExpireDays,
+                        confirmPrivate = confirmPrivate,
+                    )
+                    mainHandler.post {
+                        if (!dialogAlive.get() || mySeq != reqSeq.get() || !isSelfMode() || activity.isFinishing || activity.isDestroyed) {
+                            return@post
+                        }
+                        if (!resp.ok || resp.shares.isEmpty()) {
+                            urlPreviewTv.text = "⚠️ ${resp.error.ifBlank { "生成外链失败" }}"
+                            metaTv.text = "请检查网络或配置后重试"
+                            return@post
+                        }
+                        currentShares = resp.shares
+                        if (!resp.globalCdnConfigured) {
+                            subBadgeTv.text = "⚡ 当前使用源站外链（未绑定独立 HTTPS 域名）"
+                        } else {
+                            subBadgeTv.text = "🌐 全球 HTTPS CDN · 附广州直连备用"
+                        }
+                        refreshSelfPreviewUi()
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post {
+                        if (!dialogAlive.get() || mySeq != reqSeq.get() || !isSelfMode() || activity.isFinishing || activity.isDestroyed) {
+                            return@post
+                        }
+                        urlPreviewTv.text = "⚠️ 生成失败：${e.message}"
+                        metaTv.text = "请检查网络连接"
+                    }
+                }
+            }
+        }
+
+        fun startExternalUpload(targets: List<PictureItem>, appendMode: Boolean) {
+            if (targets.isEmpty() || isSelfMode()) return
+            val proceed = {
+                val mySeq = reqSeq.incrementAndGet()
+                val profileSnapshot = selectedProfile
+                val variantSnapshot = selectedVariant
+                val expireDaysSnapshot = if (profileSnapshot.type == ImageHostProviderType.IMGBB) selectedExpireDays else 0
+
+                if (!appendMode) {
+                    externalRecords.clear()
+                }
+                failedItems.clear()
+                externalParamsDirty = false
+                isUploadingExternal = true
+                progressTv.text = "准备上传 1/${targets.size}..."
+                urlPreviewTv.text = "正在拉取图片并上传至 ${profileSnapshot.name}..."
+                metaTv.text = "请保持弹窗开启"
+                syncExternalUi()
+
+                ioPool.execute {
+                    val total = targets.size
+                    for ((idx, item) in targets.withIndex()) {
+                        if (!dialogAlive.get() || mySeq != reqSeq.get() || Thread.currentThread().isInterrupted) break
+                        mainHandler.post {
+                            if (dialogAlive.get() && mySeq == reqSeq.get() && !activity.isFinishing && !activity.isDestroyed) {
+                                progressTv.text = "上传中 ${idx + 1}/$total..."
+                            }
+                        }
+
+                        var tempFile: File? = null
+                        try {
+                            val (relUrl, uploadFileName, mimeType) = resolveExternalUploadMeta(item, variantSnapshot)
+                            if (relUrl.isBlank()) {
+                                mainHandler.post {
+                                    if (dialogAlive.get() && mySeq == reqSeq.get()) {
+                                        failedItems.add(item to "图片地址为空")
+                                    }
+                                }
+                                continue
+                            }
+                            val safeExt = uploadFileName.substringAfterLast('.', "jpg")
+                            val relCachePath = "imghost_tmp/${item.id}_${variantSnapshot}.$safeExt"
+                            tempFile = ApiClient.ensureDiskFile(activity, serverUrl, token, relUrl, relCachePath)
+
+                            if (!dialogAlive.get() || mySeq != reqSeq.get() || Thread.currentThread().isInterrupted) break
+
+                            if (tempFile == null) {
+                                mainHandler.post {
+                                    if (dialogAlive.get() && mySeq == reqSeq.get()) {
+                                        failedItems.add(item to "拉取图片失败")
+                                    }
+                                }
+                                continue
+                            }
+
+                            val res = ImageHostClient.uploadFile(
+                                profile = profileSnapshot,
+                                file = tempFile,
+                                fileName = uploadFileName,
+                                mimeType = mimeType,
+                                title = item.displayTitle(),
+                                libraryId = item.libraryId,
+                                itemId = item.id,
+                                isPrivate = item.isPrivate,
+                                expiresDays = expireDaysSnapshot,
+                            )
+
+                            if (res.ok && res.url.isNotBlank()) {
+                                val fallbackLinks by lazy { ImageHostStorage.formatShareLinks(res.url, item.displayTitle()) }
+                                val rawRec = res.record ?: ExternalImageShareRecord(
+                                    id = "ext_${System.currentTimeMillis()}_${item.id.take(8)}",
+                                    profileId = profileSnapshot.id,
+                                    profileName = profileSnapshot.name,
+                                    providerType = profileSnapshot.type.id,
+                                    libraryId = item.libraryId,
+                                    itemId = item.id,
+                                    title = item.displayTitle(),
+                                    url = res.url,
+                                    markdown = res.markdown.ifBlank { fallbackLinks.first },
+                                    html = res.html.ifBlank { fallbackLinks.second },
+                                    bbcode = res.bbcode.ifBlank { fallbackLinks.third },
+                                    deleteUrl = res.deleteUrl,
+                                    deleteToken = res.deleteToken,
+                                    thumbUrl = item.thumbUrl,
+                                    isPrivate = item.isPrivate,
+                                    createdAt = System.currentTimeMillis(),
+                                )
+                                val record = if (item.thumbUrl.isNotBlank()) {
+                                    rawRec.copy(thumbUrl = item.thumbUrl)
+                                } else {
+                                    rawRec
+                                }
+                                ImageHostStorage.addExternalShare(activity, record)
+                                if (!dialogAlive.get() || mySeq != reqSeq.get() || Thread.currentThread().isInterrupted) break
+                                mainHandler.post {
+                                    if (dialogAlive.get() && mySeq == reqSeq.get()) {
+                                        externalRecords.removeAll { it.itemId == item.id && it.profileId == record.profileId }
+                                        externalRecords.add(record)
+                                        syncExternalUi()
+                                    }
+                                }
+                            } else {
+                                if (!dialogAlive.get() || mySeq != reqSeq.get() || Thread.currentThread().isInterrupted) break
+                                val errMsg = res.error.ifBlank { "上传失败" }
+                                mainHandler.post {
+                                    if (dialogAlive.get() && mySeq == reqSeq.get()) {
+                                        failedItems.add(item to errMsg)
+                                    }
+                                }
+                            }
+                        } catch (e: Exception) {
+                            mainHandler.post {
+                                if (dialogAlive.get() && mySeq == reqSeq.get()) {
+                                    failedItems.add(item to (e.message ?: "网络异常"))
+                                }
+                            }
+                        } finally {
+                            if (tempFile != null && tempFile.parentFile?.name == "imghost_tmp") {
+                                try {
+                                    tempFile.delete()
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    }
+
+                    mainHandler.post {
+                        if (!dialogAlive.get() || mySeq != reqSeq.get() || activity.isFinishing || activity.isDestroyed) return@post
+                        isUploadingExternal = false
+                        syncExternalUi()
+                    }
+                }
+            }
+
+            if (hasPrivate && !externalPrivateConfirmed) {
+                UiKit.showConfirmDialog(
+                    ctx = activity,
+                    title = "上传私密图片",
+                    message = "外链将上传至外部图床（${selectedProfile.name}），删图后不会自动撤回。确认继续？",
+                    confirmLabel = "确认上传",
+                    cancelLabel = "取消",
+                    destructive = true,
+                ) {
+                    externalPrivateConfirmed = true
+                    proceed()
+                }
+            } else {
+                proceed()
+            }
+        }
+
+        fun applyChannelState() {
+            reqSeq.incrementAndGet()
+            isUploadingExternal = false
+            externalParamsDirty = false
+            currentShares = emptyList()
+            externalRecords.clear()
+            failedItems.clear()
+            progressRow.visibility = View.GONE
+
+            val self = isSelfMode()
+            expirySection.visibility = if (self || selectedProfile.type == ImageHostProviderType.IMGBB) View.VISIBLE else View.GONE
+            routeSection.visibility = if (self) View.VISIBLE else View.GONE
+
+            if (self) {
+                subBadgeTv.text = if (selectedProfile.endpoint.isNotBlank()) {
+                    "🌐 自建图床 · ${selectedProfile.subtitle()}"
+                } else {
+                    "🌐 全球 HTTPS CDN · 附广州直连备用"
+                }
+                externalBtnRow.visibility = View.GONE
+                copyGridBox.visibility = View.VISIBLE
+                revokeBtn.text = "🗑️ 撤销外链"
+                revokeBtn.visibility = if (!isBatch) View.VISIBLE else View.GONE
+                fetchSelfHostedShares()
+            } else {
+                subBadgeTv.text = "${selectedProfile.type.shortLabel} · ${selectedProfile.subtitle()}"
+                syncExternalUi()
+            }
+        }
+
+        fun rebuildChannelChips() {
+            channelChipsRow.removeAllViews()
+            profiles.forEachIndexed { idx, prof ->
+                val active = prof.id == selectedProfile.id
+                val chip = TextView(activity).apply {
+                    text = prof.name
+                    textSize = 12f
+                    setTextColor(if (active) Color.WHITE else Color.parseColor("#CBD5E1"))
+                    setTypeface(typeface, if (active) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    maxWidth = dp(156)
+                    setPadding(dp(11), dp(6), dp(11), dp(6))
+                    background = UiKit.clickableBg(
+                        activity,
+                        if (active) Color.parseColor("#4F46E5") else UiKit.Colors.SURFACE_INSET,
+                        Color.parseColor("#4338CA"),
+                        if (active) Color.parseColor("#818CF8") else UiKit.Colors.SEPARATOR,
+                        11
+                    )
+                    UiKit.attachSpringPress(this, 0.94f)
+                    setOnClickListener {
+                        UiKit.hapticTick(this)
+                        if (selectedProfile.id != prof.id) {
+                            selectedProfile = prof
+                            ImageHostStorage.setActiveProfileId(activity, prof.id)
+                            rebuildChannelChips()
+                            applyChannelState()
+                        }
+                    }
+                }
+                channelChipsRow.addView(chip, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (idx < profiles.lastIndex) rightMargin = dp(6)
+                })
+                if (active) {
+                    channelScroll.post {
+                        channelScroll.smoothScrollTo((chip.left - dp(24)).coerceAtLeast(0), 0)
+                    }
+                }
+            }
+        }
+
+        addHostChip.setOnClickListener {
+            UiKit.hapticTick(it)
+            val main = activity as? MainActivity
+            if (main == null) {
+                Toast.makeText(activity, "请前往设置页添加图床", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            main.openImageHostEditorFromExternal {
+                if (!dialogAlive.get() || activity.isFinishing || activity.isDestroyed) return@openImageHostEditorFromExternal
+                profiles = ImageHostStorage.getProfiles(activity)
+                if (profiles.isEmpty()) {
+                    dlgRef?.dismiss()
+                    return@openImageHostEditorFromExternal
+                }
+                selectedProfile = ImageHostStorage.getActiveProfile(activity) ?: profiles.first()
+                rebuildChannelChips()
+                applyChannelState()
+            }
+        }
+
+        onVariantSelected = { idx ->
+            val next = if (idx == 1) "original" else "preview"
+            if (selectedVariant != next) {
+                selectedVariant = next
+                if (isSelfMode()) {
+                    fetchSelfHostedShares()
+                } else {
+                    if (isUploadingExternal) {
+                        reqSeq.incrementAndGet()
+                        isUploadingExternal = false
+                    }
+                    if (externalRecords.isNotEmpty() || failedItems.isNotEmpty()) {
+                        externalParamsDirty = true
+                    }
+                    syncExternalUi()
+                }
+            }
+        }
+
+        onExpirySelected = { idx ->
+            val next = when (idx) {
+                1 -> 30
+                2 -> 7
+                else -> 0
+            }
+            if (selectedExpireDays != next) {
+                selectedExpireDays = next
+                if (isSelfMode()) {
+                    fetchSelfHostedShares()
+                } else {
+                    if (isUploadingExternal) {
+                        reqSeq.incrementAndGet()
+                        isUploadingExternal = false
+                    }
+                    if (externalRecords.isNotEmpty() || failedItems.isNotEmpty()) {
+                        externalParamsDirty = true
+                    }
+                    syncExternalUi()
+                }
+            }
+        }
+
+        onRouteSelected = { idx ->
+            val next = idx == 1
+            if (useCnRoute != next) {
+                useCnRoute = next
+                refreshSelfPreviewUi()
+            }
+        }
+
+        onUploadBtnClick = {
+            val uploadable = items.filter { !isVideoItem(it) }
+            startExternalUpload(uploadable, appendMode = false)
+        }
+        onRetryBtnClick = {
+            val targets = failedItems.map { it.first }
+            startExternalUpload(targets, appendMode = true)
+        }
+        onRevokeBtnClick = {
+            if (isSelfMode()) {
+                val targetShare = currentShares.firstOrNull()
+                if (targetShare != null) {
+                    val targetUrl = activeSelfServerUrl()
+                    val targetTok = activeSelfToken()
+                    UiKit.showConfirmDialog(
+                        ctx = activity,
+                        title = "撤销此图床外链",
+                        message = "撤销后原站立即停止访问，原图不会被删除。",
+                        confirmLabel = "确认撤销",
+                        cancelLabel = "取消",
+                        destructive = true,
+                    ) {
+                        ioPool.execute {
+                            val (ok, err) = try {
+                                ApiClient.revokePublicShare(targetUrl, targetTok, targetShare.code)
+                            } catch (e: Exception) {
+                                Pair(false, e.message ?: "网络异常")
+                            }
+                            mainHandler.post {
+                                if (!dialogAlive.get() || activity.isFinishing || activity.isDestroyed) return@post
+                                if (ok) {
+                                    Toast.makeText(activity, "✅ 外链已撤销失效", Toast.LENGTH_SHORT).show()
+                                    dlgRef?.dismiss()
+                                } else {
+                                    Toast.makeText(activity, err.ifBlank { "撤销失败" }, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                val targetRec = externalRecords.firstOrNull()
+                if (targetRec != null) {
+                    confirmAndDeleteExternalRecord(targetRec, { dialogAlive.get() }) {
+                        externalRecords.removeAll { it.id == targetRec.id }
+                        externalParamsDirty = false
+                        syncExternalUi()
+                    }
+                }
+            }
+        }
+
+        rebuildChannelChips()
+        dlgRef = UiKit.showDarkCardDialog(activity, scroll, widthRatio = 0.92f)
+        dlgRef?.setOnDismissListener {
+            dialogAlive.set(false)
+            reqSeq.incrementAndGet()
+            isUploadingExternal = false
+        }
+        applyChannelState()
     }
 
     fun openPublicSharesManager() {
-        val serverUrl = Prefs.getServerUrl(activity)
-        val token = Prefs.getApiToken(activity)
-        if (serverUrl.isBlank() || token.isBlank()) {
-            Toast.makeText(activity, "请先配置并登录图库服务器", Toast.LENGTH_SHORT).show()
-            return
-        }
+        val globalServerUrl = Prefs.getServerUrl(activity)
+        val globalToken = Prefs.getApiToken(activity)
+        val profiles = ImageHostStorage.getProfiles(activity)
+        val activeProfile = ImageHostStorage.getActiveProfile(activity)
+        val selfProfile = activeProfile?.takeIf { it.type == ImageHostProviderType.SELF_HOSTED }
+            ?: profiles.firstOrNull { it.type == ImageHostProviderType.SELF_HOSTED }
+        val selfServerUrl = selfProfile?.endpoint?.trim()?.trimEnd('/')?.ifBlank { globalServerUrl } ?: globalServerUrl
+        val selfToken = selfProfile?.token?.trim()?.ifBlank { globalToken } ?: globalToken
+        val initialExtShares = ImageHostStorage.getExternalShares(activity)
+
+        var activeTab = if (
+            (activeProfile != null && activeProfile.type != ImageHostProviderType.SELF_HOSTED) ||
+            (initialExtShares.isNotEmpty() && (selfServerUrl.isBlank() || selfToken.isBlank()))
+        ) 1 else 0
+        val tabReqSeq = AtomicInteger(0)
+        val dialogAlive = AtomicBoolean(true)
 
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -5149,7 +5931,7 @@ class GalleryTabController(
         val hdr = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(4))
+            setPadding(0, 0, 0, dp(8))
         }
         val titleTv = TextView(activity).apply {
             text = "🔗 图床外链管理"
@@ -5173,16 +5955,28 @@ class GalleryTabController(
         hdr.addView(closeX, LinearLayout.LayoutParams(dp(30), dp(30)))
         card.addView(hdr)
 
+        var onTabSelected: (Int) -> Unit = {}
+        val tabSeg = UiKit.createSegmentedControl(
+            ctx = activity,
+            options = listOf("服务器外链", "外部图床"),
+            initialSelected = activeTab,
+        ) { idx ->
+            onTabSelected(idx)
+        }
+        card.addView(tabSeg, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
         val subTv = TextView(activity).apply {
-            text = "正在加载已生成的图床外链..."
+            text = "正在加载..."
             textSize = 12f
             setTextColor(UiKit.Colors.TEXT_SECONDARY)
-            setPadding(dp(2), 0, dp(2), dp(10))
+            setPadding(dp(2), 0, dp(2), dp(8))
         }
         card.addView(subTv)
 
         val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
-        val maxScrollH = (activity.resources.displayMetrics.heightPixels * 0.56f).toInt().coerceAtLeast(dp(260))
+        val maxScrollH = (activity.resources.displayMetrics.heightPixels * 0.54f).toInt().coerceAtLeast(dp(250))
         val scroll = ScrollView(activity).apply {
             addView(listBox, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
@@ -5195,41 +5989,51 @@ class GalleryTabController(
         }
         card.addView(doneBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
 
-        fun makeMiniChip(label: String, bgHex: String, textHex: String, onClick: () -> Unit): TextView {
-            return TextView(activity).apply {
-                text = label
-                textSize = 11.5f
-                setTextColor(Color.parseColor(textHex))
-                setTypeface(typeface, android.graphics.Typeface.BOLD)
-                gravity = Gravity.CENTER
-                setPadding(dp(9), dp(6), dp(9), dp(6))
-                background = UiKit.clickableBg(activity, Color.parseColor(bgHex), UiKit.Colors.SURFACE_CARD_PRESSED, UiKit.Colors.SEPARATOR, 9)
-                UiKit.attachSpringPress(this, 0.94f)
-                setOnClickListener {
-                    UiKit.hapticTick(this)
-                    onClick()
+        fun bindRoundedThumb(iv: ImageView, itemId: String, thumbUrl: String, tagKey: String, srvUrl: String, srvTok: String) {
+            iv.scaleType = ImageView.ScaleType.CENTER_CROP
+            iv.setBackgroundColor(UiKit.Colors.SURFACE_INSET)
+            iv.outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                }
+            }
+            iv.clipToOutline = true
+            iv.tag = tagKey
+
+            if (itemId.isNotBlank()) {
+                ApiClient.getCachedBitmap("t_$itemId")?.let {
+                    iv.setImageBitmap(it)
+                    return
+                }
+            }
+            if (thumbUrl.isNotBlank() && srvUrl.isNotBlank() && srvTok.isNotBlank() && thumbUrl.startsWith("/")) {
+                val cacheKey = "t_${itemId.ifBlank { tagKey }}"
+                thumbPool.execute {
+                    val bmp = ApiClient.loadBitmap(activity, srvUrl, srvTok, thumbUrl, cacheKey, "thumbs")
+                    if (bmp != null) {
+                        mainHandler.post {
+                            if (dialogAlive.get() && iv.tag == tagKey && !activity.isFinishing && !activity.isDestroyed) {
+                                iv.setImageBitmap(bmp)
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        var reloadFn: () -> Unit = {}
+        var reloadServerFn: () -> Unit = {}
 
-        fun renderShares(shares: List<PublicShareInfo>) {
+        fun renderServerShares(shares: List<PublicShareInfo>) {
             listBox.removeAllViews()
             titleTv.text = "🔗 图床外链管理（${shares.size}）"
-            subTv.text = if (shares.isEmpty()) {
-                "所有未分享图片默认完全私密，外链随时可一键撤销"
-            } else {
-                "点击即可复制全球 HTTPS、Markdown 或广州直连，随时一键撤销"
-            }
+            subTv.text = if (shares.isEmpty()) "暂无生效中的服务器外链" else "点击即可复制直链或一键撤销"
             if (shares.isEmpty()) {
                 listBox.addView(TextView(activity).apply {
-                    text = "✨ 暂无生效中的图床外链\n\n在大图预览底部点击「🔗 图床外链」\n即可一键生成大陆 + 海外流畅访问的外链"
+                    text = "✨ 暂无服务器外链"
                     textSize = 13.5f
                     setTextColor(UiKit.Colors.TEXT_SECONDARY)
                     gravity = Gravity.CENTER
-                    setLineSpacing(dp(4).toFloat(), 1.0f)
-                    setPadding(dp(12), dp(48), dp(12), dp(48))
+                    setPadding(dp(12), dp(52), dp(12), dp(52))
                 })
                 return
             }
@@ -5244,28 +6048,8 @@ class GalleryTabController(
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
-                val iv = ImageView(activity).apply {
-                    scaleType = ImageView.ScaleType.CENTER_CROP
-                    setBackgroundColor(UiKit.Colors.SURFACE_INSET)
-                    outlineProvider = object : ViewOutlineProvider() {
-                        override fun getOutline(view: View, outline: Outline) {
-                            outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
-                        }
-                    }
-                    clipToOutline = true
-                    tag = s.code
-                }
-                ApiClient.getCachedBitmap("t_${s.itemId}")?.let { iv.setImageBitmap(it) }
-                if (ApiClient.getCachedBitmap("t_${s.itemId}") == null && s.thumbUrl.isNotBlank()) {
-                    thumbPool.execute {
-                        val bmp = ApiClient.loadBitmap(activity, serverUrl, token, s.thumbUrl, "t_${s.itemId}", "thumbs")
-                        if (bmp != null) {
-                            mainHandler.post {
-                                if (iv.tag == s.code) iv.setImageBitmap(bmp)
-                            }
-                        }
-                    }
-                }
+                val iv = ImageView(activity)
+                bindRoundedThumb(iv, s.itemId, s.thumbUrl, s.code, selfServerUrl, selfToken)
                 topRow.addView(iv, LinearLayout.LayoutParams(dp(50), dp(50)).apply { rightMargin = dp(10) })
 
                 val infoCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
@@ -5301,34 +6085,35 @@ class GalleryTabController(
                 ).apply { bottomMargin = dp(8) })
 
                 val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-                val cUrl = makeMiniChip("📋 全球直链", "#142640", "#93C5FD") {
+                val cUrl = makeShareActionChip("📋 全球直链", "#142640", "#93C5FD") {
                     copyTextToClipboard("全球 HTTPS 直链", s.url)
                 }
-                val cMd = makeMiniChip("📝 MD", "#201D40", "#C7D2FE") {
+                val cMd = makeShareActionChip("📝 MD", "#201D40", "#C7D2FE") {
                     copyTextToClipboard("Markdown 外链", s.markdown)
                 }
-                val cCn = makeMiniChip("⚡ 广州", "#132A24", "#6EE7B7") {
+                val cCn = makeShareActionChip("⚡ 广州", "#132A24", "#6EE7B7") {
                     copyTextToClipboard("广州直连链接", s.cnUrl.ifBlank { s.url })
                 }
-                val cRev = makeMiniChip("🗑️ 撤销", "#32161B", "#FCA5A5") {
+                val cRev = makeShareActionChip("🗑️ 撤销", "#32161B", "#FCA5A5") {
                     UiKit.showConfirmDialog(
                         ctx = activity,
                         title = "撤销此图床外链",
-                        message = "撤销后外链将立即停止访问（原图保留在图库中不受影响）。",
+                        message = "撤销后外链将立即停止访问，原图不受影响。",
                         confirmLabel = "确认撤销",
                         cancelLabel = "取消",
                         destructive = true,
                     ) {
                         ioPool.execute {
                             val (ok, err) = try {
-                                ApiClient.revokePublicShare(serverUrl, token, s.code)
+                                ApiClient.revokePublicShare(selfServerUrl, selfToken, s.code)
                             } catch (e: Exception) {
                                 Pair(false, e.message ?: "网络异常")
                             }
                             mainHandler.post {
+                                if (!dialogAlive.get() || activity.isFinishing || activity.isDestroyed) return@post
                                 if (ok) {
                                     Toast.makeText(activity, "✅ 已撤销外链", Toast.LENGTH_SHORT).show()
-                                    reloadFn()
+                                    if (activeTab == 0) reloadServerFn()
                                 } else {
                                     Toast.makeText(activity, err.ifBlank { "撤销失败" }, Toast.LENGTH_LONG).show()
                                 }
@@ -5348,25 +6133,173 @@ class GalleryTabController(
             }
         }
 
-        reloadFn = {
-            ioPool.execute {
-                try {
-                    val res = ApiClient.listPublicShares(serverUrl, token)
-                    mainHandler.post { renderShares(res.shares) }
-                } catch (e: Exception) {
-                    mainHandler.post {
-                        subTv.text = "加载失败：${e.message}"
+        fun renderExternalShares() {
+            val shares = ImageHostStorage.getExternalShares(activity)
+            listBox.removeAllViews()
+            titleTv.text = "🔗 图床外链管理（${shares.size}）"
+            subTv.text = if (shares.isEmpty()) "暂无外部图床上传记录" else "共 ${shares.size} 条外部图床记录"
+            if (shares.isEmpty()) {
+                listBox.addView(TextView(activity).apply {
+                    text = "✨ 暂无外部图床外链"
+                    textSize = 13.5f
+                    setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(52), dp(12), dp(52))
+                })
+                return
+            }
+
+            for (rec in shares) {
+                val itemCard = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_CARD, UiKit.Colors.SEPARATOR, 14)
+                    setPadding(dp(11), dp(10), dp(11), dp(10))
+                }
+                val topRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val iv = ImageView(activity)
+                bindRoundedThumb(iv, rec.itemId, rec.thumbUrl, rec.id, globalServerUrl, globalToken)
+                topRow.addView(iv, LinearLayout.LayoutParams(dp(50), dp(50)).apply { rightMargin = dp(10) })
+
+                val infoCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                val nameRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                nameRow.addView(TextView(activity).apply {
+                    text = rec.title.ifBlank { rec.itemId }.ifBlank { rec.url }
+                    textSize = 13.5f
+                    setTextColor(UiKit.Colors.TEXT_PRIMARY)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(6) })
+
+                val channelLabel = rec.profileName.ifBlank { ImageHostProviderType.fromId(rec.providerType).shortLabel }
+                nameRow.addView(TextView(activity).apply {
+                    text = channelLabel
+                    textSize = 10f
+                    setTextColor(Color.parseColor("#C7D2FE"))
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    maxWidth = dp(110)
+                    setPadding(dp(7), dp(2), dp(7), dp(2))
+                    background = UiKit.roundedBg(activity, Color.parseColor("#1E1B3A"), Color.parseColor("#4F46E5"), 7)
+                })
+                infoCol.addView(nameRow)
+
+                val privTag = if (rec.isPrivate) " · 🔒私密" else ""
+                infoCol.addView(TextView(activity).apply {
+                    text = "${formatShareCreatedAt(rec.createdAt)}$privTag"
+                    textSize = 11.5f
+                    setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                    setPadding(0, dp(2), 0, dp(2))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                infoCol.addView(TextView(activity).apply {
+                    text = rec.url
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                })
+                topRow.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                itemCard.addView(topRow, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) })
+
+                val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                val cUrl = makeShareActionChip("📋 直链", "#142640", "#93C5FD") {
+                    copyTextToClipboard("图片直链", rec.url)
+                }
+                val cMd = makeShareActionChip("📝 MD", "#201D40", "#C7D2FE") {
+                    copyTextToClipboard("Markdown 外链", formatExternalRecordOutput(rec, "markdown"))
+                }
+                val cHtml = makeShareActionChip("🌐 HTML", "#1E293B", "#CBD5E1") {
+                    copyTextToClipboard("HTML 图片标签", formatExternalRecordOutput(rec, "html"))
+                }
+                val cDel = makeShareActionChip("🗑️ 删除", "#32161B", "#FCA5A5") {
+                    confirmAndDeleteExternalRecord(rec, { dialogAlive.get() }) {
+                        if (activeTab == 1) renderExternalShares()
+                    }
+                }
+                actRow.addView(cUrl, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.05f).apply { rightMargin = dp(5) })
+                actRow.addView(cMd, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f).apply { rightMargin = dp(5) })
+                actRow.addView(cHtml, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.0f).apply { rightMargin = dp(5) })
+                actRow.addView(cDel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f))
+                itemCard.addView(actRow)
+
+                listBox.addView(itemCard, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) })
+            }
+        }
+
+        reloadServerFn = {
+            val mySeq = tabReqSeq.incrementAndGet()
+            if (selfServerUrl.isBlank() || selfToken.isBlank()) {
+                listBox.removeAllViews()
+                titleTv.text = "🔗 图床外链管理（0）"
+                subTv.text = "未登录图库服务器"
+                listBox.addView(TextView(activity).apply {
+                    text = "请先配置并登录图库服务器"
+                    textSize = 13.5f
+                    setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(52), dp(12), dp(52))
+                })
+            } else {
+                subTv.text = "正在加载服务器外链..."
+                ioPool.execute {
+                    try {
+                        val res = ApiClient.listPublicShares(selfServerUrl, selfToken)
+                        mainHandler.post {
+                            if (!dialogAlive.get() || mySeq != tabReqSeq.get() || activeTab != 0 || activity.isFinishing || activity.isDestroyed) {
+                                return@post
+                            }
+                            renderServerShares(res.shares)
+                        }
+                    } catch (e: Exception) {
+                        mainHandler.post {
+                            if (!dialogAlive.get() || mySeq != tabReqSeq.get() || activeTab != 0 || activity.isFinishing || activity.isDestroyed) {
+                                return@post
+                            }
+                            subTv.text = "加载失败：${e.message}"
+                        }
                     }
                 }
             }
         }
 
+        fun loadActiveTab() {
+            if (activeTab == 1) {
+                tabReqSeq.incrementAndGet()
+                renderExternalShares()
+            } else {
+                reloadServerFn()
+            }
+        }
+
+        onTabSelected = { idx ->
+            activeTab = idx
+            loadActiveTab()
+        }
+
         dlgRef = UiKit.showDarkCardDialog(activity, card, widthRatio = 0.92f)
-        reloadFn()
+        dlgRef?.setOnDismissListener {
+            dialogAlive.set(false)
+            tabReqSeq.incrementAndGet()
+        }
+        loadActiveTab()
     }
 
     fun destroy() {
         stopAllVisibleVideos()
+        cleanupImageHostTempDir()
         ioPool.shutdownNow()
         thumbPool.shutdownNow()
     }
