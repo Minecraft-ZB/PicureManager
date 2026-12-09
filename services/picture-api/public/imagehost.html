@@ -24,7 +24,13 @@
     --radius: 18px;
   }
   * { box-sizing: border-box; }
-  html, body {
+  html {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--bg);
+  }
+  body {
     margin: 0;
     padding: 0;
     min-height: 100%;
@@ -32,6 +38,7 @@
       radial-gradient(900px 420px at 15% -10%, rgba(99, 102, 241, 0.18), transparent 60%),
       radial-gradient(760px 380px at 90% 0%, rgba(10, 132, 255, 0.14), transparent 60%),
       var(--bg);
+    background-attachment: fixed;
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
@@ -230,6 +237,7 @@
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
+    max-width: 100%;
   }
   .user-chip {
     font-size: 12px;
@@ -238,6 +246,10 @@
     border: 1px solid var(--border);
     padding: 6px 11px;
     border-radius: 999px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   .user-chip strong { color: var(--text); font-weight: 600; }
 
@@ -296,6 +308,29 @@
     font-size: 11.5px;
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
+  .dz-mobile-only { display: none; }
+  .dz-actions {
+    margin-top: 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn-ghost-pill {
+    background: rgba(30, 41, 59, 0.72);
+    border: 1px solid var(--border);
+    color: #cbd5e1;
+    border-radius: 999px;
+    padding: 6px 12px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+  .btn-ghost-pill:hover {
+    background: rgba(51, 65, 85, 0.82);
+    border-color: var(--border-strong);
+    color: var(--text);
+  }
 
   .section-hdr {
     display: flex;
@@ -349,15 +384,18 @@
     justify-content: space-between;
     gap: 8px;
     margin-bottom: 5px;
+    min-width: 0;
   }
   .up-name {
+    flex: 1;
+    min-width: 0;
     font-size: 13.5px;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .up-meta { font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+  .up-meta { font-size: 11.5px; color: var(--muted); white-space: nowrap; flex-shrink: 0; }
   .prog-track {
     height: 6px;
     border-radius: 999px;
@@ -389,6 +427,12 @@
   .copy-row { display: flex; flex-wrap: wrap; gap: 6px; }
 
   /* History Grid */
+  .hist-tools {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
   .search-input {
     width: 220px;
     max-width: 100%;
@@ -398,10 +442,11 @@
   }
   .hist-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr));
     gap: 12px;
   }
   .hist-card {
+    min-width: 0;
     background: var(--card-2);
     border: 1px solid var(--border);
     border-radius: 15px;
@@ -436,6 +481,7 @@
     backdrop-filter: blur(8px);
   }
   .hist-body {
+    min-width: 0;
     padding: 11px 12px 12px;
     display: flex;
     flex-direction: column;
@@ -475,7 +521,7 @@
     border: 1px solid rgba(129, 140, 248, 0.45);
     color: #f8fafc;
     padding: 10px 18px;
-    border-radius: 999px;
+    border-radius: 16px;
     font-size: 13px;
     font-weight: 600;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
@@ -485,14 +531,58 @@
     z-index: 99;
     max-width: calc(100vw - 32px);
     text-align: center;
+    line-height: 1.45;
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+  /* Dark Confirm Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    background: rgba(4, 7, 13, 0.72);
+    backdrop-filter: blur(8px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-card {
+    width: 100%;
+    max-width: 360px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    padding: 20px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  }
+  .modal-title { font-size: 16px; font-weight: 700; margin: 0 0 8px; }
+  .modal-desc { font-size: 13px; color: var(--muted); line-height: 1.55; margin: 0 0 18px; }
+  .modal-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+
+  @keyframes spin360 { to { transform: rotate(360deg); } }
+  .spin-inline { display: inline-block; animation: spin360 0.8s linear infinite; }
+
   @media (max-width: 760px) {
+    .topbar { position: static; }
+    .topbar-inner { padding: 10px 14px; gap: 8px; }
+    .main { padding: 14px 12px 56px; }
+    .panel { padding: 14px; border-radius: 16px; }
+    .input { font-size: 16px; }
     .controls-grid { grid-template-columns: 1fr; gap: 10px; }
-    .up-card { grid-template-columns: 58px minmax(0, 1fr); }
+    .up-card { grid-template-columns: 58px minmax(0, 1fr); gap: 10px; padding: 10px; }
     .up-thumb { width: 58px; height: 58px; }
-    .dropzone { padding: 28px 14px; }
+    .copy-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .copy-row .btn-sm { width: 100%; }
+    .dropzone { padding: 24px 14px; }
+    .dz-desktop-only { display: none; }
+    .dz-mobile-only { display: inline; }
+    .hist-tools { width: 100%; }
+    .hist-tools .search-input { flex: 1; width: auto; min-width: 0; font-size: 15px; }
+  }
+  @media (max-width: 440px) {
+    .auth-card { padding: 24px 18px 20px; }
+    .brand-sub { font-size: 11.8px; }
   }
 </style>
 </head>
@@ -603,11 +693,17 @@
       <input id="fileInput" type="file" accept="image/jpeg,image/png,image/webp,image/gif,image/avif,image/bmp" multiple class="hidden" />
       <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="选择或拖拽图片上传">
         <div class="dz-icon">☁️</div>
-        <div class="dz-title">点击选图、拖拽图片到此，或直接 <span class="dz-kbd">Ctrl + V</span> 粘贴截图</div>
+        <div class="dz-title">
+          <span class="dz-desktop-only">点击选图、拖拽图片到此，或直接 <span class="dz-kbd">Ctrl + V</span> 粘贴截图</span>
+          <span class="dz-mobile-only">点击从相册选图，支持多图与剪贴板粘贴</span>
+        </div>
         <p class="dz-sub">
-          支持 JPG / PNG / WebP / GIF / AVIF / BMP，单张最大 <span id="maxMbLabel">30</span> MB，支持多图同时上传<br />
+          支持 JPG / PNG / WebP / GIF / AVIF / BMP（单张 ≤ <span id="maxMbLabel">30</span> MB，支持多图）<br />
           上传后自动归入您账号的「🌐 公共图床」（关闭微信搜图 · 不打标签）并即时生成大陆与海外高速外链
         </p>
+        <div class="dz-actions">
+          <button id="pasteBtn" class="btn btn-ghost-pill" type="button">📋 粘贴剪贴板图片</button>
+        </div>
       </div>
     </section>
 
@@ -625,17 +721,28 @@
     <section class="panel">
       <div class="section-hdr">
         <h2 class="section-title">🔗 我的图床外链 <span id="histCount" class="badge">0</span></h2>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        <div class="hist-tools">
           <input id="histFilter" class="input search-input" type="search" placeholder="筛选文件名或短码..." />
-          <button id="refreshHistBtn" class="btn btn-sm" type="button">↻ 刷新</button>
+          <button id="refreshHistBtn" class="btn btn-sm" type="button"><span id="refreshIcon">↻</span> <span id="refreshText">刷新</span></button>
         </div>
       </div>
       <div id="histGrid" class="hist-grid"></div>
       <div id="histEmpty" class="empty-state hidden">
-        暂无生效中的图床外链<br />把图片拖到上方或直接粘贴截图，即可生成全球可访问外链
+        暂无生效中的图床外链<br />点击上方选图、拖拽图片或直接粘贴截图，即可生成全球可访问外链
       </div>
     </section>
   </main>
+</div>
+
+<div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirmTitle">
+  <div class="modal-card">
+    <h3 id="confirmTitle" class="modal-title">确认撤销外链？</h3>
+    <p id="confirmDesc" class="modal-desc">撤销后外链将立即失效，原图仍保留在您账号下的「🌐 公共图床」图库中。</p>
+    <div class="modal-actions">
+      <button id="confirmCancelBtn" class="btn" type="button">取消</button>
+      <button id="confirmOkBtn" class="btn btn-danger" type="button">确认撤销</button>
+    </div>
+  </div>
 </div>
 
 <div id="toast" class="toast"></div>
@@ -667,6 +774,43 @@
   const histGrid = $('histGrid');
   const histEmpty = $('histEmpty');
   const histFilter = $('histFilter');
+  const refreshHistBtn = $('refreshHistBtn');
+  const refreshIcon = $('refreshIcon');
+  const refreshText = $('refreshText');
+  const confirmModal = $('confirmModal');
+  const confirmCancelBtn = $('confirmCancelBtn');
+  const confirmOkBtn = $('confirmOkBtn');
+
+  let historyReqSeq = 0;
+  let pendingConfirmResolve = null;
+
+  function askConfirm(title, desc, okLabel) {
+    if (pendingConfirmResolve) pendingConfirmResolve(false);
+    $('confirmTitle').textContent = title;
+    $('confirmDesc').textContent = desc;
+    confirmOkBtn.textContent = okLabel || '确认';
+    confirmOkBtn.disabled = false;
+    confirmModal.classList.remove('hidden');
+    confirmCancelBtn.focus();
+    return new Promise((resolve) => {
+      pendingConfirmResolve = resolve;
+    });
+  }
+  function closeConfirm(result) {
+    if (!pendingConfirmResolve) return;
+    const fn = pendingConfirmResolve;
+    pendingConfirmResolve = null;
+    confirmModal.classList.add('hidden');
+    fn(Boolean(result));
+  }
+  confirmCancelBtn.onclick = () => closeConfirm(false);
+  confirmOkBtn.onclick = () => closeConfirm(true);
+  confirmModal.onclick = (e) => { if (e.target === confirmModal) closeConfirm(false); };
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !confirmModal.classList.contains('hidden')) {
+      closeConfirm(false);
+    }
+  });
 
   let toastTimer = null;
   function showToast(msg) {
@@ -756,41 +900,63 @@
     }
   }
 
+  function revokeItemLocalUrl(item) {
+    if (item && item.localUrl) {
+      try { URL.revokeObjectURL(item.localUrl); } catch {}
+      item.localUrl = '';
+    }
+  }
+
+  function revokeRecentLocalUrls() {
+    for (const item of state.recentShares) {
+      revokeItemLocalUrl(item);
+    }
+  }
+
+  function switchAuthTab(mode) {
+    const isReg = mode === 'register';
+    tabLogin.classList.toggle('active', !isReg);
+    tabReg.classList.toggle('active', isReg);
+    loginForm.classList.toggle('hidden', isReg);
+    regForm.classList.toggle('hidden', !isReg);
+    showAuthErr('');
+  }
+
   function enterStudio(data) {
     updateUserHeader(data);
     authWrap.classList.add('hidden');
     studioWrap.classList.remove('hidden');
-    loadHistory();
+    loadHistory({ notify: false });
   }
 
   function enterAuth() {
+    historyReqSeq++;
+    setRefreshLoading(false);
+    closeConfirm(false);
+    revokeRecentLocalUrls();
     state.user = null;
     state.recentShares = [];
     state.historyShares = [];
+    histFilter.value = '';
+    renderRecent();
+    renderHistory();
     studioWrap.classList.add('hidden');
     authWrap.classList.remove('hidden');
-    showAuthErr('');
+    switchAuthTab('login');
   }
 
   // Auth tab toggle
-  tabLogin.onclick = () => {
-    tabLogin.classList.add('active');
-    tabReg.classList.remove('active');
-    loginForm.classList.remove('hidden');
-    regForm.classList.add('hidden');
-    showAuthErr('');
-  };
-  tabReg.onclick = () => {
-    tabReg.classList.add('active');
-    tabLogin.classList.remove('active');
-    regForm.classList.remove('hidden');
-    loginForm.classList.add('hidden');
-    showAuthErr('');
-  };
+  tabLogin.onclick = () => switchAuthTab('login');
+  tabReg.onclick = () => switchAuthTab('register');
 
   loginForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     showAuthErr('');
+    const email = $('loginEmail').value.trim();
+    const password = $('loginPwd').value;
+    if (!email || !password) {
+      return showAuthErr('请输入邮箱账号与登录密码');
+    }
     const btn = $('loginBtn');
     btn.disabled = true;
     btn.textContent = '登录中...';
@@ -798,10 +964,7 @@
       const r = await fetch('/api/imagehost/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: $('loginEmail').value.trim(),
-          password: $('loginPwd').value,
-        }),
+        body: JSON.stringify({ email, password }),
       });
       const j = await r.json().catch(() => ({}));
       if (r.ok && j.ok) {
@@ -821,6 +984,13 @@
   regForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     showAuthErr('');
+    const invite_code = $('regInvite').value.trim();
+    const email = $('regEmail').value.trim();
+    const display_name = $('regName').value.trim();
+    const password = $('regPwd').value;
+    if (!invite_code) return showAuthErr('请输入管理员发放的邀请码');
+    if (!email) return showAuthErr('请输入有效的注册邮箱');
+    if (password.length < 6) return showAuthErr('登录密码至少需要 6 位字符');
     const btn = $('regBtn');
     btn.disabled = true;
     btn.textContent = '注册中...';
@@ -828,12 +998,7 @@
       const r = await fetch('/api/imagehost/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          invite_code: $('regInvite').value.trim(),
-          email: $('regEmail').value.trim(),
-          display_name: $('regName').value.trim(),
-          password: $('regPwd').value,
-        }),
+        body: JSON.stringify({ invite_code, email, display_name, password }),
       });
       const j = await r.json().catch(() => ({}));
       if (r.ok && j.ok) {
@@ -934,6 +1099,12 @@
       thumb.className = 'up-thumb';
       thumb.alt = item.name;
       thumb.src = item.share ? item.share.path : (item.localUrl || '');
+      thumb.onerror = () => { thumb.style.opacity = '0.25'; };
+      if (item.share) {
+        thumb.style.cursor = 'zoom-in';
+        thumb.title = '在新标签页查看原图';
+        thumb.onclick = () => window.open(pickUrl(item.share), '_blank', 'noopener');
+      }
       card.appendChild(thumb);
 
       const body = document.createElement('div');
@@ -944,6 +1115,7 @@
       const nameEl = document.createElement('div');
       nameEl.className = 'up-name';
       nameEl.textContent = item.name;
+      nameEl.title = item.name;
       const metaEl = document.createElement('div');
       metaEl.className = 'up-meta';
       metaEl.textContent = item.status === 'uploading'
@@ -951,6 +1123,7 @@
         : item.status === 'error'
           ? '失败'
           : fmtBytes(item.size) + (item.deduplicated ? ' · 秒传' : '');
+      item._metaEl = metaEl;
       head.appendChild(nameEl);
       head.appendChild(metaEl);
       body.appendChild(head);
@@ -961,9 +1134,13 @@
         const fill = document.createElement('div');
         fill.className = 'prog-fill';
         fill.style.width = item.progress + '%';
+        item._fillEl = fill;
         track.appendChild(fill);
         body.appendChild(track);
-      } else if (item.status === 'error') {
+      } else {
+        item._fillEl = null;
+      }
+      if (item.status === 'error') {
         const err = document.createElement('div');
         err.style.color = '#fca5a5';
         err.style.fontSize = '12px';
@@ -1035,7 +1212,8 @@
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable && ev.total > 0) {
           entry.progress = Math.min(98, Math.max(8, Math.round((ev.loaded / ev.total) * 100)));
-          renderRecent();
+          if (entry._metaEl) entry._metaEl.textContent = '上传中 ' + entry.progress + '%';
+          if (entry._fillEl) entry._fillEl.style.width = entry.progress + '%';
         }
       };
 
@@ -1102,9 +1280,38 @@
     }
   }
 
-  // Dropzone, file picker, and global Ctrl+V paste
+  // Dropzone, file picker, clipboard button, and global Ctrl+V paste
   dropzone.onclick = () => fileInput.click();
-  dropzone.onkeydown = (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } };
+  dropzone.onkeydown = (e) => {
+    if (e.target === dropzone && (e.key === 'Enter' || e.key === ' ')) {
+      e.preventDefault();
+      fileInput.click();
+    }
+  };
+  $('pasteBtn').onclick = async (e) => {
+    e.stopPropagation();
+    if (!navigator.clipboard || typeof navigator.clipboard.read !== 'function') {
+      return showToast('请直接按 Ctrl + V 或长按粘贴截图，也可点击上方选图');
+    }
+    try {
+      const clipItems = await navigator.clipboard.read();
+      const files = [];
+      let idx = 0;
+      for (const ci of clipItems) {
+        const imgType = (ci.types || []).find((t) => t.startsWith('image/'));
+        if (!imgType) continue;
+        const blob = await ci.getType(imgType);
+        const ext = (imgType.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'png';
+        files.push(new File([blob], 'clipboard_' + Date.now() + '_' + (++idx) + '.' + ext, { type: imgType }));
+      }
+      if (files.length === 0) {
+        return showToast('剪贴板中暂无图片，请先截图或复制图片');
+      }
+      handleFiles(files);
+    } catch {
+      showToast('未获取到剪贴板权限，请使用 Ctrl + V 或点击上方选图');
+    }
+  };
   fileInput.onchange = () => {
     if (fileInput.files && fileInput.files.length > 0) {
       handleFiles(fileInput.files);
@@ -1145,24 +1352,44 @@
     copyText(text, '全部 ' + okList.length + ' 条外链');
   };
   $('clearRecentBtn').onclick = () => {
+    revokeRecentLocalUrls();
     state.recentShares = [];
     renderRecent();
   };
 
   // History list
-  async function loadHistory() {
+  function setRefreshLoading(loading) {
+    refreshHistBtn.disabled = loading;
+    refreshIcon.classList.toggle('spin-inline', loading);
+    refreshText.textContent = loading ? '刷新中...' : '刷新';
+  }
+
+  async function loadHistory({ notify = false } = {}) {
+    const seq = ++historyReqSeq;
+    if (notify) setRefreshLoading(true);
     try {
       const r = await fetch('/api/imagehost/shares?limit=120');
+      if (seq !== historyReqSeq) return false;
       if (r.status === 401) {
         enterAuth();
-        return;
+        return false;
       }
       const j = await r.json().catch(() => ({}));
+      if (seq !== historyReqSeq) return false;
       if (r.ok && j.ok) {
         state.historyShares = Array.isArray(j.shares) ? j.shares : [];
         renderHistory();
+        if (notify) showToast('✅ 已同步最新外链（' + state.historyShares.length + ' 条）');
+        return true;
       }
-    } catch {}
+      if (notify) showToast('⚠️ 刷新失败：' + (j.error || '服务响应异常'));
+      return false;
+    } catch {
+      if (notify && seq === historyReqSeq) showToast('⚠️ 网络异常，刷新外链列表失败');
+      return false;
+    } finally {
+      if (seq === historyReqSeq) setRefreshLoading(false);
+    }
   }
 
   function renderHistory() {
@@ -1179,6 +1406,14 @@
     histGrid.textContent = '';
 
     if (list.length === 0) {
+      histEmpty.textContent = '';
+      if (q && state.historyShares.length > 0) {
+        histEmpty.textContent = '未找到匹配「' + q + '」的外链，请清空或更换关键词重试';
+      } else {
+        histEmpty.appendChild(document.createTextNode('暂无生效中的图床外链'));
+        histEmpty.appendChild(document.createElement('br'));
+        histEmpty.appendChild(document.createTextNode('点击上方选图、拖拽图片或直接粘贴截图，即可生成全球可访问外链'));
+      }
       histEmpty.classList.remove('hidden');
       return;
     }
@@ -1195,6 +1430,7 @@
       img.loading = 'lazy';
       img.alt = s.title || s.code;
       img.src = s.path;
+      img.onerror = () => { img.style.opacity = '0.2'; };
       img.onclick = () => window.open(pickUrl(s), '_blank', 'noopener');
       imgWrap.appendChild(img);
 
@@ -1244,17 +1480,41 @@
       bRev.className = 'btn btn-sm btn-danger';
       bRev.textContent = '撤销';
       bRev.onclick = async () => {
-        if (!confirm('确认撤销这条图床外链？\n撤销后外链将失效，原图仍保留在「🌐 公共图床」图库中。')) return;
-        const rr = await fetch('/api/imagehost/shares/' + encodeURIComponent(s.code), { method: 'DELETE' });
-        const rj = await rr.json().catch(() => ({}));
-        if (rr.ok && rj.ok) {
-          showToast('✅ 外链已撤销');
-          state.historyShares = state.historyShares.filter((x) => x.code !== s.code);
-          state.recentShares = state.recentShares.filter((x) => !x.share || x.share.code !== s.code);
-          renderRecent();
-          renderHistory();
-        } else {
-          showToast(rj.error || '撤销失败');
+        const displayTitle = String(s.title || s.code || '').slice(0, 40);
+        const ok = await askConfirm(
+          '确认撤销这条图床外链？',
+          '撤销后「' + displayTitle + '」外链将立即失效，原图仍保留在您账号的「🌐 公共图床」图库中。',
+          '确认撤销'
+        );
+        if (!ok) return;
+        bRev.disabled = true;
+        bRev.textContent = '撤销中';
+        try {
+          const rr = await fetch('/api/imagehost/shares/' + encodeURIComponent(s.code), { method: 'DELETE' });
+          if (rr.status === 401) {
+            enterAuth();
+            showAuthErr('登录已失效，请重新登录');
+            return;
+          }
+          const rj = await rr.json().catch(() => ({}));
+          if (rr.ok && rj.ok) {
+            showToast('✅ 外链已撤销');
+            state.historyShares = state.historyShares.filter((x) => x.code !== s.code);
+            state.recentShares = state.recentShares.filter((x) => {
+              const matched = x.share && x.share.code === s.code;
+              if (matched) revokeItemLocalUrl(x);
+              return !matched;
+            });
+            renderRecent();
+            renderHistory();
+          } else {
+            showToast(rj.error || '撤销失败');
+          }
+        } catch {
+          showToast('⚠️ 网络异常，撤销失败');
+        } finally {
+          bRev.disabled = false;
+          bRev.textContent = '撤销';
         }
       };
 
@@ -1269,7 +1529,7 @@
   }
 
   histFilter.oninput = () => renderHistory();
-  $('refreshHistBtn').onclick = () => { loadHistory(); showToast('已刷新外链列表'); };
+  refreshHistBtn.onclick = () => loadHistory({ notify: true });
 
   // Bootstrap session check
   (async () => {
