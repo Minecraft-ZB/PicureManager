@@ -83,7 +83,7 @@ fs.writeFileSync(
         summary: 'V2升级迁移验证图',
         has_thumb: true,
         tag_status: 'done',
-        uploaded_at: '2026-12-01T12:00:00.000Z',
+        uploaded_at: new Date(Date.now() - 2 * 24 * 3600 * 1000).toISOString(),
       },
     ],
   })

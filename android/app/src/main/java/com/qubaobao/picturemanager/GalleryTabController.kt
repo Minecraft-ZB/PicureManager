@@ -1,5 +1,7 @@
 package com.qubaobao.picturemanager
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -37,6 +39,8 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.PagerSnapHelper
 import androidx.recyclerview.widget.RecyclerView
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -85,6 +89,7 @@ class GalleryTabController(
     private lateinit var multiBar: LinearLayout
     private lateinit var multiCountTv: TextView
     private lateinit var multiDownloadBtn: TextView
+    private lateinit var multiShareBtn: TextView
     private lateinit var multiDeleteBtn: TextView
     private lateinit var photoAdapter: PhotoGridAdapter
     private lateinit var photoGridLm: GridLayoutManager
@@ -1335,14 +1340,22 @@ class GalleryTabController(
         mTop.addView(selectAllBtn)
         multiBar.addView(mTop)
 
-        // Hero Row 1: Batch Lossless Original Download
-        multiDownloadBtn = makeHeroActionChip("⬇️ 批量下载原图（自选相册/文件夹）", "#0A84FF", "#0070E0", "#5AC8FA") {
+        // Hero Row 1: Paired Batch Lossless Download + Batch Public Image Host Link
+        val mHeroRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        multiDownloadBtn = makeHeroActionChip("⬇️ 批量下载", "#0A84FF", "#0070E0", "#5AC8FA") {
             val items = selectedItems.values.toList()
             if (items.isEmpty()) Toast.makeText(activity, "请先勾选至少 1 张图片或视频", Toast.LENGTH_SHORT).show()
             else openDownloadAlbumPickerDialog(items)
         }
-        multiBar.addView(multiDownloadBtn, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        multiShareBtn = makeHeroActionChip("🔗 批量出外链", "#6366F1", "#4F46E5", "#A5B4FC") {
+            val items = selectedItems.values.toList()
+            if (items.isEmpty()) Toast.makeText(activity, "请先勾选至少 1 张图片", Toast.LENGTH_SHORT).show()
+            else openPublicShareDialog(items)
+        }
+        mHeroRow.addView(multiDownloadBtn, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(8) })
+        mHeroRow.addView(multiShareBtn, LinearLayout.LayoutParams(0, dp(42), 1f))
+        multiBar.addView(mHeroRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(7) })
 
         // Secondary Row 2: 4 Clean Glass Management Chips
@@ -1955,7 +1968,10 @@ class GalleryTabController(
         val szStr = MediaDownloader.formatBytes(totalSz).let { if (it.isNotBlank()) " · 约 $it" else "" }
         multiCountTv.text = "已选择 $n 项$szStr"
         if (::multiDownloadBtn.isInitialized) {
-            multiDownloadBtn.text = if (n > 0) "⬇️ 批量下载原图 ($n 项 · 自选相册)" else "⬇️ 批量下载原图（自选相册/文件夹）"
+            multiDownloadBtn.text = if (n > 0) "⬇️ 下载原图 ($n)" else "⬇️ 批量下载"
+        }
+        if (::multiShareBtn.isInitialized) {
+            multiShareBtn.text = if (n > 0) "🔗 出外链 ($n)" else "🔗 批量出外链"
         }
         multiDeleteBtn.text = if (n > 0) "🗑️ 删除($n)" else "🗑️ 删除"
         multiDeleteBtn.setTextColor(Color.parseColor("#FCA5A5"))
@@ -2419,15 +2435,19 @@ class GalleryTabController(
         }
         viewerBottomOverlay.addView(viewerMetaTv)
 
-        // Hero Row 1: Save Lossless Original + Send to WeChat
+        // Hero Row 1: Save Lossless Original + Global Image Host Link + Send to WeChat
         val heroRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
-        viewerDownloadBtn = makeHeroActionChip("⬇️ 下载原图", "#0A84FF", "#0070E0", "#5AC8FA") {
+        viewerDownloadBtn = makeHeroActionChip("⬇️ 原图", "#0A84FF", "#0070E0", "#5AC8FA") {
             currentViewerItem()?.let { openDownloadAlbumPickerDialog(listOf(it)) }
         }
-        val vWeChat = makeHeroActionChip("📤 发到微信", "#059669", "#047857", "#34D399") {
+        val vPublicHost = makeHeroActionChip("🔗 图床外链", "#6366F1", "#4F46E5", "#A5B4FC") {
+            currentViewerItem()?.let { openPublicShareDialog(listOf(it)) }
+        }
+        val vWeChat = makeHeroActionChip("📤 发微信", "#059669", "#047857", "#34D399") {
             currentViewerItem()?.let { sendItemToWeChat(it) }
         }
-        heroRow.addView(viewerDownloadBtn, LinearLayout.LayoutParams(0, dp(44), 1.05f).apply { rightMargin = dp(8) })
+        heroRow.addView(viewerDownloadBtn, LinearLayout.LayoutParams(0, dp(44), 1f).apply { rightMargin = dp(7) })
+        heroRow.addView(vPublicHost, LinearLayout.LayoutParams(0, dp(44), 1.08f).apply { rightMargin = dp(7) })
         heroRow.addView(vWeChat, LinearLayout.LayoutParams(0, dp(44), 1f))
         viewerBottomOverlay.addView(heroRow, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
@@ -2591,12 +2611,11 @@ class GalleryTabController(
         viewerMetaTv.text = "图库：$libStr · 目录：$dirStr · ${item.ext.uppercase(Locale.US)}$sizeStr（$hintStr）"
         updateViewerStarBtnUi(item.starred)
         if (::viewerDownloadBtn.isInitialized) {
-            val dlLabel = when (item.mediaKind) {
-                "video" -> "⬇️ 下载原视频"
-                "gif" -> "⬇️ 下载原 GIF"
-                else -> "⬇️ 下载原图"
+            viewerDownloadBtn.text = when (item.mediaKind) {
+                "video" -> "⬇️ 原视频"
+                "gif" -> "⬇️ 原 GIF"
+                else -> "⬇️ 原图"
             }
-            viewerDownloadBtn.text = if (sizeStr.isNotBlank()) "$dlLabel$sizeStr" else dlLabel
         }
         viewerDeleteBtn.visibility = if (item.canDelete && item.libraryId.isNotBlank()) View.VISIBLE else View.GONE
         viewerDeleteBtn.text = "🗑️ 删除"
@@ -4754,6 +4773,596 @@ class GalleryTabController(
         modal.addView(btnRow)
 
         dlgRef = UiKit.showDarkCardDialog(activity, modal)
+    }
+
+    // ==================== Global + CN Public Image Host (图床外链与管理) ====================
+
+    private fun copyTextToClipboard(label: String, text: String) {
+        if (text.isBlank()) {
+            Toast.makeText(activity, "暂无可复制的内容", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText(label, text))
+            Toast.makeText(activity, "✅ 已复制$label", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(activity, "复制失败：${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun formatShareExpiry(expiresAt: Long): String {
+        if (expiresAt <= 0L) return "永久有效"
+        return try {
+            val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.CHINA)
+            "至 ${fmt.format(Date(expiresAt))}"
+        } catch (_: Exception) {
+            "限时有效"
+        }
+    }
+
+    private fun openPublicShareDialog(items: List<PictureItem>) {
+        if (items.isEmpty()) return
+        val serverUrl = Prefs.getServerUrl(activity)
+        val token = Prefs.getApiToken(activity)
+        if (serverUrl.isBlank() || token.isBlank()) {
+            Toast.makeText(activity, "请先配置并登录图库服务器", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val validItems = items.filter { it.libraryId.isNotBlank() && it.id.isNotBlank() }
+        if (validItems.isEmpty()) {
+            Toast.makeText(activity, "所选项目缺少图库标识，无法生成外链", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val hasPrivate = validItems.any { it.isPrivate }
+        if (hasPrivate) {
+            UiKit.showConfirmDialog(
+                ctx = activity,
+                title = "确认公开私密图片外链",
+                message = "所选内容包含私密/家庭图库图片。生成图床外链后，任何拿到该链接的人都可直接访问（可随时在「图床外链管理」一键撤销）。确定继续吗？",
+                confirmLabel = "确认生成外链",
+                cancelLabel = "取消",
+                destructive = true,
+            ) {
+                showPublicShareModal(validItems, confirmPrivate = true)
+            }
+        } else {
+            showPublicShareModal(validItems, confirmPrivate = false)
+        }
+    }
+
+    private fun showPublicShareModal(items: List<PictureItem>, confirmPrivate: Boolean) {
+        val serverUrl = Prefs.getServerUrl(activity)
+        val token = Prefs.getApiToken(activity)
+        val isBatch = items.size > 1
+
+        var selectedVariant = "preview" // "preview" | "original"
+        var selectedExpireDays = 0 // 0 = permanent, 30, 7
+        var useCnRoute = false // false = Global HTTPS CDN, true = Guangzhou CN Direct
+        var currentShares: List<PublicShareInfo> = emptyList()
+        var requestSeq = 0
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+
+        // Header row: Title + "管理全部 ›" + Close X
+        var dlgRef: AlertDialog? = null
+        val hdr = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(6))
+        }
+        hdr.addView(TextView(activity).apply {
+            text = if (isBatch) "🔗 批量图床外链（${items.size} 项）" else "🔗 图床外链"
+            textSize = 17.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val mgrChip = TextView(activity).apply {
+            text = "管理全部 ›"
+            textSize = 12f
+            setTextColor(Color.parseColor("#A5B4FC"))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = UiKit.clickableBg(activity, Color.parseColor("#1E1B3A"), Color.parseColor("#2B2654"), Color.parseColor("#4F46E5"), 10)
+            UiKit.attachSpringPress(this, 0.94f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                dlgRef?.dismiss()
+                openPublicSharesManager()
+            }
+        }
+        val closeX = TextView(activity).apply {
+            text = "✕"
+            textSize = 15f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            gravity = Gravity.CENTER
+            background = UiKit.clickableBg(activity, UiKit.Colors.SURFACE_ELEVATED, UiKit.Colors.SURFACE_CARD_PRESSED, UiKit.Colors.SEPARATOR, 15)
+            UiKit.attachSpringPress(this, 0.92f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                dlgRef?.dismiss()
+            }
+        }
+        hdr.addView(mgrChip, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { rightMargin = dp(8) })
+        hdr.addView(closeX, LinearLayout.LayoutParams(dp(30), dp(30)))
+        card.addView(hdr)
+
+        val subBadgeTv = TextView(activity).apply {
+            text = "🌐 全球 HTTPS CDN（大陆 + 海外流畅访问）· 附广州直连备用"
+            textSize = 11.5f
+            setTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(2), 0, dp(2), dp(10))
+        }
+        card.addView(subBadgeTv)
+
+        fun addFieldLabel(txt: String) {
+            card.addView(TextView(activity).apply {
+                text = txt
+                textSize = 11.5f
+                setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(2), dp(2), 0, dp(5))
+            })
+        }
+
+        val urlPreviewTv = TextView(activity).apply {
+            text = "正在生成图床外链..."
+            textSize = 12.5f
+            setTextColor(Color.parseColor("#93C5FD"))
+            setLineSpacing(dp(3).toFloat(), 1.0f)
+            maxLines = if (isBatch) 4 else 3
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = UiKit.clickableBg(activity, UiKit.Colors.SURFACE_INSET, UiKit.Colors.SURFACE_CARD_PRESSED, UiKit.Colors.SEPARATOR, 12)
+        }
+        val metaTv = TextView(activity).apply {
+            text = "正在连接图床引擎..."
+            textSize = 11.5f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(dp(4), dp(6), dp(4), dp(10))
+        }
+
+        fun pickUrl(s: PublicShareInfo): String = if (useCnRoute && s.cnUrl.isNotBlank()) s.cnUrl else s.url
+        fun buildFormattedOutput(mode: String): String {
+            if (currentShares.isEmpty()) return ""
+            return currentShares.joinToString("\n") { s ->
+                val u = pickUrl(s)
+                val alt = s.title.replace(Regex("[\\[\\]()<>\"'\\r\\n]+"), " ").trim().ifBlank { s.itemId }
+                when (mode) {
+                    "markdown" -> "![$alt]($u)"
+                    "html" -> "<img src=\"$u\" alt=\"$alt\" />"
+                    "bbcode" -> "[img]$u[/img]"
+                    else -> u
+                }
+            }
+        }
+
+        fun refreshPreviewUi() {
+            if (currentShares.isEmpty()) return
+            val routeLabel = if (useCnRoute) "⚡ 广州直连" else "🌐 全球 HTTPS"
+            val variantLabel = if (selectedVariant == "original") "无损原图" else "高清图"
+            if (isBatch) {
+                val previewLines = currentShares.take(3).map { pickUrl(it) }
+                val suffix = if (currentShares.size > 3) "\n… 等共 ${currentShares.size} 条外链（点此复制全部）" else ""
+                urlPreviewTv.text = previewLines.joinToString("\n") + suffix
+                val exp = formatShareExpiry(currentShares.first().expiresAt)
+                metaTv.text = "$routeLabel · $variantLabel · 共 ${currentShares.size} 条 · $exp"
+            } else {
+                val s = currentShares.first()
+                urlPreviewTv.text = pickUrl(s)
+                val exp = formatShareExpiry(s.expiresAt)
+                val privTag = if (s.isPrivate) " · 🔒 私密已授权" else ""
+                metaTv.text = "$routeLabel · $variantLabel · 已访问 ${s.hitCount} 次 · $exp$privTag"
+            }
+        }
+
+        urlPreviewTv.setOnClickListener {
+            UiKit.hapticTick(urlPreviewTv)
+            if (currentShares.isNotEmpty()) {
+                copyTextToClipboard(if (isBatch) "全部直链（${currentShares.size}条）" else "图片直链", buildFormattedOutput("url"))
+            }
+        }
+
+        fun fetchOrUpdateShares() {
+            val mySeq = ++requestSeq
+            urlPreviewTv.text = "正在生成图床外链..."
+            metaTv.text = "同步服务器配置中..."
+            val pairs = items.map { it.libraryId to it.id }
+            ioPool.execute {
+                try {
+                    val resp = ApiClient.createPublicShares(
+                        serverUrl = serverUrl,
+                        token = token,
+                        items = pairs,
+                        variant = selectedVariant,
+                        expiresDays = selectedExpireDays,
+                        confirmPrivate = confirmPrivate,
+                    )
+                    mainHandler.post {
+                        if (mySeq != requestSeq) return@post
+                        if (!resp.ok || resp.shares.isEmpty()) {
+                            urlPreviewTv.text = "⚠️ ${resp.error.ifBlank { "生成外链失败" }}"
+                            metaTv.text = "请检查网络或账号权限后重试"
+                            return@post
+                        }
+                        currentShares = resp.shares
+                        if (!resp.globalCdnConfigured) {
+                            subBadgeTv.text = "⚡ 当前使用源站外链（服务端尚未绑定独立 HTTPS 图床域名）"
+                        }
+                        refreshPreviewUi()
+                    }
+                } catch (e: Exception) {
+                    mainHandler.post {
+                        if (mySeq != requestSeq) return@post
+                        urlPreviewTv.text = "⚠️ 生成失败：${e.message}"
+                        metaTv.text = "请检查网络连接"
+                    }
+                }
+            }
+        }
+
+        // Control 1: Variant
+        addFieldLabel("画质版本")
+        val variantSeg = UiKit.createSegmentedControl(
+            ctx = activity,
+            options = listOf("高清图（秒开省流）", "无损原图"),
+            initialSelected = 0,
+        ) { idx ->
+            selectedVariant = if (idx == 1) "original" else "preview"
+            fetchOrUpdateShares()
+        }
+        card.addView(variantSeg, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(9) })
+
+        // Control 2: Expiry
+        addFieldLabel("链接有效期")
+        val expirySeg = UiKit.createSegmentedControl(
+            ctx = activity,
+            options = listOf("永久", "30 天", "7 天"),
+            initialSelected = 0,
+        ) { idx ->
+            selectedExpireDays = when (idx) {
+                1 -> 30
+                2 -> 7
+                else -> 0
+            }
+            fetchOrUpdateShares()
+        }
+        card.addView(expirySeg, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(9) })
+
+        // Control 3: Route (Global HTTPS CDN vs Mainland Fast Direct)
+        addFieldLabel("访问线路")
+        val routeSeg = UiKit.createSegmentedControl(
+            ctx = activity,
+            options = listOf("🌐 全球 HTTPS", "⚡ 广州直连"),
+            initialSelected = 0,
+        ) { idx ->
+            useCnRoute = idx == 1
+            refreshPreviewUi()
+        }
+        card.addView(routeSeg, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        // Live Preview Card
+        card.addView(urlPreviewTv, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        card.addView(metaTv)
+
+        // 2x2 One-Tap Copy Grid
+        val copyRow1 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnDirect = UiKit.createButton(activity, "📋 复制直链", "#0A84FF", "#0070E0", "#5AC8FA", "#FFFFFF", 12) {
+            copyTextToClipboard(if (isBatch) "全部直链" else "图片直链", buildFormattedOutput("url"))
+        }
+        val btnMd = UiKit.createButton(activity, "📝 Markdown", "#4F46E5", "#4338CA", "#818CF8", "#FFFFFF", 12) {
+            copyTextToClipboard("Markdown 外链", buildFormattedOutput("markdown"))
+        }
+        copyRow1.addView(btnDirect, LinearLayout.LayoutParams(0, dp(42), 1f).apply { rightMargin = dp(8) })
+        copyRow1.addView(btnMd, LinearLayout.LayoutParams(0, dp(42), 1f))
+        card.addView(copyRow1, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(8) })
+
+        val copyRow2 = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        val btnHtml = UiKit.createButton(activity, "🌐 HTML <img>", "#1E293B", "#334155", "#475569", "#E2E8F0", 12) {
+            copyTextToClipboard("HTML 图片标签", buildFormattedOutput("html"))
+        }
+        val btnBb = UiKit.createButton(activity, "🏷️ BBCode", "#1E293B", "#334155", "#475569", "#E2E8F0", 12) {
+            copyTextToClipboard("BBCode 论坛代码", buildFormattedOutput("bbcode"))
+        }
+        copyRow2.addView(btnHtml, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
+        copyRow2.addView(btnBb, LinearLayout.LayoutParams(0, dp(40), 1f))
+        card.addView(copyRow2, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(10) })
+
+        // Bottom Row: Revoke (single) / Done
+        val bottomRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        if (!isBatch) {
+            val revokeBtn = UiKit.createButton(activity, "🗑️ 撤销外链", "#32161B", "#4B1D24", "#991B1B", "#FCA5A5", 12) {
+                val targetShare = currentShares.firstOrNull() ?: return@createButton
+                UiKit.showConfirmDialog(
+                    ctx = activity,
+                    title = "撤销此图床外链",
+                    message = "撤销后原站立即停止提供访问（已缓存的 CDN 节点也会很快失效），原图本身不会被删除。",
+                    confirmLabel = "确认撤销",
+                    cancelLabel = "取消",
+                    destructive = true,
+                ) {
+                    ioPool.execute {
+                        val (ok, err) = try {
+                            ApiClient.revokePublicShare(serverUrl, token, targetShare.code)
+                        } catch (e: Exception) {
+                            Pair(false, e.message ?: "网络异常")
+                        }
+                        mainHandler.post {
+                            if (ok) {
+                                Toast.makeText(activity, "✅ 外链已撤销失效", Toast.LENGTH_SHORT).show()
+                                dlgRef?.dismiss()
+                            } else {
+                                Toast.makeText(activity, err.ifBlank { "撤销失败" }, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                }
+            }
+            bottomRow.addView(revokeBtn, LinearLayout.LayoutParams(0, dp(40), 1f).apply { rightMargin = dp(8) })
+        }
+        val doneBtn = UiKit.createButton(activity, "完成", "#232632", "#2F3342", "#35394A", "#F2F2F7", 12) {
+            dlgRef?.dismiss()
+        }
+        bottomRow.addView(doneBtn, LinearLayout.LayoutParams(0, dp(40), if (isBatch) 1f else 1.1f))
+        card.addView(bottomRow)
+
+        dlgRef = UiKit.showDarkCardDialog(activity, card, widthRatio = 0.92f)
+        fetchOrUpdateShares()
+    }
+
+    fun openPublicSharesManager() {
+        val serverUrl = Prefs.getServerUrl(activity)
+        val token = Prefs.getApiToken(activity)
+        if (serverUrl.isBlank() || token.isBlank()) {
+            Toast.makeText(activity, "请先配置并登录图库服务器", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val card = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_MODAL, UiKit.Colors.STROKE_SUBTLE, 20)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+        }
+
+        var dlgRef: AlertDialog? = null
+        val hdr = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(4))
+        }
+        val titleTv = TextView(activity).apply {
+            text = "🔗 图床外链管理"
+            textSize = 17.5f
+            setTextColor(UiKit.Colors.TEXT_PRIMARY)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+        }
+        val closeX = TextView(activity).apply {
+            text = "✕"
+            textSize = 15f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            gravity = Gravity.CENTER
+            background = UiKit.clickableBg(activity, UiKit.Colors.SURFACE_ELEVATED, UiKit.Colors.SURFACE_CARD_PRESSED, UiKit.Colors.SEPARATOR, 15)
+            UiKit.attachSpringPress(this, 0.92f)
+            setOnClickListener {
+                UiKit.hapticTick(this)
+                dlgRef?.dismiss()
+            }
+        }
+        hdr.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        hdr.addView(closeX, LinearLayout.LayoutParams(dp(30), dp(30)))
+        card.addView(hdr)
+
+        val subTv = TextView(activity).apply {
+            text = "正在加载已生成的图床外链..."
+            textSize = 12f
+            setTextColor(UiKit.Colors.TEXT_SECONDARY)
+            setPadding(dp(2), 0, dp(2), dp(10))
+        }
+        card.addView(subTv)
+
+        val listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val maxScrollH = (activity.resources.displayMetrics.heightPixels * 0.56f).toInt().coerceAtLeast(dp(260))
+        val scroll = ScrollView(activity).apply {
+            addView(listBox, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        card.addView(scroll, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, maxScrollH
+        ).apply { bottomMargin = dp(12) })
+
+        val doneBtn = UiKit.createButton(activity, "关闭", "#232632", "#2F3342", "#35394A", "#F2F2F7", 12) {
+            dlgRef?.dismiss()
+        }
+        card.addView(doneBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)))
+
+        fun makeMiniChip(label: String, bgHex: String, textHex: String, onClick: () -> Unit): TextView {
+            return TextView(activity).apply {
+                text = label
+                textSize = 11.5f
+                setTextColor(Color.parseColor(textHex))
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+                background = UiKit.clickableBg(activity, Color.parseColor(bgHex), UiKit.Colors.SURFACE_CARD_PRESSED, UiKit.Colors.SEPARATOR, 9)
+                UiKit.attachSpringPress(this, 0.94f)
+                setOnClickListener {
+                    UiKit.hapticTick(this)
+                    onClick()
+                }
+            }
+        }
+
+        var reloadFn: () -> Unit = {}
+
+        fun renderShares(shares: List<PublicShareInfo>) {
+            listBox.removeAllViews()
+            titleTv.text = "🔗 图床外链管理（${shares.size}）"
+            subTv.text = if (shares.isEmpty()) {
+                "所有未分享图片默认完全私密，外链随时可一键撤销"
+            } else {
+                "点击即可复制全球 HTTPS、Markdown 或广州直连，随时一键撤销"
+            }
+            if (shares.isEmpty()) {
+                listBox.addView(TextView(activity).apply {
+                    text = "✨ 暂无生效中的图床外链\n\n在大图预览底部点击「🔗 图床外链」\n即可一键生成大陆 + 海外流畅访问的外链"
+                    textSize = 13.5f
+                    setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                    gravity = Gravity.CENTER
+                    setLineSpacing(dp(4).toFloat(), 1.0f)
+                    setPadding(dp(12), dp(48), dp(12), dp(48))
+                })
+                return
+            }
+
+            for (s in shares) {
+                val itemCard = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = UiKit.roundedBg(activity, UiKit.Colors.SURFACE_CARD, UiKit.Colors.SEPARATOR, 14)
+                    setPadding(dp(11), dp(10), dp(11), dp(10))
+                }
+                val topRow = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val iv = ImageView(activity).apply {
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setBackgroundColor(UiKit.Colors.SURFACE_INSET)
+                    outlineProvider = object : ViewOutlineProvider() {
+                        override fun getOutline(view: View, outline: Outline) {
+                            outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                        }
+                    }
+                    clipToOutline = true
+                    tag = s.code
+                }
+                ApiClient.getCachedBitmap("t_${s.itemId}")?.let { iv.setImageBitmap(it) }
+                if (ApiClient.getCachedBitmap("t_${s.itemId}") == null && s.thumbUrl.isNotBlank()) {
+                    thumbPool.execute {
+                        val bmp = ApiClient.loadBitmap(activity, serverUrl, token, s.thumbUrl, "t_${s.itemId}", "thumbs")
+                        if (bmp != null) {
+                            mainHandler.post {
+                                if (iv.tag == s.code) iv.setImageBitmap(bmp)
+                            }
+                        }
+                    }
+                }
+                topRow.addView(iv, LinearLayout.LayoutParams(dp(50), dp(50)).apply { rightMargin = dp(10) })
+
+                val infoCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                infoCol.addView(TextView(activity).apply {
+                    text = s.title.ifBlank { s.itemId }
+                    textSize = 13.5f
+                    setTextColor(UiKit.Colors.TEXT_PRIMARY)
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                val vTag = if (s.variant == "original") "无损原图" else "高清图"
+                val privTag = if (s.isPrivate) " · 🔒私密" else ""
+                val expTag = formatShareExpiry(s.expiresAt)
+                infoCol.addView(TextView(activity).apply {
+                    text = "$vTag · 访问 ${s.hitCount} 次 · $expTag$privTag"
+                    textSize = 11.5f
+                    setTextColor(UiKit.Colors.TEXT_SECONDARY)
+                    setPadding(0, dp(2), 0, dp(2))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                })
+                infoCol.addView(TextView(activity).apply {
+                    text = s.url
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#93C5FD"))
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                })
+                topRow.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                itemCard.addView(topRow, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) })
+
+                val actRow = LinearLayout(activity).apply { orientation = LinearLayout.HORIZONTAL }
+                val cUrl = makeMiniChip("📋 全球直链", "#142640", "#93C5FD") {
+                    copyTextToClipboard("全球 HTTPS 直链", s.url)
+                }
+                val cMd = makeMiniChip("📝 MD", "#201D40", "#C7D2FE") {
+                    copyTextToClipboard("Markdown 外链", s.markdown)
+                }
+                val cCn = makeMiniChip("⚡ 广州", "#132A24", "#6EE7B7") {
+                    copyTextToClipboard("广州直连链接", s.cnUrl.ifBlank { s.url })
+                }
+                val cRev = makeMiniChip("🗑️ 撤销", "#32161B", "#FCA5A5") {
+                    UiKit.showConfirmDialog(
+                        ctx = activity,
+                        title = "撤销此图床外链",
+                        message = "撤销后外链将立即停止访问（原图保留在图库中不受影响）。",
+                        confirmLabel = "确认撤销",
+                        cancelLabel = "取消",
+                        destructive = true,
+                    ) {
+                        ioPool.execute {
+                            val (ok, err) = try {
+                                ApiClient.revokePublicShare(serverUrl, token, s.code)
+                            } catch (e: Exception) {
+                                Pair(false, e.message ?: "网络异常")
+                            }
+                            mainHandler.post {
+                                if (ok) {
+                                    Toast.makeText(activity, "✅ 已撤销外链", Toast.LENGTH_SHORT).show()
+                                    reloadFn()
+                                } else {
+                                    Toast.makeText(activity, err.ifBlank { "撤销失败" }, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+                }
+                actRow.addView(cUrl, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply { rightMargin = dp(5) })
+                actRow.addView(cMd, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f).apply { rightMargin = dp(5) })
+                actRow.addView(cCn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f).apply { rightMargin = dp(5) })
+                actRow.addView(cRev, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.95f))
+                itemCard.addView(actRow)
+
+                listBox.addView(itemCard, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) })
+            }
+        }
+
+        reloadFn = {
+            ioPool.execute {
+                try {
+                    val res = ApiClient.listPublicShares(serverUrl, token)
+                    mainHandler.post { renderShares(res.shares) }
+                } catch (e: Exception) {
+                    mainHandler.post {
+                        subTv.text = "加载失败：${e.message}"
+                    }
+                }
+            }
+        }
+
+        dlgRef = UiKit.showDarkCardDialog(activity, card, widthRatio = 0.92f)
+        reloadFn()
     }
 
     fun destroy() {

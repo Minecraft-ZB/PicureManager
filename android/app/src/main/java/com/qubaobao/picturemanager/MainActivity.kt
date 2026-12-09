@@ -895,6 +895,16 @@ class MainActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
         ).apply { bottomMargin = dp(10) })
 
+        val imageHostMgrBtn = UiKit.createButton(
+            this, "🔗 图床外链管理（全球 HTTPS + 广州直连）", "#1D1B38", "#28254D", "#6366F1", "#E0E7FF", 13
+        ) { galleryController.openPublicSharesManager() }.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        toolsCard.addView(imageHostMgrBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
+        ).apply { bottomMargin = dp(10) })
+
         val resetStatsBtn = UiKit.createButton(
             this, "📊 重置发图频次统计", "#222531", "#2D3140", "#35394A", "#F2F2F7", 13
         ) { confirmResetSendStats() }.apply {

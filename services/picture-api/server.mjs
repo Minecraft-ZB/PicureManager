@@ -30,6 +30,8 @@ const TAGGER_TOKEN = (process.env.PM_TAGGER_TOKEN || '').trim();
 const COLD_TOKEN = (process.env.PM_COLD_TOKEN || '').trim();
 const COLD_BRIDGE_URL = (process.env.PM_COLD_BRIDGE_URL || '').trim().replace(/\/+$/, '');
 const COLD_BRIDGE_TOKEN = (process.env.PM_COLD_BRIDGE_TOKEN || COLD_TOKEN || '').trim();
+const PUBLIC_IMAGE_BASE_URL = (process.env.PM_PUBLIC_IMAGE_BASE_URL || '').trim().replace(/\/+$/, '');
+const CN_IMAGE_BASE_URL = (process.env.PM_CN_IMAGE_BASE_URL || '').trim().replace(/\/+$/, '');
 const VISION_API_URL = (process.env.PM_VISION_API_URL || '').trim();
 const VISION_API_KEY = (process.env.PM_VISION_API_KEY || '').trim();
 const VISION_MODEL = (process.env.PM_VISION_MODEL || '').trim();
@@ -917,7 +919,14 @@ function streamRequestToTempFile(req, tmpPath, maxBytes) {
   });
 }
 
-function serveValidatedFile(req, res, full, allowedRootDir, cacheControl = 'private, max-age=2592000, immutable') {
+function serveValidatedFile(
+  req,
+  res,
+  full,
+  allowedRootDir,
+  cacheControl = 'private, max-age=2592000, immutable',
+  extraHeaders = null
+) {
   const resolvedRoot = path.resolve(allowedRootDir);
   const resolvedFull = path.resolve(full);
   if (!resolvedFull.startsWith(resolvedRoot + path.sep) || !fs.existsSync(resolvedFull)) {
@@ -928,6 +937,7 @@ function serveValidatedFile(req, res, full, allowedRootDir, cacheControl = 'priv
   const stat = fs.statSync(resolvedFull);
   const totalSize = stat.size;
   const rangeHdr = req.headers.range;
+  const extra = extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {};
 
   if (rangeHdr && /^bytes=\d*-\d*$/.test(rangeHdr.trim())) {
     const [rawStart, rawEnd] = rangeHdr.trim().replace(/^bytes=/, '').split('-');
@@ -939,7 +949,7 @@ function serveValidatedFile(req, res, full, allowedRootDir, cacheControl = 'priv
       end = totalSize - 1;
     }
     if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= totalSize) {
-      res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+      res.writeHead(416, { 'Content-Range': `bytes */${totalSize}`, ...extra });
       return res.end();
     }
     end = Math.min(end, totalSize - 1);
@@ -951,6 +961,7 @@ function serveValidatedFile(req, res, full, allowedRootDir, cacheControl = 'priv
       'Content-Length': chunkLen,
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': cacheControl,
+      ...extra,
     });
     if (req.method === 'HEAD') return res.end();
     return fs.createReadStream(resolvedFull, { start, end }).pipe(res);
@@ -962,6 +973,7 @@ function serveValidatedFile(req, res, full, allowedRootDir, cacheControl = 'priv
     'Accept-Ranges': 'bytes',
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': cacheControl,
+    ...extra,
   });
   if (req.method === 'HEAD') return res.end();
   fs.createReadStream(resolvedFull).pipe(res);
@@ -1308,7 +1320,7 @@ async function hydrateColdBlob(blob) {
   }
 }
 
-async function proxyColdBlobStream(req, res, blob) {
+async function proxyColdBlobStream(req, res, blob, extraHeaders = null, cacheControl = 'private, max-age=86400') {
   if (!COLD_BRIDGE_URL) {
     return sendJson(res, 503, { error: '超大冷视频回源桥未配置（PM_COLD_BRIDGE_URL）' });
   }
@@ -1327,7 +1339,8 @@ async function proxyColdBlobStream(req, res, blob) {
     'Accept-Ranges': 'bytes',
     'X-Content-Type-Options': 'nosniff',
     'X-Storage-Tier': 'cold-stream',
-    'Cache-Control': 'private, max-age=86400',
+    'Cache-Control': cacheControl,
+    ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
   };
   for (const h of ['content-length', 'content-range']) {
     const v = upstream.headers.get(h);
@@ -1347,6 +1360,209 @@ async function proxyColdBlobStream(req, res, blob) {
   } finally {
     if (!res.writableEnded) res.end();
   }
+}
+
+// ==================== Public Image Host (图床外链) Helpers ====================
+
+const PUBLIC_IMAGE_CORS_HEADERS = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+  'Cross-Origin-Resource-Policy': 'cross-origin',
+  'Content-Disposition': 'inline',
+};
+
+function resolveRequestOrigin(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || 'http').split(',')[0].trim() || 'http';
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || `127.0.0.1:${PORT}`).split(',')[0].trim();
+  return `${proto}://${host}`;
+}
+
+function resolveShareTargetItem(libId, itemId) {
+  const cleanLib = String(libId || '').trim();
+  const cleanId = String(itemId || '').trim().toLowerCase();
+  if (!cleanLib || !cleanId) return null;
+
+  const dbRow = usersStore.db.getLibraryItem(cleanLib, cleanId);
+  if (dbRow) {
+    const libObj = usersStore.getLibrary(cleanLib);
+    const isPriv = dbRow.scope === 'private_family' || cleanLib === LIB_LEGACY_PRIVATE || libObj?.kind === 'legacy_private';
+    return {
+      origin: 'lib',
+      library_id: cleanLib,
+      item_id: cleanId,
+      row: dbRow,
+      is_private: isPriv,
+      media_kind: dbRow.media_kind || 'image',
+      ext: String(dbRow.ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg',
+      mime: dbRow.mime || EXT_MIME_MAP[dbRow.ext || 'jpg'] || 'image/jpeg',
+      title: String(dbRow.summary || dbRow.orig_name || dbRow.folder || cleanId).trim().slice(0, 80),
+      thumb_url: `/media/lib/${cleanLib}/thumbs/${cleanId}.jpg`,
+    };
+  }
+
+  if (cleanLib === LIB_LEGACY_SAMPLES || cleanLib === LIB_LEGACY_PRIVATE) {
+    if (usersStore.isLegacyItemDeleted(cleanId)) return null;
+    const legacyMeta = findLegacyItemMeta(cleanLib, cleanId);
+    if (!legacyMeta) return null;
+    const isPriv = cleanLib === LIB_LEGACY_PRIVATE;
+    const mediaPrefix = isPriv ? '/media/private' : '/media/samples';
+    const ext = String(legacyMeta.ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+    return {
+      origin: 'legacy',
+      library_id: cleanLib,
+      item_id: cleanId,
+      row: legacyMeta,
+      is_private: isPriv,
+      media_kind: legacyMeta.media_kind || 'image',
+      ext,
+      mime: legacyMeta.mime || EXT_MIME_MAP[ext] || 'image/jpeg',
+      title: String(legacyMeta.summary || legacyMeta.orig_name || legacyMeta.folder || cleanId).trim().slice(0, 80),
+      thumb_url: `${mediaPrefix}/thumbs/${cleanId}.jpg`,
+    };
+  }
+
+  return null;
+}
+
+function resolveShareDeliveryFormat(target, variant) {
+  const cleanVariant = variant === 'original' ? 'original' : 'preview';
+  if (cleanVariant === 'preview' && target.media_kind === 'image') {
+    if (target.origin === 'legacy') {
+      return { variant: 'preview', ext: 'jpg', mime: 'image/jpeg' };
+    }
+    const pv = usersStore.resolvePreviewFile(target.library_id, target.item_id);
+    if (pv) {
+      return { variant: 'preview', ext: 'jpg', mime: 'image/jpeg' };
+    }
+  }
+  return {
+    variant: cleanVariant,
+    ext: target.ext || 'jpg',
+    mime: target.mime || EXT_MIME_MAP[target.ext || 'jpg'] || 'image/jpeg',
+  };
+}
+
+function sanitizeAltText(raw) {
+  return String(raw || 'image')
+    .replace(/[\r\n\[\]()<>"'`]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 60) || 'image';
+}
+
+function formatPublicSharePayload(share, req, target = null) {
+  const reqOrigin = resolveRequestOrigin(req);
+  const publicBase = PUBLIC_IMAGE_BASE_URL || reqOrigin;
+  const cnBase = CN_IMAGE_BASE_URL || reqOrigin;
+  const ext = share.ext || 'jpg';
+  const relPath = `/i/${share.code}.${ext}`;
+  const url = `${publicBase}${relPath}`;
+  const cnUrl = `${cnBase}${relPath}`;
+  const alt = sanitizeAltText(share.title || target?.title || share.item_id);
+  const resolvedTarget = target || resolveShareTargetItem(share.library_id, share.item_id);
+  const thumbUrl = resolvedTarget?.thumb_url || (
+    share.library_id === LIB_LEGACY_PRIVATE
+      ? `/media/private/thumbs/${share.item_id}.jpg`
+      : share.library_id === LIB_LEGACY_SAMPLES
+        ? `/media/samples/thumbs/${share.item_id}.jpg`
+        : `/media/lib/${share.library_id}/thumbs/${share.item_id}.jpg`
+  );
+  return {
+    code: share.code,
+    library_id: share.library_id,
+    item_id: share.item_id,
+    variant: share.variant,
+    ext,
+    mime: share.mime,
+    is_private: Boolean(share.is_private_item),
+    title: share.title || resolvedTarget?.title || share.item_id,
+    expires_at: Number(share.expires_at || 0),
+    hit_count: Number(share.hit_count || 0),
+    last_hit_at: Number(share.last_hit_at || 0),
+    created_at: Number(share.created_at || 0),
+    path: relPath,
+    url,
+    cn_url: cnUrl,
+    markdown: `![${alt}](${url})`,
+    html: `<img src="${url}" alt="${alt}" />`,
+    bbcode: `[img]${url}[/img]`,
+    cn_markdown: `![${alt}](${cnUrl})`,
+    thumb_url: thumbUrl,
+    exists: Boolean(resolvedTarget),
+  };
+}
+
+async function servePublicShareMedia(req, res, share) {
+  const target = resolveShareTargetItem(share.library_id, share.item_id);
+  if (!target) {
+    return sendJson(res, 404, { error: 'Shared media no longer exists' });
+  }
+
+  let cacheControl = 'public, max-age=31536000, immutable';
+  if (share.expires_at > 0) {
+    const remainSec = Math.floor((share.expires_at - Date.now()) / 1000);
+    if (remainSec <= 0) {
+      return sendJson(res, 404, { error: 'Shared link expired' });
+    }
+    const edgeTtl = Math.max(60, Math.min(3600, remainSec));
+    cacheControl = `public, max-age=${edgeTtl}, s-maxage=${edgeTtl}`;
+  }
+
+  if (req.method === 'GET') {
+    try {
+      usersStore.db.recordPublicShareHit(share.code);
+    } catch {}
+  }
+
+  if (target.origin === 'legacy') {
+    const isPriv = target.library_id === LIB_LEGACY_PRIVATE;
+    const root = isPriv ? PRIVATE_ROOT : SAMPLES_ROOT;
+    const bucket = isPriv ? 'private' : 'samples';
+    if (share.variant === 'original' && target.row?.sha256 && COLD_BRIDGE_URL) {
+      const hydrated = await hydrateLegacyOriginal(target.row, bucket);
+      if (hydrated) {
+        return serveValidatedFile(req, res, hydrated, getLegacyCacheRoot(bucket), cacheControl, PUBLIC_IMAGE_CORS_HEADERS);
+      }
+    }
+    const prevPath = path.join(root, 'previews', `${target.item_id}.jpg`);
+    return serveValidatedFile(req, res, prevPath, root, cacheControl, PUBLIC_IMAGE_CORS_HEADERS);
+  }
+
+  // Custom / DB-backed library item
+  if (share.variant === 'preview' && target.media_kind === 'image') {
+    const pv = usersStore.resolvePreviewFile(target.library_id, target.item_id);
+    if (pv) {
+      return serveValidatedFile(req, res, pv.filePath, pv.rootDir, cacheControl, PUBLIC_IMAGE_CORS_HEADERS);
+    }
+  }
+
+  const origRes = usersStore.resolveOriginalAsset(target.library_id, target.item_id);
+  if (origRes.status === 'hot' && origRes.filePath) {
+    return serveValidatedFile(req, res, origRes.filePath, origRes.rootDir, cacheControl, PUBLIC_IMAGE_CORS_HEADERS);
+  }
+  if (origRes.status === 'cold' && origRes.blob) {
+    if (!COLD_BRIDGE_URL) {
+      return sendJson(res, 503, { error: 'Original file is in cold storage and bridge is offline' });
+    }
+    try {
+      if (Number(origRes.blob.size_bytes || 0) > HYDRATE_MAX_BYTES) {
+        return await proxyColdBlobStream(req, res, origRes.blob, PUBLIC_IMAGE_CORS_HEADERS, cacheControl);
+      }
+      const hydratedPath = await hydrateColdBlob(origRes.blob);
+      return serveValidatedFile(req, res, hydratedPath, usersStore.db.blobsDir, cacheControl, PUBLIC_IMAGE_CORS_HEADERS);
+    } catch (err) {
+      return sendJson(res, err?.statusCode || 502, { error: err?.message || 'Failed to hydrate cold original' });
+    }
+  }
+
+  const libRoot = usersStore.getCustomLibMediaRoot(target.library_id);
+  if (libRoot) {
+    const directOrig = path.join(libRoot, 'originals', `${target.item_id}.${target.ext}`);
+    if (fs.existsSync(directOrig)) {
+      return serveValidatedFile(req, res, directOrig, libRoot, cacheControl, PUBLIC_IMAGE_CORS_HEADERS);
+    }
+  }
+  return sendJson(res, 404, { error: 'Shared media file not found' });
 }
 
 function resolveTaggingMediaFile(libId, assetId, variant = 'auto') {
@@ -1540,7 +1756,33 @@ export function createAppServer() {
           max_upload_bytes: MAX_UPLOAD_BYTES,
           single_upload_max_bytes: SINGLE_UPLOAD_MAX_BYTES,
           cold_bridge_configured: Boolean(COLD_BRIDGE_URL),
+          public_image_host_configured: Boolean(PUBLIC_IMAGE_BASE_URL),
         });
+      }
+
+      // Unauthenticated Public Image Host delivery: GET/HEAD/OPTIONS /i/<code.ext>
+      const mPublicImg = pathname.match(/^\/i\/([a-zA-Z0-9]{10,20})(?:\.([a-z0-9]{2,6}))?$/i);
+      if (mPublicImg) {
+        if (req.method === 'OPTIONS') {
+          res.writeHead(204, { ...PUBLIC_IMAGE_CORS_HEADERS, 'Access-Control-Max-Age': '86400' });
+          return res.end();
+        }
+        if (req.method === 'GET' || req.method === 'HEAD') {
+          const code = mPublicImg[1];
+          const reqExt = (mPublicImg[2] || '').toLowerCase();
+          const share = usersStore.db.getPublicShareByCode(code);
+          if (!share || share.revoked_at > 0) {
+            return sendJson(res, 404, { error: 'Image link not found or revoked' });
+          }
+          if (share.expires_at > 0 && Date.now() > share.expires_at) {
+            return sendJson(res, 404, { error: 'Image link expired' });
+          }
+          if (reqExt && reqExt !== String(share.ext || '').toLowerCase()) {
+            return sendJson(res, 404, { error: 'Image link extension mismatch' });
+          }
+          return await servePublicShareMedia(req, res, share);
+        }
+        return sendJson(res, 405, { error: 'Method not allowed' });
       }
 
       if (pathname === '/login' && req.method === 'GET') {
@@ -1914,6 +2156,9 @@ export function createAppServer() {
         const legacyMeta = findLegacyItemMeta(mDelItem[1], mDelItem[2]);
         const resDel = usersStore.deleteItemFromLibrary(auth, mDelItem[1], mDelItem[2], legacyMeta);
         if (!resDel.ok) return sendJson(res, resDel.status, { ok: false, error: resDel.error });
+        try {
+          usersStore.db.revokePublicSharesForItem(mDelItem[1], mDelItem[2]);
+        } catch {}
         return sendJson(res, 200, resDel);
       }
 
@@ -1931,6 +2176,9 @@ export function createAppServer() {
           if (r.ok) {
             deleted++;
             if (r.trash_id) trashIds.push(r.trash_id);
+            try {
+              usersStore.db.revokePublicSharesForItem(entry?.library_id, entry?.item_id);
+            } catch {}
           } else {
             failed++;
             errors.push(r.error);
@@ -1945,6 +2193,126 @@ export function createAppServer() {
           trash_ids: trashIds,
           error: errors[0] || '',
         });
+      }
+
+      // ==================== Public Image Host Management (/api/shares) ====================
+
+      if (pathname === '/api/shares' && req.method === 'GET') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令不支持管理图床外链' });
+        }
+        const limit = Math.min(300, Math.max(1, Number(urlObj.searchParams.get('limit') || 200)));
+        const rows = usersStore.db.listPublicSharesByOwner(auth.userId, { limit });
+        const reqOrigin = resolveRequestOrigin(req);
+        const shares = rows.map((row) => formatPublicSharePayload(row, req));
+        return sendJson(res, 200, {
+          ok: true,
+          public_base_url: PUBLIC_IMAGE_BASE_URL || reqOrigin,
+          cn_base_url: CN_IMAGE_BASE_URL || reqOrigin,
+          global_cdn_configured: Boolean(PUBLIC_IMAGE_BASE_URL),
+          total: shares.length,
+          shares,
+        });
+      }
+
+      if (pathname === '/api/shares' && req.method === 'POST') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令不支持创建图床外链' });
+        }
+        let body = {};
+        try {
+          body = JSON.parse((await readBody(req, 128 * 1024)) || '{}');
+        } catch {
+          return sendJson(res, 400, { ok: false, error: '请求体 JSON 格式错误' });
+        }
+
+        const rawItems = Array.isArray(body.items) && body.items.length > 0
+          ? body.items.slice(0, 50)
+          : (body.library_id && (body.item_id || body.id))
+            ? [{ library_id: body.library_id, item_id: body.item_id || body.id }]
+            : [];
+        if (rawItems.length === 0) {
+          return sendJson(res, 400, { ok: false, error: '请提供至少 1 张需要生成外链的图片' });
+        }
+
+        const variant = String(body.variant || 'preview').trim().toLowerCase() === 'original' ? 'original' : 'preview';
+        const expiresDaysRaw = Number(body.expires_days ?? 0);
+        const expiresDays = Number.isFinite(expiresDaysRaw) && expiresDaysRaw > 0
+          ? Math.min(3650, Math.floor(expiresDaysRaw))
+          : 0;
+        const expiresAt = body.expires_at !== undefined && Number(body.expires_at) > 0
+          ? Number(body.expires_at)
+          : (expiresDays > 0 ? Date.now() + expiresDays * 24 * 60 * 60 * 1000 : 0);
+        const confirmPrivate = Boolean(body.confirm_private);
+
+        // Pre-validate access & private-item explicit confirmation across the batch
+        const resolvedList = [];
+        for (const entry of rawItems) {
+          const libId = String(entry?.library_id || '').trim();
+          const itemId = String(entry?.item_id || entry?.id || '').trim().toLowerCase();
+          if (!libId || !itemId) {
+            return sendJson(res, 400, { ok: false, error: '缺少 library_id 或 item_id' });
+          }
+          if (!usersStore.canUserReadLibrary(auth, libId)) {
+            return sendJson(res, 403, { ok: false, error: '无权访问所选图库' });
+          }
+          const target = resolveShareTargetItem(libId, itemId);
+          if (!target) {
+            return sendJson(res, 404, { ok: false, error: `图片不存在或已删除（${itemId}）` });
+          }
+          if (target.is_private && !canAccessPrivate) {
+            return sendJson(res, 403, { ok: false, error: '当前账号无权访问私密图库' });
+          }
+          if (target.is_private && !confirmPrivate) {
+            return sendJson(res, 400, {
+              ok: false,
+              require_private_confirm: true,
+              error: '所选内容包含私密/家庭图库图片，公开外链任何人都可直接访问，请二次确认后生成',
+            });
+          }
+          resolvedList.push(target);
+        }
+
+        const shares = [];
+        for (const target of resolvedList) {
+          const fmt = resolveShareDeliveryFormat(target, variant);
+          const { share, reused } = usersStore.db.createOrUpdatePublicShare({
+            ownerUserId: auth.userId,
+            libraryId: target.library_id,
+            itemId: target.item_id,
+            variant: fmt.variant,
+            ext: fmt.ext,
+            mime: fmt.mime,
+            isPrivateItem: target.is_private,
+            title: target.title,
+            expiresAt,
+          });
+          shares.push({
+            ...formatPublicSharePayload(share, req, target),
+            reused,
+          });
+        }
+
+        const reqOrigin = resolveRequestOrigin(req);
+        return sendJson(res, 200, {
+          ok: true,
+          public_base_url: PUBLIC_IMAGE_BASE_URL || reqOrigin,
+          cn_base_url: CN_IMAGE_BASE_URL || reqOrigin,
+          global_cdn_configured: Boolean(PUBLIC_IMAGE_BASE_URL),
+          count: shares.length,
+          share: shares[0],
+          shares,
+        });
+      }
+
+      const mShareOne = pathname.match(/^\/api\/shares\/([a-zA-Z0-9]{10,20})$/);
+      if (mShareOne && req.method === 'DELETE') {
+        if (auth.role === 'staff') {
+          return sendJson(res, 403, { ok: false, error: '只读口令不支持撤销图床外链' });
+        }
+        const r = usersStore.db.revokePublicShare(mShareOne[1], auth.userId, auth.isOwner);
+        if (!r.ok) return sendJson(res, r.status || 404, { ok: false, error: r.error });
+        return sendJson(res, 200, r);
       }
 
       // Cross-library lossless Copy / Move: POST /api/items/transfer

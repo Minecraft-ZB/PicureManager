@@ -120,6 +120,41 @@ data class AiTestResult(
     val error: String = "",
 )
 
+data class PublicShareInfo(
+    val code: String,
+    val libraryId: String,
+    val itemId: String,
+    val variant: String,
+    val ext: String,
+    val mime: String,
+    val isPrivate: Boolean,
+    val title: String,
+    val expiresAt: Long,
+    val hitCount: Int,
+    val lastHitAt: Long,
+    val createdAt: Long,
+    val path: String,
+    val url: String,
+    val cnUrl: String,
+    val markdown: String,
+    val html: String,
+    val bbcode: String,
+    val cnMarkdown: String,
+    val thumbUrl: String,
+    val exists: Boolean,
+    val reused: Boolean = false,
+)
+
+data class PublicSharesResponse(
+    val ok: Boolean,
+    val publicBaseUrl: String,
+    val cnBaseUrl: String,
+    val globalCdnConfigured: Boolean,
+    val shares: List<PublicShareInfo>,
+    val requirePrivateConfirm: Boolean = false,
+    val error: String = "",
+)
+
 data class StatsResponse(
     val sampleActive: Int,
     val privateActive: Int,
@@ -1566,6 +1601,114 @@ object ApiClient {
             throw IllegalStateException(j.optString("error").ifBlank { "重置失败（HTTP $code）" })
         }
         return j.optInt("reset_count", 0)
+    }
+
+    // ==================== V3 Stage 3.6: Global + CN Public Image Host (图床外链) ====================
+
+    private fun parsePublicShare(o: JSONObject): PublicShareInfo {
+        return PublicShareInfo(
+            code = o.optString("code"),
+            libraryId = o.optString("library_id"),
+            itemId = o.optString("item_id"),
+            variant = o.optString("variant", "preview"),
+            ext = o.optString("ext", "jpg"),
+            mime = o.optString("mime", "image/jpeg"),
+            isPrivate = o.optBoolean("is_private", false),
+            title = o.optString("title", ""),
+            expiresAt = o.optLong("expires_at", 0L),
+            hitCount = o.optInt("hit_count", 0),
+            lastHitAt = o.optLong("last_hit_at", 0L),
+            createdAt = o.optLong("created_at", 0L),
+            path = o.optString("path", ""),
+            url = o.optString("url", ""),
+            cnUrl = o.optString("cn_url", ""),
+            markdown = o.optString("markdown", ""),
+            html = o.optString("html", ""),
+            bbcode = o.optString("bbcode", ""),
+            cnMarkdown = o.optString("cn_markdown", ""),
+            thumbUrl = o.optString("thumb_url", ""),
+            exists = o.optBoolean("exists", true),
+            reused = o.optBoolean("reused", false),
+        )
+    }
+
+    fun createPublicShares(
+        serverUrl: String,
+        token: String,
+        items: List<Pair<String, String>>,
+        variant: String = "preview",
+        expiresDays: Int = 0,
+        confirmPrivate: Boolean = false,
+    ): PublicSharesResponse {
+        val arr = JSONArray()
+        for ((libId, itemId) in items) {
+            if (libId.isNotBlank() && itemId.isNotBlank()) {
+                arr.put(JSONObject().put("library_id", libId).put("item_id", itemId))
+            }
+        }
+        val payload = JSONObject()
+            .put("items", arr)
+            .put("variant", variant)
+            .put("expires_days", expiresDays)
+            .put("confirm_private", confirmPrivate)
+        val (code, j) = postJson("$serverUrl/api/shares", token, payload)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            return PublicSharesResponse(
+                ok = false,
+                publicBaseUrl = "",
+                cnBaseUrl = "",
+                globalCdnConfigured = false,
+                shares = emptyList(),
+                requirePrivateConfirm = j.optBoolean("require_private_confirm", false),
+                error = j.optString("error").ifBlank { "生成外链失败（HTTP $code）" },
+            )
+        }
+        val out = mutableListOf<PublicShareInfo>()
+        val sArr = j.optJSONArray("shares")
+        if (sArr != null) {
+            for (i in 0 until sArr.length()) {
+                val obj = sArr.optJSONObject(i) ?: continue
+                out.add(parsePublicShare(obj))
+            }
+        }
+        return PublicSharesResponse(
+            ok = true,
+            publicBaseUrl = j.optString("public_base_url", ""),
+            cnBaseUrl = j.optString("cn_base_url", ""),
+            globalCdnConfigured = j.optBoolean("global_cdn_configured", false),
+            shares = out,
+        )
+    }
+
+    fun listPublicShares(serverUrl: String, token: String, limit: Int = 200): PublicSharesResponse {
+        val (code, j) = jsonRequest("GET", "$serverUrl/api/shares?limit=$limit", token)
+        if (code !in 200..299 || !j.optBoolean("ok", false)) {
+            throw IllegalStateException(j.optString("error").ifBlank { "获取图床外链列表失败（HTTP $code）" })
+        }
+        val out = mutableListOf<PublicShareInfo>()
+        val sArr = j.optJSONArray("shares")
+        if (sArr != null) {
+            for (i in 0 until sArr.length()) {
+                val obj = sArr.optJSONObject(i) ?: continue
+                out.add(parsePublicShare(obj))
+            }
+        }
+        return PublicSharesResponse(
+            ok = true,
+            publicBaseUrl = j.optString("public_base_url", ""),
+            cnBaseUrl = j.optString("cn_base_url", ""),
+            globalCdnConfigured = j.optBoolean("global_cdn_configured", false),
+            shares = out,
+        )
+    }
+
+    fun revokePublicShare(serverUrl: String, token: String, shareCode: String): Pair<Boolean, String> {
+        val (code, j) = jsonRequest("DELETE", "$serverUrl/api/shares/$shareCode", token)
+        return if (code in 200..299 && j.optBoolean("ok", false)) {
+            Pair(true, "")
+        } else {
+            Pair(false, j.optString("error").ifBlank { "撤销外链失败（HTTP $code）" })
+        }
     }
 
     fun getCachedBitmap(cacheKey: String): Bitmap? = memCache.get(cacheKey)

@@ -33,8 +33,10 @@ jobs:
         run: |
           node --check services/picture-api/server.mjs
           node --check services/picture-api/ai_search.mjs
+          node --check services/picture-api/storage_db.mjs
           node --check src/search/fuzzy_search.mjs
           node tests/test_v3_stage35_ai_search.mjs
+          node tests/test_v3_stage36_image_host.mjs
           node -e "
             const fs = require('node:fs');
             const html = fs.readFileSync('services/picture-api/public/index.html', 'utf8');

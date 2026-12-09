@@ -178,6 +178,25 @@ export class StorageDb {
         k TEXT PRIMARY KEY,
         v TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS public_shares (
+        code TEXT PRIMARY KEY,
+        owner_user_id TEXT NOT NULL,
+        library_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        variant TEXT NOT NULL DEFAULT 'preview',
+        ext TEXT NOT NULL DEFAULT 'jpg',
+        mime TEXT NOT NULL DEFAULT 'image/jpeg',
+        is_private_item INTEGER NOT NULL DEFAULT 0,
+        title TEXT NOT NULL DEFAULT '',
+        expires_at INTEGER NOT NULL DEFAULT 0,
+        hit_count INTEGER NOT NULL DEFAULT 0,
+        last_hit_at INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        revoked_at INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_public_shares_owner ON public_shares(owner_user_id, revoked_at, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_public_shares_item ON public_shares(library_id, item_id, variant, revoked_at);
     `);
 
     // Ensure V3 Stage 2 / Stage 3 columns exist on pre-existing SQLite databases
@@ -1540,6 +1559,169 @@ export class StorageDb {
     return { eligible, pending };
   }
 
+  // ==================== Public Image Host Shares (图床外链) ====================
+
+  _generateShareCode(len = 12) {
+    const alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    const bytes = crypto.randomBytes(len);
+    let out = '';
+    for (let i = 0; i < len; i++) {
+      out += alphabet[bytes[i] % alphabet.length];
+    }
+    return out;
+  }
+
+  _formatShareRow(row) {
+    if (!row) return null;
+    return {
+      code: row.code,
+      owner_user_id: row.owner_user_id,
+      library_id: row.library_id,
+      item_id: row.item_id,
+      variant: row.variant === 'original' ? 'original' : 'preview',
+      ext: row.ext || 'jpg',
+      mime: row.mime || 'image/jpeg',
+      is_private_item: Boolean(row.is_private_item),
+      title: row.title || '',
+      expires_at: Number(row.expires_at || 0),
+      hit_count: Number(row.hit_count || 0),
+      last_hit_at: Number(row.last_hit_at || 0),
+      created_at: Number(row.created_at || 0),
+      revoked_at: Number(row.revoked_at || 0),
+    };
+  }
+
+  createOrUpdatePublicShare({
+    ownerUserId,
+    libraryId,
+    itemId,
+    variant = 'preview',
+    ext = 'jpg',
+    mime = 'image/jpeg',
+    isPrivateItem = false,
+    title = '',
+    expiresAt = 0,
+  }) {
+    const cleanVariant = variant === 'original' ? 'original' : 'preview';
+    const cleanExt = String(ext || 'jpg').replace(/[^a-z0-9]/gi, '').toLowerCase() || 'jpg';
+    const cleanMime = String(mime || 'image/jpeg').trim() || 'image/jpeg';
+    const cleanTitle = String(title || '').trim().slice(0, 120);
+    const cleanExpires = Math.max(0, Number(expiresAt || 0));
+    const now = Date.now();
+
+    const existing = this.db.prepare(`
+      SELECT * FROM public_shares
+      WHERE owner_user_id = ? AND library_id = ? AND item_id = ? AND variant = ? AND revoked_at = 0
+      ORDER BY created_at DESC
+      LIMIT 1
+    `).get(ownerUserId, libraryId, itemId, cleanVariant);
+
+    if (existing && (Number(existing.expires_at || 0) === 0 || Number(existing.expires_at || 0) > now)) {
+      this.db.prepare(`
+        UPDATE public_shares
+        SET ext = ?, mime = ?, is_private_item = ?, title = ?, expires_at = ?
+        WHERE code = ?
+      `).run(cleanExt, cleanMime, isPrivateItem ? 1 : 0, cleanTitle, cleanExpires, existing.code);
+      const updated = this.db.prepare('SELECT * FROM public_shares WHERE code = ?').get(existing.code);
+      return { share: this._formatShareRow(updated), reused: true };
+    }
+
+    // Mark stale expired rows revoked before inserting a fresh link
+    if (existing && Number(existing.expires_at || 0) > 0 && Number(existing.expires_at || 0) <= now) {
+      this.db.prepare('UPDATE public_shares SET revoked_at = ? WHERE code = ?').run(now, existing.code);
+    }
+
+    const insertStmt = this.db.prepare(`
+      INSERT INTO public_shares (
+        code, owner_user_id, library_id, item_id, variant, ext, mime,
+        is_private_item, title, expires_at, hit_count, last_hit_at, created_at, revoked_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, 0)
+    `);
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const code = this._generateShareCode(12);
+      try {
+        insertStmt.run(
+          code,
+          ownerUserId,
+          libraryId,
+          itemId,
+          cleanVariant,
+          cleanExt,
+          cleanMime,
+          isPrivateItem ? 1 : 0,
+          cleanTitle,
+          cleanExpires,
+          now
+        );
+        const created = this.db.prepare('SELECT * FROM public_shares WHERE code = ?').get(code);
+        return { share: this._formatShareRow(created), reused: false };
+      } catch (err) {
+        if (attempt === 5) throw err;
+      }
+    }
+    throw new Error('Failed to generate unique share code');
+  }
+
+  getPublicShareByCode(code) {
+    const clean = String(code || '').trim();
+    if (!/^[a-zA-Z0-9]{10,20}$/.test(clean)) return null;
+    const row = this.db.prepare('SELECT * FROM public_shares WHERE code = ?').get(clean);
+    return this._formatShareRow(row);
+  }
+
+  listPublicSharesByOwner(ownerUserId, { limit = 200, includeExpired = false } = {}) {
+    const lim = Math.min(500, Math.max(1, Number(limit || 200)));
+    const now = Date.now();
+    const rows = includeExpired
+      ? this.db.prepare(`
+          SELECT * FROM public_shares
+          WHERE owner_user_id = ? AND revoked_at = 0
+          ORDER BY created_at DESC
+          LIMIT ?
+        `).all(ownerUserId, lim)
+      : this.db.prepare(`
+          SELECT * FROM public_shares
+          WHERE owner_user_id = ? AND revoked_at = 0 AND (expires_at = 0 OR expires_at > ?)
+          ORDER BY created_at DESC
+          LIMIT ?
+        `).all(ownerUserId, now, lim);
+    return rows.map((r) => this._formatShareRow(r));
+  }
+
+  recordPublicShareHit(code) {
+    const clean = String(code || '').trim();
+    if (!clean) return;
+    this.db.prepare(`
+      UPDATE public_shares
+      SET hit_count = hit_count + 1, last_hit_at = ?
+      WHERE code = ? AND revoked_at = 0
+    `).run(Date.now(), clean);
+  }
+
+  revokePublicShare(code, ownerUserId, isOwner = false) {
+    const clean = String(code || '').trim();
+    const row = this.db.prepare('SELECT * FROM public_shares WHERE code = ?').get(clean);
+    if (!row) return { ok: false, status: 404, error: '外链不存在' };
+    if (!isOwner && row.owner_user_id !== ownerUserId) {
+      return { ok: false, status: 403, error: '无权撤销他人的图床外链' };
+    }
+    if (Number(row.revoked_at || 0) > 0) {
+      return { ok: true, code: clean, already_revoked: true };
+    }
+    this.db.prepare('UPDATE public_shares SET revoked_at = ? WHERE code = ?').run(Date.now(), clean);
+    return { ok: true, code: clean, already_revoked: false };
+  }
+
+  revokePublicSharesForItem(libraryId, itemId) {
+    const res = this.db.prepare(`
+      UPDATE public_shares
+      SET revoked_at = ?
+      WHERE library_id = ? AND item_id = ? AND revoked_at = 0
+    `).run(Date.now(), String(libraryId || ''), String(itemId || ''));
+    return Number(res.changes || 0);
+  }
+
   exportSnapshot() {
     return {
       exported_at: new Date().toISOString(),
@@ -1551,6 +1733,7 @@ export class StorageDb {
       })),
       legacy_item_prefs: this.db.prepare('SELECT * FROM legacy_item_prefs').all(),
       quick_tags: this.db.prepare('SELECT * FROM quick_tags').all(),
+      public_shares: this.db.prepare('SELECT * FROM public_shares').all(),
     };
   }
 }
