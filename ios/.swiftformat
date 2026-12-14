@@ -1,0 +1,14 @@
+# SwiftFormat 0.64.8 configuration — aligned with Swift 6 + SwiftUI
+--swiftversion 6.0
+--indent 4
+--maxwidth 120
+--wraparguments before-first
+--wrapparameters before-first
+--wrapcollections before-first
+--closingparen balanced
+--stripunusedargs closure-only
+--self remove
+--importgrouping alpha
+--commas always
+--disable trailingCommas,wrapMultilineStatementBraces,redundantSelf
+--exclude build,dist,PictureManager.xcodeproj,Packages/PictureManagerCore/.build

@@ -1,0 +1,48 @@
+# SwiftLint 0.65.1 configuration — pragmatic Swift 6 + SwiftUI rules
+included:
+  - App/Sources
+  - Extensions/Keyboard/Sources
+  - Packages/PictureManagerCore/Sources
+  - Packages/PictureManagerCore/Tests
+  - Tests
+  - UITests
+
+excluded:
+  - build
+  - dist
+  - PictureManager.xcodeproj
+  - Packages/PictureManagerCore/.build
+
+disabled_rules:
+  - trailing_comma
+  - identifier_name
+  - nesting
+  - function_parameter_count
+  - large_tuple
+  - cyclomatic_complexity
+  - function_body_length
+  - type_body_length
+  - file_length
+  - line_length
+  - opening_brace
+  - todo
+  - switch_case_alignment
+  - multiple_closures_with_trailing_closure
+  - sorted_enum_cases
+  - inclusive_language
+  - redundant_string_enum_value
+
+opt_in_rules:
+  - empty_count
+  - empty_string
+  - force_unwrapping
+  - implicitly_unwrapped_optional
+  - unneeded_parentheses_in_closure_argument
+
+force_cast: error
+force_try: warning
+force_unwrapping: warning
+implicitly_unwrapped_optional: warning
+unused_closure_parameter: warning
+vertical_whitespace:
+  max_empty_lines: 2

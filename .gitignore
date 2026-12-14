@@ -56,3 +56,13 @@ build/
 Thumbs.db
 
 .mcp-trash/
+
+# iOS build & local tooling outputs
+ios/build/
+ios/dist/
+*.ipa
+*.xcarchive
+*.xcuserdata/
+ios/Packages/PictureManagerCore/.build/
+ios/Packages/PictureManagerCore/.swiftpm/
+!ios/App/Assets.xcassets/**/*.png

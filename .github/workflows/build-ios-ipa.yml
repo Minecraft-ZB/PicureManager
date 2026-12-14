@@ -1,0 +1,99 @@
+name: Build iOS IPA & Verify Core
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    paths:
+      - 'ios/**'
+      - 'services/picture-api/**'
+      - '.github/workflows/build-ios-ipa.yml'
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Attach unsigned iOS IPA to GitHub Release'
+        required: false
+        default: 'false'
+        type: boolean
+      release_tag:
+        description: 'Release tag (e.g. v1.13.0-ios)'
+        required: false
+        default: 'v1.13.0-ios'
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-verify-ios:
+    name: Lint, Test & Build iOS IPA (arm64)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22 for local picture-api integration tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install XcodeGen & SwiftLint
+        run: brew install xcodegen swiftlint
+
+      - name: Run SwiftLint (strict)
+        run: swiftlint lint --strict --config ios/.swiftlint.yml ios/
+
+      - name: Run PictureManagerCore offline unit tests
+        run: swift test --package-path ios/Packages/PictureManagerCore
+
+      - name: Run real-backend integration tests against local picture-api
+        run: ./ios/scripts/run_integration_tests.sh
+
+      - name: Build zero-certificate unsigned arm64 Release IPA
+        run: ./ios/scripts/build_ipa.sh
+
+      - name: Optional signed IPA export (when Apple signing secrets are configured)
+        if: ${{ env.APPLE_TEAM_ID != '' && env.APPLE_P12_BASE64 != '' }}
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_P12_BASE64: ${{ secrets.APPLE_P12_BASE64 }}
+          APPLE_P12_PASSWORD: ${{ secrets.APPLE_P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          CERT_PATH="$RUNNER_TEMP/signing-cert.p12"
+          echo "$APPLE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "${KEYCHAIN_PASSWORD:-ci-temp-keychain}" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD:-ci-temp-keychain}" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          ./ios/scripts/build_ipa.sh --team "$APPLE_TEAM_ID" --export-method ad-hoc
+
+      - name: Upload iOS IPA & SHA-256 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: PictureManager-iOS-IPA
+          path: |
+            ios/dist/*.ipa
+            ios/dist/*.ipa.sha256
+          retention-days: 90
+
+      - name: Publish iOS IPA to GitHub Release (on v* tag or manual dispatch)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.create_release == true)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          name: PictureManager iOS ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          body: |
+            ### PictureManager (趣宝宝找图) iOS 客户端
+
+            - **零证书无签名安装**：下载 `PictureManager-iOS-v1.13.0-unsigned.ipa` 并核对 `.sha256`，支持通过 **TrollStore**、**AltStore**、**SideStore**、**Sideloadly** 或 **Xcode** 安装至 iOS 16.0+ 真机。
+            - **核心特性**：
+              - 原生 SwiftUI + UIKit 120Hz 暗色 Cupertino 图库（封面墙、2–5 列捏合相册网格、全屏查看器、GIF 逐帧解码与 AVPlayer Range 206 流式播放）；
+              - 极速找图工作台（21 快捷标签、中文语音搜图、私密 3 态防误发、微信三通道原图发送）；
+              - 系统自定义搜图键盘扩展（纯 UIKit 轻量化，严格遵守 Jetsam 内存预算，支持微信内直接搜图复制粘贴）；
+              - 本地相册原图无损同步（16 MiB 分片断点续传 + SHA-256 去重 + 30 天回收站 + 多图床外链管理）。
+          files: |
+            ios/dist/*.ipa
+            ios/dist/*.ipa.sha256
