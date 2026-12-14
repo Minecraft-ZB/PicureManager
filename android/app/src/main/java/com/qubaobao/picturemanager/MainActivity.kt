@@ -321,7 +321,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         homeRoot.addView(TextView(this).apply {
-            text = "取宝宝找图"
+            text = "趣宝宝找图"
             textSize = 28f
             letterSpacing = -0.02f
             setTextColor(UiKit.Colors.TEXT_PRIMARY)
@@ -417,7 +417,7 @@ class MainActivity : AppCompatActivity() {
         watcherRow = createPermRow {
             Toast.makeText(
                 this@MainActivity,
-                "请在列表找到「取宝宝找图 · 微信输入框只读感应」并开启；若开关变灰，请到应用详情右上角点“允许受限设置”",
+                "请在列表找到「趣宝宝找图 · 微信输入框只读感应」并开启；若开关变灰，请到应用详情右上角点“允许受限设置”",
                 Toast.LENGTH_LONG
             ).show()
             startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
@@ -3312,7 +3312,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (isXiaomiDevice() && !isMiuiAutostartAllowed()) {
-            Toast.makeText(this, "请打开「取宝宝找图助手」的自启动开关，防止小米省电策略杀掉无障碍", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "请打开「趣宝宝找图助手」的自启动开关，防止小米省电策略杀掉无障碍", Toast.LENGTH_LONG).show()
             try {
                 startActivity(
                     Intent().apply {

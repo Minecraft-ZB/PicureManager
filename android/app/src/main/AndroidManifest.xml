@@ -58,7 +58,7 @@
         <service
             android:name=".WeChatInputWatcherService"
             android:exported="true"
-            android:label="取宝宝找图 · 微信输入框只读感应"
+            android:label="趣宝宝找图 · 微信输入框只读感应"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />

@@ -516,7 +516,7 @@ class FloatingSearchService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val notif: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("取宝宝找图悬浮球运行中")
+            .setContentTitle("趣宝宝找图悬浮球运行中")
             .setContentText("点击屏幕右侧悬浮球即可随时搜图发微信")
             .setSmallIcon(android.R.drawable.ic_menu_search)
             .setContentIntent(pi)
@@ -1492,7 +1492,7 @@ class FloatingSearchService : Service() {
             setPadding(dp(2), 0, 0, dp(6))
         }
         val statTv = TextView(this).apply {
-            text = "取宝宝找图 · 加载中..."
+            text = "趣宝宝找图 · 加载中..."
             textSize = 13f
             setTextColor(Color.WHITE)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -2376,7 +2376,7 @@ class FloatingSearchService : Service() {
                         cachedFoldersScope = ""
                         updateMultiBarUi()
                         adapter?.notifyDataSetChanged()
-                        statusText?.text = "取宝宝找图 · ${currentTotalMatches}张"
+                        statusText?.text = "趣宝宝找图 · ${currentTotalMatches}张"
                         Toast.makeText(this, "✅ 已移入回收站（$deletedCount 项 · 保留30天）", Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(this, "删除失败：$errMsg", Toast.LENGTH_LONG).show()
@@ -2518,7 +2518,7 @@ class FloatingSearchService : Service() {
         currentLoadedQuery = query
         currentLoadedScope = scope
         currentLoadedFolders = folders
-        statusText?.text = "取宝宝找图 · 搜索中..."
+        statusText?.text = "趣宝宝找图 · 搜索中..."
 
         netPool.execute {
             try {
@@ -2529,7 +2529,7 @@ class FloatingSearchService : Service() {
                     currentTotalMatches = res.total
                     adapter?.notifyDataSetChanged()
                     gridRv?.scrollToPosition(0)
-                    statusText?.text = "取宝宝找图 · ${res.total}张 (${res.latencyMs}ms)"
+                    statusText?.text = "趣宝宝找图 · ${res.total}张 (${res.latencyMs}ms)"
                     val notes = (res.parsedNotes + res.residuals).joinToString(" · ")
                     val folderNote = if (folders.isNotEmpty()) "📁 ${folders.joinToString("、")}" else ""
                     intentText?.text = when {
@@ -2994,7 +2994,7 @@ class FloatingSearchService : Service() {
                             cachedFoldersScope = ""
                             updateMultiBarUi()
                             adapter?.notifyDataSetChanged()
-                            statusText?.text = "取宝宝找图 · ${currentTotalMatches}张"
+                            statusText?.text = "趣宝宝找图 · ${currentTotalMatches}张"
                             Toast.makeText(this, "✅ 已移入回收站（保留30天，可随时恢复）", Toast.LENGTH_SHORT).show()
 
                             MediaVideoPlayerView.stopAllGlobal()

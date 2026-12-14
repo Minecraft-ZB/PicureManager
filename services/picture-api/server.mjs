@@ -1735,7 +1735,7 @@ const LOGIN_HTML = `<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>取宝宝图库 · 邮箱 / 口令登录</title>
+<title>趣宝宝图库 · 邮箱 / 口令登录</title>
 <style>
   body { margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background:#0b0f17; color:#e6edf7; font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; }
   .box { width:92%; max-width:380px; background:#131926; border:1px solid #263147; border-radius:14px; padding:24px; }
@@ -1752,7 +1752,7 @@ const LOGIN_HTML = `<!DOCTYPE html>
 </head>
 <body>
 <div class="box">
-  <h1>取宝宝智能图库</h1>
+  <h1>趣宝宝智能图库</h1>
   <p>支持邮箱独立账号登录，或使用内部口令进入</p>
   <div class="tabs">
     <button type="button" class="tab active" id="tEmail">邮箱登录</button>
