@@ -14,6 +14,10 @@ import Foundation
 ///   all verified items into Photos "Recently Deleted" (30-day recovery), then prunes the ledger.
 public actor AutoCleanEngine: AutoCleanEngineProtocol {
     public static let cleanupCheckBatchSize = 200
+    public static let defaultPostSyncPollDelaySeconds: TimeInterval = 20.0
+    public static let defaultForegroundPollDelaySeconds: TimeInterval = 25.0
+    public static let defaultRecursivePollIntervalSeconds: TimeInterval = 60.0
+    public static let defaultMaxRecursivePollRetries: Int = 15
 
     private let preferences: any PreferencesStoreProtocol
     private let syncCache: any SyncCacheStoreProtocol
@@ -21,9 +25,15 @@ public actor AutoCleanEngine: AutoCleanEngineProtocol {
     private let apiClient: any APIClientProtocol
     private let scanner: any PhotoLibraryScannerProtocol
     private let assetCleaner: any PhotoAssetCleaning
+    private let recursivePollIntervalNanoseconds: UInt64
+    private let maxRecursivePollRetries: Int
 
     private var isChecking = false
     private var lastCheckOutcome: AutoCleanupOutcome?
+    private var scheduledPollTask: Task<Void, Never>?
+    private var pollGeneration: UInt64 = 0
+    private var outcomeSubscribers: [UUID: AsyncStream<AutoCleanupOutcome>.Continuation] = [:]
+    private var onOutcomeUpdated: (@Sendable (AutoCleanupOutcome) -> Void)?
 
     public init(
         preferences: any PreferencesStoreProtocol,
@@ -31,7 +41,10 @@ public actor AutoCleanEngine: AutoCleanEngineProtocol {
         ledger: any AutoCleanLedgerProtocol,
         apiClient: any APIClientProtocol,
         scanner: any PhotoLibraryScannerProtocol,
-        assetCleaner: (any PhotoAssetCleaning)? = nil
+        assetCleaner: (any PhotoAssetCleaning)? = nil,
+        recursivePollIntervalSeconds: TimeInterval = AutoCleanEngine.defaultRecursivePollIntervalSeconds,
+        maxRecursivePollRetries: Int = AutoCleanEngine.defaultMaxRecursivePollRetries,
+        onOutcomeUpdated: (@Sendable (AutoCleanupOutcome) -> Void)? = nil
     ) {
         self.preferences = preferences
         self.syncCache = syncCache
@@ -39,6 +52,73 @@ public actor AutoCleanEngine: AutoCleanEngineProtocol {
         self.apiClient = apiClient
         self.scanner = scanner
         self.assetCleaner = assetCleaner ?? (scanner as? any PhotoAssetCleaning) ?? PhotoLibraryScanner()
+        self.recursivePollIntervalNanoseconds = UInt64(max(0, recursivePollIntervalSeconds) * 1_000_000_000)
+        self.maxRecursivePollRetries = max(0, maxRecursivePollRetries)
+        self.onOutcomeUpdated = onOutcomeUpdated
+    }
+
+    deinit {
+        scheduledPollTask?.cancel()
+    }
+
+    // MARK: - Outcome Notifications & Scheduled Polling
+
+    /// Registers or replaces a direct `@Sendable` outcome callback invoked whenever verification or cleanup completes.
+    public func setOnOutcomeUpdated(_ handler: (@Sendable (AutoCleanupOutcome) -> Void)?) {
+        onOutcomeUpdated = handler
+    }
+
+    /// Returns a multi-subscriber stream emitting every `AutoCleanupOutcome` produced by delayed, background,
+    /// recursive, or manual verification/cleanup passes (seeds with `lastOutcome()` if already available).
+    public func outcomeStream() -> AsyncStream<AutoCleanupOutcome> {
+        let id = UUID()
+        let initial = lastCheckOutcome
+        return AsyncStream { continuation in
+            self.outcomeSubscribers[id] = continuation
+            if let initial {
+                continuation.yield(initial)
+            }
+            continuation.onTermination = { [weak self] _ in
+                Task {
+                    await self?.removeOutcomeSubscriber(id: id)
+                }
+            }
+        }
+    }
+
+    /// Cancels any pending delayed or recursive AutoClean re-check timer.
+    public func cancelScheduledPoll() async {
+        pollGeneration &+= 1
+        scheduledPollTask?.cancel()
+        scheduledPollTask = nil
+    }
+
+    /// Schedules a cancellable delayed verification check (e.g., 20s post-sync or 25s startup/foreground).
+    /// Replaces any previously scheduled poll timer, and automatically enters the 60s recursive re-check loop
+    /// whenever the server reports `pendingTagCount > 0 || pendingArchiveCount > 0` (capped at `maxRecursivePollRetries`).
+    public func scheduleDelayedPoll(
+        delaySeconds: TimeInterval = AutoCleanEngine.defaultPostSyncPollDelaySeconds,
+        backfillSyncedWhitelist: Bool = false
+    ) async {
+        await cancelScheduledPoll()
+        guard await preferences.isAutoCleanAfterTagEnabled() else { return }
+        if !backfillSyncedWhitelist {
+            guard await ledger.count() > 0 else { return }
+        }
+
+        let generation = pollGeneration
+        let delayNanos = UInt64(max(0, delaySeconds) * 1_000_000_000)
+        scheduledPollTask = Task { [weak self] in
+            if delayNanos > 0 {
+                try? await Task.sleep(nanoseconds: delayNanos)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.runScheduledPollPass(
+                generation: generation,
+                backfillSyncedWhitelist: backfillSyncedWhitelist,
+                retryIndex: 0
+            )
+        }
     }
 
     // MARK: - AutoCleanEngineProtocol
@@ -57,10 +137,43 @@ public actor AutoCleanEngine: AutoCleanEngineProtocol {
     }
 
     public func checkEligibleNow(backfillSyncedWhitelist: Bool) async -> AutoCleanupOutcome {
+        await cancelScheduledPoll()
+        let generation = pollGeneration
+        return await runCheckEligibleInternal(
+            backfillSyncedWhitelist: backfillSyncedWhitelist,
+            generation: generation,
+            retryIndex: 0
+        )
+    }
+
+    private func runScheduledPollPass(
+        generation: UInt64,
+        backfillSyncedWhitelist: Bool,
+        retryIndex: Int
+    ) async {
+        guard !Task.isCancelled, generation == pollGeneration else { return }
+        guard await preferences.isAutoCleanAfterTagEnabled() else {
+            if generation == pollGeneration {
+                scheduledPollTask = nil
+            }
+            return
+        }
+        _ = await runCheckEligibleInternal(
+            backfillSyncedWhitelist: backfillSyncedWhitelist,
+            generation: generation,
+            retryIndex: retryIndex
+        )
+    }
+
+    private func runCheckEligibleInternal(
+        backfillSyncedWhitelist: Bool,
+        generation: UInt64,
+        retryIndex: Int
+    ) async -> AutoCleanupOutcome {
         let snapshot = await preferences.loadSnapshot()
         guard snapshot.isConfigured && scanner.authorizationStatus().isReadable else {
             let outcome = AutoCleanupOutcome(summary: "未配置或未授权相册权限")
-            lastCheckOutcome = outcome
+            publishOutcome(outcome)
             return outcome
         }
 
@@ -81,7 +194,7 @@ public actor AutoCleanEngine: AutoCleanEngineProtocol {
             let allShas = Array(receipts.keys).sorted()
             if allShas.isEmpty {
                 let outcome = AutoCleanupOutcome(summary: "当前没有待处理的已同步本地图片")
-                lastCheckOutcome = outcome
+                publishOutcome(outcome)
                 return outcome
             }
 
@@ -117,14 +230,30 @@ public actor AutoCleanEngine: AutoCleanEngineProtocol {
             var seenAssetIds: Set<String> = []
             var readyTotalBytes: Int64 = 0
             var staleShas: [String] = []
+            var resolvedScannedFolders: [LocalFolderSummary]?
 
             for sha in allShas where eligibleSet.contains(sha.lowercased()) {
                 guard let receipt = receipts[sha] else { continue }
 
-                // Guardrail 1: Never touch an album removed from the user's active whitelist.
-                if !receipt.folder.isEmpty && !whitelist.isEmpty && !whitelist.contains(receipt.folder) {
-                    staleShas.append(sha)
-                    continue
+                // Guardrail 1: Never touch an album removed from the user's active whitelist
+                // (supports localized Smart Album aliases and stable collection localIdentifier).
+                if !receipt.folder.isEmpty && !whitelist.isEmpty {
+                    let directMatch = whitelist.contains(receipt.folder)
+                        || PhotoLibraryScanner.smartAlbumAliasesMatch(name: receipt.folder, whitelist: whitelist)
+                    if !directMatch {
+                        if resolvedScannedFolders == nil {
+                            resolvedScannedFolders = (try? await scanner.scanLocalFolders()) ?? []
+                        }
+                        let matchedById = (resolvedScannedFolders ?? []).contains { folder in
+                            folder.name == receipt.folder
+                                && !folder.identifier.isEmpty
+                                && whitelist.contains(folder.identifier)
+                        }
+                        if !matchedById {
+                            staleShas.append(sha)
+                            continue
+                        }
+                    }
                 }
                 if MediaFormatSets.isExcludedFolderName(receipt.folder) {
                     staleShas.append(sha)
@@ -199,12 +328,28 @@ public actor AutoCleanEngine: AutoCleanEngineProtocol {
                 readyTotalBytes: readyTotalBytes,
                 summary: summary
             )
-            lastCheckOutcome = outcome
+            publishOutcome(outcome)
+
+            // Match Android LocalSyncManager.kt:1058-1065: recursively poll every 60s (capped)
+            // while server tagging or cloud archive is still pending.
+            if generation == pollGeneration,
+               retryIndex < maxRecursivePollRetries,
+               pendingTagCount > 0 || pendingArchiveCount > 0,
+               await preferences.isAutoCleanAfterTagEnabled(),
+               await ledger.count() > 0 {
+                scheduleRecursiveRetry(generation: generation, nextRetryIndex: retryIndex + 1)
+            } else if generation == pollGeneration {
+                scheduledPollTask = nil
+            }
+
             return outcome
         } catch {
             let reason = String(error.localizedDescription.prefix(48))
             let outcome = AutoCleanupOutcome(summary: "检查失败：\(reason)")
-            lastCheckOutcome = outcome
+            publishOutcome(outcome)
+            if generation == pollGeneration {
+                scheduledPollTask = nil
+            }
             return outcome
         }
     }
@@ -216,7 +361,7 @@ public actor AutoCleanEngine: AutoCleanEngineProtocol {
         let uniqueIds = deduplicatePreservingOrder(assetIdentifiers)
         guard !uniqueIds.isEmpty else {
             let emptyOutcome = AutoCleanupOutcome(summary: "暂无可清理的本地资产")
-            lastCheckOutcome = emptyOutcome
+            publishOutcome(emptyOutcome)
             return emptyOutcome
         }
 
@@ -255,11 +400,39 @@ public actor AutoCleanEngine: AutoCleanEngineProtocol {
             readyTotalBytes: 0,
             summary: summary
         )
-        lastCheckOutcome = outcome
+        publishOutcome(outcome)
         return outcome
     }
 
     // MARK: - Private Helpers
+
+    private func publishOutcome(_ outcome: AutoCleanupOutcome) {
+        lastCheckOutcome = outcome
+        for continuation in outcomeSubscribers.values {
+            continuation.yield(outcome)
+        }
+        onOutcomeUpdated?(outcome)
+    }
+
+    private func removeOutcomeSubscriber(id: UUID) {
+        outcomeSubscribers.removeValue(forKey: id)
+    }
+
+    private func scheduleRecursiveRetry(generation: UInt64, nextRetryIndex: Int) {
+        guard generation == pollGeneration else { return }
+        let interval = recursivePollIntervalNanoseconds
+        scheduledPollTask = Task { [weak self] in
+            if interval > 0 {
+                try? await Task.sleep(nanoseconds: interval)
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.runScheduledPollPass(
+                generation: generation,
+                backfillSyncedWhitelist: false,
+                retryIndex: nextRetryIndex
+            )
+        }
+    }
 
     private func backfillReceiptsFromSyncedWhitelist(
         snapshot: AppPreferencesSnapshot,

@@ -8,7 +8,7 @@ final class PictureManagerAppTests: XCTestCase {
     func testAppGroupConstantsAlignment() {
         XCTAssertEqual(AppGroupConstants.defaultBundleIdentifier, "com.qubaobao.picturemanager")
         XCTAssertEqual(AppGroupConstants.marketingVersion, "1.13.0")
-        XCTAssertEqual(AppGroupConstants.buildNumber, 43)
+        XCTAssertEqual(AppGroupConstants.buildNumber, 44)
         XCTAssertEqual(
             AppGroupConstants.appGroupIdentifier(bundleIdentifier: "com.qubaobao.picturemanager.keyboard"),
             "group.com.qubaobao.picturemanager"

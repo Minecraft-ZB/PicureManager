@@ -82,6 +82,7 @@ public final class AppState: ObservableObject {
 
     private var didBootstrap = false
     private var syncProgressTask: Task<Void, Never>?
+    private var autoCleanOutcomeTask: Task<Void, Never>?
     private var lastBackgroundedAt: Date?
     #if !PM_APP_STORE
     private var lastUpdateCheckAt: Date?
@@ -98,6 +99,7 @@ public final class AppState: ObservableObject {
 
     deinit {
         syncProgressTask?.cancel()
+        autoCleanOutcomeTask?.cancel()
     }
 
     // MARK: - Computed Capabilities & Role Guards
@@ -144,8 +146,10 @@ public final class AppState: ObservableObject {
 
         await reloadPreferences()
         await container.syncCredentials(serverUrl: serverURL, token: apiToken)
+        container.weChatShareBridge.cleanupStaleShareStaging()
         startObservingSyncProgress()
-        container.backgroundSyncScheduler.startForegroundPhotoObserverIfAuthorized()
+        startObservingAutoCleanOutcomes()
+        await container.backgroundSyncScheduler.handleAppStartup()
 
         await refreshLocalCounters(checkServerHealth: isConfigured)
 
@@ -324,15 +328,31 @@ public final class AppState: ObservableObject {
         #endif
     }
 
-    /// Saves updated server address (and optional token), refreshes `RemoteImageLoader`, and reloads preferences.
+    /// Saves updated server address (and optional token), purges stale cache/folders if server host changed,
+    /// refreshes `RemoteImageLoader`, and reloads preferences.
     public func applyServerConfig(serverUrl: String, token: String?) async {
+        let previousServerUrl = await container.preferencesStore.getServerUrl()
         let normalized = AppPreferencesSnapshot.normalizeServerURL(serverUrl)
+        let serverChanged = !previousServerUrl.isEmpty
+            && previousServerUrl.caseInsensitiveCompare(normalized) != .orderedSame
+
         await container.preferencesStore.setServerUrl(normalized)
         if let token {
             let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedToken.isEmpty {
                 await container.preferencesStore.setAPIToken(trimmedToken)
             }
+        }
+        if serverChanged {
+            await container.preferencesStore.setSelectedFolders([])
+            await container.syncCacheStore.clearAll()
+            await container.remoteImageLoader.clearMemoryCache()
+            folders = []
+            libraries = []
+            quickTags = []
+            stats = nil
+            deletedItemKeys.removeAll()
+            galleryReloadToken &+= 1
         }
         await reloadPreferences()
         await container.syncCredentials(serverUrl: serverURL, token: apiToken)
@@ -709,6 +729,26 @@ public final class AppState: ObservableObject {
                         self.galleryReloadToken &+= 1
                     }
                     await self.refreshLocalCounters(checkServerHealth: false)
+                }
+            }
+        }
+    }
+
+    private func startObservingAutoCleanOutcomes() {
+        autoCleanOutcomeTask?.cancel()
+        let engine = container.autoCleanEngine
+        autoCleanOutcomeTask = Task { [weak self] in
+            let stream = await engine.outcomeStream()
+            for await outcome in stream {
+                guard !Task.isCancelled, let self else { break }
+                self.lastCleanupOutcome = outcome
+                if !outcome.readyAssetIdentifiers.isEmpty {
+                    self.pendingCleanupCount = outcome.readyAssetIdentifiers.count
+                    self.pendingCleanupBytes = outcome.readyTotalBytes
+                } else {
+                    let ledgerSummary = await self.container.autoCleanLedgerStore.summary()
+                    self.pendingCleanupCount = ledgerSummary.totalCount
+                    self.pendingCleanupBytes = ledgerSummary.totalBytes
                 }
             }
         }

@@ -319,6 +319,7 @@ public struct WeChatSendSheet: View {
             lastResult = result
 
             if result.ok {
+                NotificationCenter.default.post(name: .pmGalleryBatchActionDidComplete, object: nil)
                 PMHaptics.success()
                 toastCenter.showSuccess(result.message)
                 // Channel A does not present a child UIActivityViewController on top of this sheet,

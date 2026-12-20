@@ -207,7 +207,10 @@ public actor DiskMediaCache {
             insertMemory(data, forKey: key, category: category)
         }
 
-        _ = trimDiskCache(toMaxBytes: diskLimitBytes)
+        _ = trimDiskCache(
+            toMaxBytes: diskLimitBytes,
+            excludingStandardizedPath: targetURL.standardizedFileURL.path
+        )
         return targetURL
     }
 
@@ -245,7 +248,10 @@ public actor DiskMediaCache {
         }
 
         touchDiskAccess(at: targetURL)
-        _ = trimDiskCache(toMaxBytes: diskLimitBytes)
+        _ = trimDiskCache(
+            toMaxBytes: diskLimitBytes,
+            excludingStandardizedPath: targetURL.standardizedFileURL.path
+        )
         return targetURL
     }
 
@@ -295,9 +301,13 @@ public actor DiskMediaCache {
     }
 
     /// Evicts least-recently-used on-disk files until total disk usage is at or below `maxBytes`.
+    /// Files matching `excludingStandardizedPath` are protected from eviction (e.g. a newly imported >512 MiB file).
     /// Returns the number of evicted files.
     @discardableResult
-    public func trimDiskCache(toMaxBytes maxBytes: Int64? = nil) -> Int {
+    public func trimDiskCache(
+        toMaxBytes maxBytes: Int64? = nil,
+        excludingStandardizedPath: String? = nil
+    ) -> Int {
         let limit = max(0, maxBytes ?? diskLimitBytes)
         let records = collectDiskFileRecords()
         var totalBytes = records.reduce(into: Int64(0)) { partial, rec in
@@ -327,6 +337,9 @@ public actor DiskMediaCache {
         var evictedCount = 0
         for record in sorted {
             guard totalBytes > limit else { break }
+            if let excluded = excludingStandardizedPath, record.standardizedPath == excluded {
+                continue
+            }
             do {
                 try fm.removeItem(at: record.url)
                 diskAccessSequence.removeValue(forKey: record.standardizedPath)

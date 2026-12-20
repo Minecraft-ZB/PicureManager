@@ -197,6 +197,7 @@ public final class MediaStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @
     private let unexpected200SkipLimitBytes: Int64
     private let onStreamEvent: (@Sendable (MediaStreamEvent) -> Void)?
     private let streamSession: URLSession
+    let sessionConfigurationForTesting: URLSessionConfiguration
 
     // Mutable state strictly confined to `loaderQueue`.
     private var contextByRequestId: [ObjectIdentifier: ActiveContext] = [:]
@@ -219,6 +220,10 @@ public final class MediaStreamLoader: NSObject, AVAssetResourceLoaderDelegate, @
         config.timeoutIntervalForResource = Self.resourceTotalTimeoutSeconds
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        self.sessionConfigurationForTesting = config
 
         let delegateQueue = OperationQueue()
         delegateQueue.name = "com.qubaobao.streamloader.session"

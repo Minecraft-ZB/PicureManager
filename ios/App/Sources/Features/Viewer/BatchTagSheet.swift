@@ -199,6 +199,7 @@ public struct BatchTagSheet: View {
                     return
                 }
                 appState.requestGalleryReload()
+                NotificationCenter.default.post(name: .pmGalleryBatchActionDidComplete, object: nil)
                 PMHaptics.success()
                 toastCenter.showSuccess("✅ 已为 \(result.updated) 项批量更新标签")
                 router.dismissSheet()

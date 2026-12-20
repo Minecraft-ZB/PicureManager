@@ -75,4 +75,14 @@ public protocol AutoCleanEngineProtocol: Sendable {
     ) async throws -> AutoCleanupOutcome
     func pendingReceiptCount() async -> Int
     func hiddenMediaStats() async -> HiddenMediaStats
+    func scheduleDelayedPoll(delaySeconds: TimeInterval, backfillSyncedWhitelist: Bool) async
+    func cancelScheduledPoll() async
+}
+
+public extension AutoCleanEngineProtocol {
+    func scheduleDelayedPoll(delaySeconds: TimeInterval, backfillSyncedWhitelist: Bool) async {
+        _ = (delaySeconds, backfillSyncedWhitelist)
+    }
+
+    func cancelScheduledPoll() async {}
 }

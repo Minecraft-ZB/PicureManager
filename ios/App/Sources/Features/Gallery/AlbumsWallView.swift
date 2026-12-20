@@ -383,16 +383,20 @@ private struct AlbumCoverCardView: View {
         library.kind == "legacy_private" || library.id == "lib_legacy_private"
     }
 
-    /// 4-color status border: Private Red / Upload Blue / Search Green / Inactive Gray.
+    /// 5-color status border matching Android `GalleryTabController.kt`:
+    /// Private Red / Both Sky Blue / Search-Only Green / Upload-Only Indigo / Inactive Gray.
     private var statusBorderColor: Color {
         if isPrivateLibrary {
             return PMColor.accentRed
         }
-        if library.isUploadTarget {
+        if library.enabled && library.isUploadTarget {
             return PMColor.albumBorderBoth
         }
         if library.enabled {
             return PMColor.albumBorderSearchOnly
+        }
+        if library.isUploadTarget {
+            return PMColor.albumBorderUploadOnly
         }
         return PMColor.albumBorderInactive
     }

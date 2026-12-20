@@ -7,12 +7,20 @@ import Photos
 /// Abstracts lossless saving of a downloaded original file into Photos so `MediaDownloader`
 /// can be unit-tested cleanly on macOS (including simulated `PHPhotosErrorDomain 3302` fallback).
 public protocol PhotoLibraryOriginalSaving: Sendable {
+    func ensureWriteAuthorization(for target: LocalDownloadTarget) async -> PhotoLibraryAuthState
     func saveOriginalToPhotoLibrary(
         fileURL: URL,
         isVideo: Bool,
         originalFilename: String,
         target: LocalDownloadTarget
     ) async throws -> String
+}
+
+public extension PhotoLibraryOriginalSaving {
+    func ensureWriteAuthorization(for target: LocalDownloadTarget) async -> PhotoLibraryAuthState {
+        _ = target
+        return .authorized
+    }
 }
 
 /// Thread-safe value box for capturing `PHObjectPlaceholder.localIdentifier` inside `PHPhotoLibrary.performChanges`.
@@ -38,6 +46,36 @@ private final class LockedStringBox: @unchecked Sendable {
 /// the downloaded temporary file for seamless fallback to `Documents/Downloads/<album>/`.
 public final class PhotoKitOriginalSaver: PhotoLibraryOriginalSaving, Sendable {
     public init() {}
+
+    public func ensureWriteAuthorization(for target: LocalDownloadTarget) async -> PhotoLibraryAuthState {
+        #if canImport(Photos)
+        let accessLevel: PHAccessLevel = target.isSystemRoot ? .addOnly : .readWrite
+        let current = PHPhotoLibrary.authorizationStatus(for: accessLevel)
+        let resolved: PHAuthorizationStatus
+        if current == .notDetermined {
+            resolved = await PHPhotoLibrary.requestAuthorization(for: accessLevel)
+        } else {
+            resolved = current
+        }
+        switch resolved {
+        case .authorized:
+            return .authorized
+        case .limited:
+            return .limited
+        case .notDetermined:
+            return .notDetermined
+        case .restricted:
+            return .restricted
+        case .denied:
+            return .denied
+        @unknown default:
+            return .denied
+        }
+        #else
+        _ = target
+        return .denied
+        #endif
+    }
 
     public func saveOriginalToPhotoLibrary(
         fileURL: URL,
@@ -202,6 +240,7 @@ private final class StreamingFileDownloader: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.qubaobao.mediadownloader.stream")
     private let session: URLSession
+    let sessionConfiguration: URLSessionConfiguration
     private var activeByTaskId: [Int: ActiveDownload] = [:]
 
     init(configuration: URLSessionConfiguration? = nil) {
@@ -210,6 +249,10 @@ private final class StreamingFileDownloader: @unchecked Sendable {
         config.timeoutIntervalForResource = MediaDownloader.resourceTotalTimeoutSeconds
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        self.sessionConfiguration = config
 
         let delegateQueue = OperationQueue()
         delegateQueue.name = "com.qubaobao.mediadownloader.session"
@@ -442,6 +485,8 @@ public actor MediaDownloader: MediaDownloaderProtocol {
     public static let requestIdleTimeoutSeconds: TimeInterval = 180
     public static let resourceTotalTimeoutSeconds: TimeInterval = 604_800
     public static let photoKitInvalidResourceErrorCode = 3302
+    /// Safety margin (128 MiB) required on top of `item.sizeBytes` before starting an original download.
+    public static let diskSpaceSafetyMarginBytes: Int64 = 128 * 1024 * 1024
 
     private let preferences: (any PreferencesStoreProtocol)?
     private let scanner: any PhotoLibraryScannerProtocol
@@ -449,6 +494,11 @@ public actor MediaDownloader: MediaDownloaderProtocol {
     private let streamingDownloader: StreamingFileDownloader
     private let documentsDirectoryURL: URL
     private let tempDirectoryURL: URL
+    private let availableDiskSpaceProvider: (@Sendable (URL) -> Int64?)?
+
+    var sessionConfigurationForTesting: URLSessionConfiguration {
+        streamingDownloader.sessionConfiguration
+    }
 
     public init(
         preferences: (any PreferencesStoreProtocol)? = nil,
@@ -456,7 +506,8 @@ public actor MediaDownloader: MediaDownloaderProtocol {
         photoSaver: any PhotoLibraryOriginalSaving = PhotoKitOriginalSaver(),
         sessionConfiguration: URLSessionConfiguration? = nil,
         documentsDirectoryURL: URL? = nil,
-        tempDirectoryURL: URL? = nil
+        tempDirectoryURL: URL? = nil,
+        availableDiskSpaceProvider: (@Sendable (URL) -> Int64?)? = nil
     ) {
         self.preferences = preferences
         self.scanner = scanner
@@ -467,6 +518,7 @@ public actor MediaDownloader: MediaDownloaderProtocol {
             ?? FileManager.default.temporaryDirectory
         self.tempDirectoryURL = tempDirectoryURL
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("pm_downloads_tmp", isDirectory: true)
+        self.availableDiskSpaceProvider = availableDiskSpaceProvider
     }
 
     // MARK: - Pure Static Naming, Sorting & Format Helpers
@@ -658,16 +710,34 @@ public actor MediaDownloader: MediaDownloaderProtocol {
             return DownloadOneResult(ok: false, error: "该文件暂无可用下载地址")
         }
 
-        let fullUrlString: String
-        if relUrl.hasPrefix("http://") || relUrl.hasPrefix("https://") {
-            fullUrlString = relUrl
-        } else {
-            let trimmedBase = AppPreferencesSnapshot.normalizeServerURL(serverUrl)
-            let trimmedRel = relUrl.hasPrefix("/") ? String(relUrl.dropFirst()) : relUrl
-            fullUrlString = "\(trimmedBase)/\(trimmedRel)"
-        }
-        guard let url = URL(string: fullUrlString) else {
+        let url: URL
+        do {
+            url = try NetworkHelpers.resolveMediaURL(serverUrl: serverUrl, relativeOrAbsoluteUrl: relUrl)
+        } catch {
             return DownloadOneResult(ok: false, error: "无效的下载地址")
+        }
+
+        // Upfront PhotoKit authorization pre-check (skipped for .mkv / .webm which route directly to Files App).
+        let routesDirectlyToFilesApp = Self.isPhotoKitUnsupportedContainer(ext: item.ext, mimeType: item.mime)
+        if !routesDirectlyToFilesApp {
+            let authState = await precheckPhotoLibraryWriteAuthorization(for: target)
+            if authState == .denied || authState == .restricted {
+                return DownloadOneResult(ok: false, error: "未授予系统相册写入权限，请在系统设置中开启照片访问")
+            }
+        }
+
+        // Upfront free disk space pre-check (item.sizeBytes + 128 MiB safety margin) before streaming.
+        if item.sizeBytes > 0 {
+            let requiredBytes = item.sizeBytes + Self.diskSpaceSafetyMarginBytes
+            let availableBytes = availableDiskSpaceProvider?(tempDirectoryURL)
+                ?? Self.queryAvailableDiskBytes(at: tempDirectoryURL)
+            if let availableBytes, availableBytes < requiredBytes {
+                let err = APIError.insufficientLocalDiskSpace(
+                    requiredBytes: requiredBytes,
+                    availableBytes: availableBytes
+                )
+                return DownloadOneResult(ok: false, error: err.localizedDescription)
+            }
         }
 
         var request = URLRequest(url: url)
@@ -931,5 +1001,42 @@ public actor MediaDownloader: MediaDownloaderProtocol {
         let ts = Int64(Date().timeIntervalSince1970 * 1000)
         let fallbackName = ext.isEmpty ? "\(stem)_\(ts)" : "\(stem)_\(ts).\(ext)"
         return directory.appendingPathComponent(fallbackName, isDirectory: false)
+    }
+
+    // MARK: - Pre-Flight Authorization & Disk Space Guards
+
+    private func precheckPhotoLibraryWriteAuthorization(for target: LocalDownloadTarget) async -> PhotoLibraryAuthState {
+        let saverStatus = await photoSaver.ensureWriteAuthorization(for: target)
+        if saverStatus == .denied || saverStatus == .restricted {
+            return saverStatus
+        }
+        if !(photoSaver is PhotoKitOriginalSaver) {
+            let scannerStatus = scanner.authorizationStatus()
+            if scannerStatus == .denied || scannerStatus == .restricted {
+                return scannerStatus
+            }
+        }
+        return saverStatus
+    }
+
+    private static func queryAvailableDiskBytes(at directoryURL: URL) -> Int64? {
+        var probeURL = directoryURL
+        let fm = FileManager.default
+        while !fm.fileExists(atPath: probeURL.path) {
+            let parent = probeURL.deletingLastPathComponent()
+            if parent.path == probeURL.path { break }
+            probeURL = parent
+        }
+        if let values = try? probeURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let important = values.volumeAvailableCapacityForImportantUsage,
+           important > 0 {
+            return important
+        }
+        if let values = try? probeURL.resourceValues(forKeys: [.volumeAvailableCapacityKey]),
+           let standard = values.volumeAvailableCapacity,
+           standard > 0 {
+            return Int64(standard)
+        }
+        return nil
     }
 }

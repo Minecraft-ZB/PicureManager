@@ -16,6 +16,7 @@ public struct QuickSearchWorkbenchView: View {
 
     @State private var showFolderPicker = false
     @State private var showPrivateSendConfirm = false
+    @State private var showBatchDeleteConfirm = false
 
     private let gridColumns: [GridItem] = Array(
         repeating: GridItem(.flexible(), spacing: 4),
@@ -70,6 +71,9 @@ public struct QuickSearchWorkbenchView: View {
                 toastCenter: toastCenter
             )
         }
+        .onAppear {
+            viewModel.handleReappearIfNeeded()
+        }
         .onDisappear {
             viewModel.teardown()
         }
@@ -102,6 +106,22 @@ public struct QuickSearchWorkbenchView: View {
             }
         } message: {
             Text("当前选中的素材包含私密家庭照片，请再次确认不是误发给客户。")
+        }
+        .alert("确认移入回收站", isPresented: $showBatchDeleteConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认删除", role: .destructive) {
+                Task {
+                    await viewModel.performBatchDelete()
+                }
+            }
+        } message: {
+            let total = viewModel.selectedCount
+            let deletable = viewModel.deletableSelectedItems.count
+            if deletable < total {
+                Text("将把所选中的 \(deletable) 项可删除素材移入 30 天回收站（其余 \(total - deletable) 项为只读将跳过）。确定继续？")
+            } else {
+                Text("确定将已选中的 \(deletable) 项素材移入 30 天回收站吗？（可在「图库 → 回收站」随时恢复）")
+            }
         }
     }
 
@@ -449,6 +469,9 @@ public struct QuickSearchWorkbenchView: View {
             }
             .background(PMColor.oledBlack)
             .scrollDismissesKeyboard(.immediately)
+            .refreshable {
+                await viewModel.refreshResults()
+            }
         }
     }
 
@@ -491,48 +514,58 @@ public struct QuickSearchWorkbenchView: View {
     }
 
     private func errorPlaceholderView(message: String) -> some View {
-        VStack(spacing: 12) {
-            Spacer(minLength: 0)
-            Text("⚠️ 搜图失败")
-                .font(PMFont.modalTitle)
-                .foregroundStyle(PMColor.accentOrange)
-            Text(message)
-                .font(PMFont.subtitle)
-                .foregroundStyle(PMColor.textSecondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-            PMFilledButton("🔄 重新搜索", backgroundColor: PMColor.accentBlue, height: 42) {
-                viewModel.triggerSearchImmediately()
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 12) {
+                Text("⚠️ 搜图失败")
+                    .font(PMFont.modalTitle)
+                    .foregroundStyle(PMColor.accentOrange)
+                Text(message)
+                    .font(PMFont.subtitle)
+                    .foregroundStyle(PMColor.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                PMFilledButton("🔄 重新搜索", backgroundColor: PMColor.accentBlue, height: 42) {
+                    viewModel.triggerSearchImmediately()
+                }
+                .frame(maxWidth: 180)
             }
-            .frame(maxWidth: 180)
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 110)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(PMColor.oledBlack)
+        .refreshable {
+            await viewModel.refreshResults()
+        }
     }
 
     private var emptyResultsPlaceholderView: some View {
-        VStack(spacing: 12) {
-            Spacer(minLength: 0)
-            Text("🔍 暂无匹配素材")
-                .font(PMFont.modalTitle)
-                .foregroundStyle(PMColor.textPrimary)
-            Text("可尝试删减关键词、切换目录范围或点选上方热门改装标签。")
-                .font(PMFont.subtitle)
-                .foregroundStyle(PMColor.textSecondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 28)
-            if !viewModel.query.isEmpty || !viewModel.selectedFolders.isEmpty {
-                PMFilledButton("清空关键词与目录筛选", backgroundColor: PMColor.secondaryButtonFill, borderColor: PMColor.secondaryButtonBorder, height: 40) {
-                    viewModel.clearQuery(runSearch: false)
-                    viewModel.applySelectedFolders([])
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 12) {
+                Text("🔍 暂无匹配素材")
+                    .font(PMFont.modalTitle)
+                    .foregroundStyle(PMColor.textPrimary)
+                Text("可尝试删减关键词、切换目录范围或点选上方热门改装标签。")
+                    .font(PMFont.subtitle)
+                    .foregroundStyle(PMColor.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+                if !viewModel.query.isEmpty || !viewModel.selectedFolders.isEmpty {
+                    PMFilledButton("清空关键词与目录筛选", backgroundColor: PMColor.secondaryButtonFill, borderColor: PMColor.secondaryButtonBorder, height: 40) {
+                        viewModel.clearQuery(runSearch: false)
+                        viewModel.applySelectedFolders([])
+                    }
+                    .frame(maxWidth: 220)
                 }
-                .frame(maxWidth: 220)
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity)
+            .padding(.top, 110)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(PMColor.oledBlack)
+        .refreshable {
+            await viewModel.refreshResults()
+        }
     }
 
     // MARK: - Multi-Select Bottom Action Bar (1–9 Items)
@@ -630,7 +663,7 @@ public struct QuickSearchWorkbenchView: View {
                 .buttonStyle(PMPressableButtonStyle(scaleDown: 0.96))
             }
 
-            // Row 2: Secondary link & download actions
+            // Row 2: Secondary link, download & batch delete actions
             HStack(spacing: 8) {
                 Button {
                     PMHaptics.selection()
@@ -639,6 +672,8 @@ public struct QuickSearchWorkbenchView: View {
                     Text("🔗 出外链")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
                         .background(
@@ -655,6 +690,8 @@ public struct QuickSearchWorkbenchView: View {
                     Text("⬇️ 下载原图")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(PMColor.textSoftWhite)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                         .frame(maxWidth: .infinity)
                         .frame(height: 36)
                         .background(
@@ -667,6 +704,45 @@ public struct QuickSearchWorkbenchView: View {
                         )
                 }
                 .buttonStyle(PMPressableButtonStyle(scaleDown: 0.96))
+
+                if appState.canPerformWriteOperations {
+                    let deletableCount = viewModel.deletableSelectedItems.count
+                    Button {
+                        if !viewModel.canBatchDeleteSelection {
+                            PMHaptics.warning()
+                            toastCenter.showWarning("所选项目均为只读，无法删除")
+                            return
+                        }
+                        PMHaptics.warning()
+                        showBatchDeleteConfirm = true
+                    } label: {
+                        HStack(spacing: 4) {
+                            if viewModel.isBatchDeleting {
+                                ProgressView()
+                                    .tint(Color(hex: 0xFCA5A5))
+                                    .scaleEffect(0.75)
+                            }
+                            Text(deletableCount > 0 ? "🗑️ 删除(\(deletableCount))" : "🗑️ 删除")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(Color(hex: 0xFCA5A5))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(
+                            RoundedRectangle(cornerRadius: PMRadius.button, style: .continuous)
+                                .fill(Color(hex: 0x32161B))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: PMRadius.button, style: .continuous)
+                                .strokeBorder(Color(hex: 0x991B1B), lineWidth: 1)
+                        )
+                        .opacity(viewModel.canBatchDeleteSelection && !viewModel.isBatchDeleting ? 1.0 : 0.45)
+                    }
+                    .buttonStyle(PMPressableButtonStyle(scaleDown: 0.96))
+                    .disabled(viewModel.isBatchDeleting)
+                }
             }
         }
         .padding(.horizontal, 12)
@@ -909,7 +985,7 @@ private struct QuickSearchGridCell: View {
 
                 PMAsyncImageView(
                     url: item.thumbUrl,
-                    cacheKey: "t_\(item.uniqueKey)",
+                    cacheKey: ViewerUtilities.thumbnailCacheKey(for: item),
                     tier: .thumbnail(maxPixelSize: 512),
                     contentMode: .fill,
                     placeholderColor: Color(hex: 0x0D1119)

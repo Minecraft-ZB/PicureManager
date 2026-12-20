@@ -66,6 +66,7 @@ public final class GalleryViewModel: ObservableObject {
     private var lastAppliedDeletedKeys: Set<String> = []
     private var skipNextReloadFromDeletion: Bool = false
     private var lastLoadedColumnsFromPrefs: Bool = false
+    private var launchedBatchActionFromMultiSelect: Bool = false
 
     public static let pageSize: Int = 60
     public static let maxBatchImageHostCount: Int = 50
@@ -823,9 +824,22 @@ public final class GalleryViewModel: ObservableObject {
 
     public func exitMultiSelect(appState: AppState) {
         isMultiSelectMode = false
+        launchedBatchActionFromMultiSelect = false
         selectedOrder.removeAll()
         selectedItemsByKey.removeAll()
         syncDockState(appState: appState)
+    }
+
+    public func handleBatchActionCompleted(appState: AppState) {
+        guard isMultiSelectMode else {
+            launchedBatchActionFromMultiSelect = false
+            return
+        }
+        exitMultiSelect(appState: appState)
+    }
+
+    public func clearPendingBatchActionFlagIfDismissed() {
+        launchedBatchActionFromMultiSelect = false
     }
 
     public func toggleSelection(for item: PictureItem) {
@@ -868,6 +882,7 @@ public final class GalleryViewModel: ObservableObject {
             appState.toastCenter.showWarning("请先勾选至少 1 张图片或视频")
             return
         }
+        launchedBatchActionFromMultiSelect = true
         router.present(.downloadAlbum(items: items))
     }
 
@@ -881,6 +896,7 @@ public final class GalleryViewModel: ObservableObject {
             appState.toastCenter.showWarning("批量出外链最多支持 \(Self.maxBatchImageHostCount) 张，当前已选 \(items.count) 张")
             return
         }
+        launchedBatchActionFromMultiSelect = true
         router.present(.imageHostShare(items: items))
     }
 
@@ -894,6 +910,7 @@ public final class GalleryViewModel: ObservableObject {
             appState.toastCenter.showWarning("批量发微信最多支持 \(Self.maxBatchWeChatCount) 张，当前已选 \(items.count) 张")
             return
         }
+        launchedBatchActionFromMultiSelect = true
         router.present(.wechatSend(items: items))
     }
 
@@ -907,6 +924,7 @@ public final class GalleryViewModel: ObservableObject {
             appState.toastCenter.showWarning("请先勾选至少 1 张图片")
             return
         }
+        launchedBatchActionFromMultiSelect = true
         router.present(.batchTag(items: items))
     }
 
@@ -920,6 +938,7 @@ public final class GalleryViewModel: ObservableObject {
             appState.toastCenter.showWarning("请先勾选至少 1 张图片")
             return
         }
+        launchedBatchActionFromMultiSelect = true
         router.present(.transfer(items: items, action: action))
     }
 
@@ -995,7 +1014,7 @@ public final class GalleryViewModel: ObservableObject {
         }
     }
 
-    public func handleDeletedItemKeys(_ allDeletedKeys: Set<String>) {
+    public func handleDeletedItemKeys(_ allDeletedKeys: Set<String>, appState: AppState? = nil) {
         lastAppliedDeletedKeys.formIntersection(allDeletedKeys)
         if allDeletedKeys.isEmpty {
             lastAppliedDeletedKeys.removeAll()
@@ -1014,10 +1033,15 @@ public final class GalleryViewModel: ObservableObject {
             cachedFolders = []
         }
 
+        let hadSelectedItems = !selectedOrder.isEmpty
         for key in newlyDeleted {
             selectedItemsByKey.removeValue(forKey: key)
         }
         selectedOrder.removeAll { newlyDeleted.contains($0) }
+
+        if isMultiSelectMode && hadSelectedItems && selectedOrder.isEmpty, let appState {
+            exitMultiSelect(appState: appState)
+        }
     }
 
     public func handleLibraryMutated(appState: AppState) {
@@ -1029,6 +1053,9 @@ public final class GalleryViewModel: ObservableObject {
             photoItems = []
             totalMatches = 0
             return
+        }
+        if isMultiSelectMode && launchedBatchActionFromMultiSelect {
+            exitMultiSelect(appState: appState)
         }
         if skipNextReloadFromDeletion {
             skipNextReloadFromDeletion = false

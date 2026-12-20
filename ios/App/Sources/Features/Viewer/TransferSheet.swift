@@ -247,6 +247,7 @@ public struct TransferSheet: View {
                 } else {
                     appState.requestGalleryReload()
                 }
+                NotificationCenter.default.post(name: .pmGalleryBatchActionDidComplete, object: nil)
 
                 async let libsTask: Void = appState.refreshLibraries()
                 async let statsTask: Void = appState.refreshAuthAndStats()

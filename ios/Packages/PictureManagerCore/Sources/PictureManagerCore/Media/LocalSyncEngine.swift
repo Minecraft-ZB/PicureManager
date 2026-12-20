@@ -149,6 +149,7 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
     private let autoCleanEngine: (any AutoCleanEngineProtocol)?
     private let networkGuard: SyncNetworkPathGuard?
     private let customWifiCheck: (@Sendable () async -> Bool)?
+    private let autoCleanDelaySeconds: TimeInterval
     private let autoCleanDelayNanoseconds: UInt64
 
     private var lastProgress: SyncProgress = .idle
@@ -173,6 +174,8 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
     private var liveNetBytesSent: Int64 = 0
     private var liveSmoothSpeed: Int64 = 0
     private var liveTargetLibName = ""
+    private var activeFileGeneration: Int = 0
+    private var netBytesBeforeActiveFile: Int64 = 0
 
     public init(
         preferences: any PreferencesStoreProtocol,
@@ -196,7 +199,13 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
         self.autoCleanEngine = autoCleanEngine
         self.customWifiCheck = wifiCheckProvider
         self.networkGuard = wifiCheckProvider == nil ? SyncNetworkPathGuard() : nil
-        self.autoCleanDelayNanoseconds = UInt64(max(0, autoCleanDelaySeconds) * 1_000_000_000)
+        let clampedDelay = max(0, autoCleanDelaySeconds)
+        self.autoCleanDelaySeconds = clampedDelay
+        self.autoCleanDelayNanoseconds = UInt64(clampedDelay * 1_000_000_000)
+    }
+
+    deinit {
+        autoCleanPollTask?.cancel()
     }
 
     // MARK: - LocalSyncEngineProtocol
@@ -284,12 +293,32 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
         whitelist: Set<String>,
         ignoreWifiGuard: Bool
     ) async {
+        var completedCleanly = false
         defer {
+            activeFileGeneration &+= 1
             cancelRequested = false
             isRunning = false
             activeSyncTask = nil
         }
 
+        completedCleanly = await runSyncPipelineBody(
+            snapshot: snapshot,
+            whitelist: whitelist,
+            ignoreWifiGuard: ignoreWifiGuard
+        )
+
+        // Schedule delayed 20s AutoClean verification on clean completion OR whenever >= 1 item was
+        // uploaded before cancellation/abort/error.
+        if completedCleanly || liveUploaded > 0 {
+            await scheduleAutoCleanIfEnabled()
+        }
+    }
+
+    private func runSyncPipelineBody(
+        snapshot: AppPreferencesSnapshot,
+        whitelist: Set<String>,
+        ignoreWifiGuard: Bool
+    ) async -> Bool {
         let serverUrl = snapshot.normalizedServerUrl
         let token = snapshot.apiToken
 
@@ -356,8 +385,7 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
                         targetLibName: liveTargetLibName
                     )
                 )
-                await scheduleAutoCleanIfEnabled()
-                return
+                return true
             }
 
             liveTotalFiles = candidates.count
@@ -365,14 +393,14 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
             batchStartTime = Date()
             lastEmitTime = .distantPast
 
-            // Step 4: Process in 40-item chunks for responsive hash dedup and progress.
+            // Step 4: Process in 40-item chunks for responsive hash dedup and single-stage upload.
             var chunkStart = 0
             while chunkStart < candidates.count {
                 if isCancelledNow() {
                     emitCancelled(
                         message: "⏹ 已手动停止同步（本次已上传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
                     )
-                    return
+                    return false
                 }
 
                 if !ignoreWifiGuard {
@@ -383,7 +411,7 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
                             emitCancelled(
                                 message: "已切换移动网络，暂停上传（已传 \(liveUploaded) 项）"
                             )
-                            return
+                            return false
                         }
                     }
                 }
@@ -392,125 +420,14 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
                 let chunk = Array(candidates[chunkStart..<chunkEnd])
                 chunkStart = chunkEnd
 
-                emitLive(phase: .checking, currentFileName: chunk.first?.filename ?? "", force: true)
-
-                // Hash all entries in this 40-item batch via 64 KiB streaming FileHandle SHA-256.
-                var hashedEntries: [(entry: LocalMediaEntry, sha256: String, actualSize: Int64)] = []
-                hashedEntries.reserveCapacity(chunk.count)
-
-                for entry in chunk {
-                    if isCancelledNow() { break }
-                    do {
-                        let hashInfo: (sha: String, size: Int64) = try await fileProvider.withReadableOriginalFile(
-                            assetIdentifier: entry.assetIdentifier,
-                            isVideo: entry.isVideo,
-                            expectedSizeBytes: entry.sizeBytes
-                        ) { staged in
-                            guard staged.actualSizeBytes > 0,
-                                  staged.actualSizeBytes <= MediaFormatSets.maxUploadBytes else {
-                                throw APIError.payloadTooLarge("单个文件超出 12 GiB 上限或文件为空")
-                            }
-                            let sha = try ImageDownsampler.computeFileSHA256(at: staged.fileURL)
-                            return (sha, staged.actualSizeBytes)
-                        }
-                        hashedEntries.append((entry, hashInfo.sha, hashInfo.size))
-                    } catch {
-                        if isCancellationError(error) || isCancelledNow() {
-                            break
-                        }
-                        liveFailed += 1
-                        liveCompletedFiles += 1
-                        liveUploadedBytes += max(0, entry.sizeBytes)
-                    }
-                }
-
-                if isCancelledNow() {
-                    emitCancelled(
-                        message: "⏹ 已手动停止同步（本次已上传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
-                    )
-                    return
-                }
-                if hashedEntries.isEmpty {
-                    continue
-                }
-
-                // Cloud batch SHA-256 deduplication check.
-                let serverExisting: Set<String>
-                do {
-                    let checkRes = try await apiClient.checkSyncHashes(
-                        serverUrl: serverUrl,
-                        token: token,
-                        hashes: hashedEntries.map(\.sha256),
-                        libraryIds: targetLibIds
-                    )
-                    serverExisting = checkRes.existing
-                } catch {
-                    if isCancellationError(error) || isCancelledNow() {
-                        emitCancelled(
-                            message: "⏹ 已手动停止同步（本次已上传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
-                        )
-                        return
-                    }
-                    if let apiErr = error as? APIError, apiErr.shouldAbortSyncBatch {
-                        emitAbortError(apiErr.localizedDescription)
-                        return
-                    }
-                    serverExisting = []
-                }
-
-                // Upload non-existing entries losslessly.
-                for item in hashedEntries {
-                    if isCancelledNow() { break }
-
-                    let entry = item.entry
-                    let sha = item.sha256.lowercased()
-                    let scopedKey = entry.scopedCacheKey(targetLibraryIds: targetLibIds)
-
-                    if serverExisting.contains(sha) {
-                        await syncCache.markSynced(scopedKey: scopedKey, sha256: sha)
-                        await recordPendingCleanupReceipt(entry: entry, sha256: sha)
-                        liveSkipped += 1
-                        liveCompletedFiles += 1
-                        liveUploadedBytes += max(0, entry.sizeBytes)
-                        emitLive(phase: .checking, currentFileName: entry.filename, force: false)
-                        continue
-                    }
-
-                    let bytesBeforeFile = liveUploadedBytes
-                    let trackedEntrySize = max(entry.sizeBytes, item.actualSize)
-                    emitLive(phase: .uploading, currentFileName: entry.filename, force: true)
-
-                    let uploadOutcome = await uploadSingleEntry(
-                        entry: entry,
-                        sha256: sha,
-                        targetLibIds: targetLibIds,
-                        serverUrl: serverUrl,
-                        token: token,
-                        bytesBeforeFile: bytesBeforeFile,
-                        trackedEntrySize: trackedEntrySize
-                    )
-
-                    switch uploadOutcome {
-                    case .uploaded, .deduplicated:
-                        liveCompletedFiles += 1
-                        liveUploadedBytes = bytesBeforeFile + max(0, entry.sizeBytes)
-                        emitLive(phase: .uploading, currentFileName: entry.filename, force: true)
-                    case .cancelled:
-                        emitCancelled(
-                            message: "⏹ 已手动停止同步（本次已上传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
-                        )
-                        return
-                    case .failedNonFatal:
-                        liveCompletedFiles += 1
-                        liveUploadedBytes = bytesBeforeFile + max(0, entry.sizeBytes)
-                        liveFailed += 1
-                    case .abortBatch(let reason):
-                        liveCompletedFiles += 1
-                        liveUploadedBytes = bytesBeforeFile + max(0, entry.sizeBytes)
-                        liveFailed += 1
-                        emitAbortError(reason)
-                        return
-                    }
+                let shouldContinue = await processHashAndUploadChunk(
+                    chunk,
+                    targetLibIds: targetLibIds,
+                    serverUrl: serverUrl,
+                    token: token
+                )
+                if !shouldContinue {
+                    return false
                 }
             }
 
@@ -541,11 +458,11 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
                     speedBytesPerSec: liveSmoothSpeed
                 )
             )
-            await scheduleAutoCleanIfEnabled()
+            return !wasCancelled
         } catch {
             if isCancellationError(error) || isCancelledNow() {
                 emitCancelled(
-                    message: "⏹ 已停止同步（已传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
+                    message: "⏹ 已停止同步（本次已上传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
                 )
             } else {
                 let reason = String(error.localizedDescription.prefix(48))
@@ -561,7 +478,178 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
                     )
                 )
             }
+            return false
         }
+    }
+
+    /// Processes one <=40-item batch: stages each entry ONCE for SHA-256 hashing, releases handles
+    /// for skipped/server-existing items immediately after `checkSyncHashes`, and passes retained
+    /// staged handles directly to `uploadSingleEntry` (guaranteed cleanup via `defer` on any exit).
+    private func processHashAndUploadChunk(
+        _ chunk: [LocalMediaEntry],
+        targetLibIds: [String],
+        serverUrl: String,
+        token: String
+    ) async -> Bool {
+        var stagedByIndex: [Int: StagedMediaFile] = [:]
+        defer {
+            for staged in stagedByIndex.values {
+                staged.cleanupIfTemporary()
+            }
+            stagedByIndex.removeAll()
+        }
+
+        emitLive(phase: .checking, currentFileName: chunk.first?.filename ?? "", force: true)
+
+        var hashedEntries: [(index: Int, entry: LocalMediaEntry, sha256: String, effectiveSize: Int64)] = []
+        hashedEntries.reserveCapacity(chunk.count)
+
+        for (index, entry) in chunk.enumerated() {
+            if isCancelledNow() { break }
+            do {
+                let staged = try await fileProvider.acquireReadableOriginalFile(
+                    assetIdentifier: entry.assetIdentifier,
+                    isVideo: entry.isVideo,
+                    expectedSizeBytes: entry.sizeBytes
+                )
+                stagedByIndex[index] = staged
+
+                guard staged.actualSizeBytes > 0,
+                      staged.actualSizeBytes <= MediaFormatSets.maxUploadBytes else {
+                    stagedByIndex.removeValue(forKey: index)?.cleanupIfTemporary()
+                    throw APIError.payloadTooLarge("单个文件超出 12 GiB 上限或文件为空")
+                }
+
+                let sha = try ImageDownsampler.computeFileSHA256(at: staged.fileURL)
+                let initialEstimatedSize = max(0, entry.sizeBytes)
+                let effectiveSize = staged.actualSizeBytes > 0 ? staged.actualSizeBytes : initialEstimatedSize
+                if effectiveSize > initialEstimatedSize {
+                    liveTotalBytes += (effectiveSize - initialEstimatedSize)
+                }
+                hashedEntries.append((index, entry, sha, effectiveSize))
+            } catch {
+                stagedByIndex.removeValue(forKey: index)?.cleanupIfTemporary()
+                if isCancellationError(error) || isCancelledNow() {
+                    break
+                }
+                liveFailed += 1
+                liveCompletedFiles += 1
+                liveUploadedBytes = max(liveUploadedBytes, liveUploadedBytes + max(0, entry.sizeBytes))
+            }
+        }
+
+        if isCancelledNow() {
+            emitCancelled(
+                message: "⏹ 已手动停止同步（本次已上传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
+            )
+            return false
+        }
+        if hashedEntries.isEmpty {
+            return true
+        }
+
+        // Cloud batch SHA-256 deduplication check.
+        let serverExisting: Set<String>
+        do {
+            let checkRes = try await apiClient.checkSyncHashes(
+                serverUrl: serverUrl,
+                token: token,
+                hashes: hashedEntries.map(\.sha256),
+                libraryIds: targetLibIds
+            )
+            serverExisting = checkRes.existing
+        } catch {
+            if isCancellationError(error) || isCancelledNow() {
+                emitCancelled(
+                    message: "⏹ 已手动停止同步（本次已上传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
+                )
+                return false
+            }
+            if let apiErr = error as? APIError, apiErr.shouldAbortSyncBatch {
+                emitAbortError(apiErr.localizedDescription)
+                return false
+            }
+            serverExisting = []
+        }
+
+        // Immediately release staged handles for already-synced/server-existing items to reclaim disk space.
+        for item in hashedEntries where serverExisting.contains(item.sha256.lowercased()) {
+            stagedByIndex.removeValue(forKey: item.index)?.cleanupIfTemporary()
+        }
+
+        // Upload non-existing entries losslessly using their already-staged handles (zero double-staging).
+        for item in hashedEntries {
+            if isCancelledNow() { break }
+
+            let entry = item.entry
+            let sha = item.sha256.lowercased()
+            let effectiveSize = item.effectiveSize
+            let scopedKey = entry.scopedCacheKey(targetLibraryIds: targetLibIds)
+
+            if serverExisting.contains(sha) {
+                await syncCache.markSynced(scopedKey: scopedKey, sha256: sha)
+                await recordPendingCleanupReceipt(entry: entry, sha256: sha, actualSize: effectiveSize)
+                liveSkipped += 1
+                liveCompletedFiles += 1
+                liveUploadedBytes += effectiveSize
+                emitLive(phase: .checking, currentFileName: entry.filename, force: false)
+                continue
+            }
+
+            guard let staged = stagedByIndex.removeValue(forKey: item.index) else {
+                liveFailed += 1
+                liveCompletedFiles += 1
+                liveUploadedBytes += effectiveSize
+                continue
+            }
+            defer {
+                staged.cleanupIfTemporary()
+            }
+
+            let bytesBeforeFile = liveUploadedBytes
+            emitLive(phase: .uploading, currentFileName: entry.filename, force: true)
+
+            let uploadOutcome = await uploadSingleEntry(
+                entry: entry,
+                staged: staged,
+                sha256: sha,
+                targetLibIds: targetLibIds,
+                serverUrl: serverUrl,
+                token: token,
+                bytesBeforeFile: bytesBeforeFile,
+                effectiveSize: effectiveSize
+            )
+
+            switch uploadOutcome {
+            case .uploaded, .deduplicated:
+                liveCompletedFiles += 1
+                liveUploadedBytes = max(liveUploadedBytes, bytesBeforeFile + effectiveSize)
+                emitLive(phase: .uploading, currentFileName: entry.filename, force: true)
+            case .cancelled:
+                emitCancelled(
+                    message: "⏹ 已手动停止同步（本次已上传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
+                )
+                return false
+            case .failedNonFatal:
+                liveCompletedFiles += 1
+                liveUploadedBytes = max(liveUploadedBytes, bytesBeforeFile + effectiveSize)
+                liveFailed += 1
+            case .abortBatch(let reason):
+                liveCompletedFiles += 1
+                liveUploadedBytes = max(liveUploadedBytes, bytesBeforeFile + effectiveSize)
+                liveFailed += 1
+                emitAbortError(reason)
+                return false
+            }
+        }
+
+        if isCancelledNow() {
+            emitCancelled(
+                message: "⏹ 已手动停止同步（本次已上传 \(liveUploaded) 项，跳过 \(liveSkipped) 项）"
+            )
+            return false
+        }
+        return true
     }
 
     private enum SingleUploadOutcome {
@@ -574,23 +662,31 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
 
     private func uploadSingleEntry(
         entry: LocalMediaEntry,
+        staged: StagedMediaFile,
         sha256: String,
         targetLibIds: [String],
         serverUrl: String,
         token: String,
         bytesBeforeFile: Int64,
-        trackedEntrySize: Int64
+        effectiveSize: Int64
     ) async -> SingleUploadOutcome {
+        activeFileGeneration &+= 1
+        let fileGeneration = activeFileGeneration
+        netBytesBeforeActiveFile = liveNetBytesSent
+        defer {
+            activeFileGeneration &+= 1
+        }
+
         let byteTracker = TransferByteAccumulator(throttleInterval: Self.progressThrottleSeconds)
         let entryFilename = entry.filename
-        let entrySizeForProgress = max(0, entry.sizeBytes)
+        let entrySizeForProgress = max(0, effectiveSize)
 
         let onBytesWritten: @Sendable (Int64) -> Void = { [weak self] delta in
             let now = Date().timeIntervalSinceReferenceDate
             guard let report = byteTracker.record(delta: delta, now: now) else { return }
             Task { [weak self] in
                 await self?.applyLiveTransferDelta(
-                    delta: report.drainedDelta,
+                    generation: fileGeneration,
                     bytesBeforeFile: bytesBeforeFile,
                     writtenForFile: report.totalForFile,
                     entrySize: entrySizeForProgress,
@@ -600,16 +696,8 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
         }
 
         do {
-            let staged = try await fileProvider.acquireReadableOriginalFile(
-                assetIdentifier: entry.assetIdentifier,
-                isVideo: entry.isVideo,
-                expectedSizeBytes: trackedEntrySize
-            )
-            defer {
-                staged.cleanupIfTemporary()
-            }
             try checkNotCancelled()
-            let actualSize = staged.actualSizeBytes
+            let actualSize = staged.actualSizeBytes > 0 ? staged.actualSizeBytes : effectiveSize
             guard actualSize > 0, actualSize <= MediaFormatSets.maxUploadBytes else {
                 return .failedNonFatal
             }
@@ -654,9 +742,7 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
             }
 
             let remaining = byteTracker.drainRemaining()
-            if remaining.drainedDelta > 0 {
-                liveNetBytesSent += remaining.drainedDelta
-            }
+            liveNetBytesSent = max(liveNetBytesSent, netBytesBeforeActiveFile + remaining.totalForFile)
 
             guard response.ok else {
                 if isCancelledNow() {
@@ -671,7 +757,7 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
 
             let scopedKey = entry.scopedCacheKey(targetLibraryIds: targetLibIds)
             await syncCache.markSynced(scopedKey: scopedKey, sha256: sha256)
-            await recordPendingCleanupReceipt(entry: entry, sha256: sha256)
+            await recordPendingCleanupReceipt(entry: entry, sha256: sha256, actualSize: actualSize)
 
             if response.deduplicated {
                 liveSkipped += 1
@@ -713,9 +799,7 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
             return .uploaded
         } catch {
             let remaining = byteTracker.drainRemaining()
-            if remaining.drainedDelta > 0 {
-                liveNetBytesSent += remaining.drainedDelta
-            }
+            liveNetBytesSent = max(liveNetBytesSent, netBytesBeforeActiveFile + remaining.totalForFile)
             if isCancellationError(error) || isCancelledNow() {
                 return .cancelled
             }
@@ -729,14 +813,19 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
     // MARK: - Helpers & Telemetry
 
     private func applyLiveTransferDelta(
-        delta: Int64,
+        generation: Int,
         bytesBeforeFile: Int64,
         writtenForFile: Int64,
         entrySize: Int64,
         currentFileName: String
     ) {
-        liveNetBytesSent += delta
-        liveUploadedBytes = bytesBeforeFile + min(writtenForFile, entrySize)
+        guard isRunning, generation == activeFileGeneration else { return }
+        let safeWritten = max(0, writtenForFile)
+        liveNetBytesSent = max(liveNetBytesSent, netBytesBeforeActiveFile + safeWritten)
+        let candidateUploadedBytes = bytesBeforeFile + min(safeWritten, max(0, entrySize))
+        if candidateUploadedBytes > liveUploadedBytes {
+            liveUploadedBytes = candidateUploadedBytes
+        }
         emitLive(phase: .uploading, currentFileName: currentFileName, force: false)
     }
 
@@ -819,8 +908,13 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
         )
     }
 
-    private func recordPendingCleanupReceipt(entry: LocalMediaEntry, sha256: String) async {
+    private func recordPendingCleanupReceipt(
+        entry: LocalMediaEntry,
+        sha256: String,
+        actualSize: Int64
+    ) async {
         guard !MediaFormatSets.isExcludedFolderName(entry.folder) else { return }
+        let resolvedSize = actualSize > 0 ? actualSize : entry.sizeBytes
         let receipt = PendingCleanupEntry(
             sha256: sha256,
             assetIdentifier: entry.assetIdentifier,
@@ -828,7 +922,7 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
             folder: entry.folder,
             filename: entry.filename,
             mime: entry.mimeType,
-            size: entry.sizeBytes,
+            size: resolvedSize,
             mtime: entry.dateModifiedSec,
             isVideo: entry.isVideo
         )
@@ -840,13 +934,36 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
         guard await preferences.isAutoCleanAfterTagEnabled() else { return }
         guard await autoCleanLedger.count() > 0 else { return }
         autoCleanPollTask?.cancel()
+        autoCleanPollTask = nil
+
+        if let concreteEngine = autoCleanEngine as? AutoCleanEngine {
+            await concreteEngine.scheduleDelayedPoll(
+                delaySeconds: autoCleanDelaySeconds,
+                backfillSyncedWhitelist: false
+            )
+            return
+        }
+
         let delay = autoCleanDelayNanoseconds
+        let recursiveInterval = UInt64(AutoCleanEngine.defaultRecursivePollIntervalSeconds * 1_000_000_000)
+        let maxRetries = AutoCleanEngine.defaultMaxRecursivePollRetries
+        let prefs = preferences
+        let ledger = autoCleanLedger
         autoCleanPollTask = Task {
             if delay > 0 {
                 try? await Task.sleep(nanoseconds: delay)
             }
-            guard !Task.isCancelled else { return }
-            _ = await autoCleanEngine.checkEligibleNow(backfillSyncedWhitelist: false)
+            for attempt in 0...maxRetries {
+                guard !Task.isCancelled else { return }
+                guard await prefs.isAutoCleanAfterTagEnabled() else { return }
+                guard await ledger.count() > 0 else { return }
+                let outcome = await autoCleanEngine.checkEligibleNow(backfillSyncedWhitelist: false)
+                guard outcome.pendingTagCount > 0 || outcome.pendingArchiveCount > 0,
+                      attempt < maxRetries else {
+                    return
+                }
+                try? await Task.sleep(nanoseconds: recursiveInterval)
+            }
         }
     }
 
@@ -873,6 +990,8 @@ public actor LocalSyncEngine: LocalSyncEngineProtocol {
         liveNetBytesSent = 0
         liveSmoothSpeed = 0
         liveTargetLibName = ""
+        activeFileGeneration &+= 1
+        netBytesBeforeActiveFile = 0
     }
 
     private func isCancelledNow() -> Bool {

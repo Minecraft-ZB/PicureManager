@@ -2,6 +2,17 @@ import PictureManagerCore
 import SwiftUI
 import UIKit
 
+private struct ViewerBottomBarHeightPreferenceKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
 /// Layer 3 full-screen immersive media viewer (`#000000` OLED overlay).
 ///
 /// Features:
@@ -22,6 +33,7 @@ public struct FullScreenViewerView: View {
     @State private var items: [PictureItem]
     @State private var currentIndex: Int
     @State private var chromeVisible: Bool = true
+    @State private var measuredBottomBarHeight: CGFloat = 210
     @State private var dismissDragProgress: CGFloat = 0
     @State private var isDeleting: Bool = false
     @State private var isTogglingStar: Bool = false
@@ -63,11 +75,13 @@ public struct FullScreenViewerView: View {
                     items: items,
                     currentIndex: $currentIndex,
                     viewerChromeVisible: chromeVisible,
+                    viewerBottomBarInset: measuredBottomBarHeight,
                     container: container,
                     appState: appState,
                     router: router,
                     toastCenter: toastCenter,
                     onSingleTap: toggleChrome,
+                    onChromeVisibilityRequest: setChromeVisible,
                     onDismissDragProgress: { progress in
                         dismissDragProgress = progress
                     },
@@ -81,6 +95,11 @@ public struct FullScreenViewerView: View {
             }
         }
         .statusBarHidden(!chromeVisible)
+        .onPreferenceChange(ViewerBottomBarHeightPreferenceKey.self) { height in
+            if height > 0 && abs(measuredBottomBarHeight - height) > 1.0 {
+                measuredBottomBarHeight = height
+            }
+        }
         .onAppear {
             knownDeletedKeys = appState.deletedItemKeys
             appState.setViewerOpen(true)
@@ -129,6 +148,14 @@ public struct FullScreenViewerView: View {
 
             if chromeVisible {
                 bottomBar(for: item)
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear.preference(
+                                key: ViewerBottomBarHeightPreferenceKey.self,
+                                value: geo.size.height
+                            )
+                        }
+                    )
                     .opacity(chromeOpacity)
                     .transition(.opacity.animation(PMAnimation.viewerChromeFade))
             }
@@ -437,8 +464,13 @@ public struct FullScreenViewerView: View {
     // MARK: - Actions
 
     private func toggleChrome() {
+        setChromeVisible(!chromeVisible)
+    }
+
+    private func setChromeVisible(_ visible: Bool) {
+        guard chromeVisible != visible else { return }
         withAnimation(PMAnimation.viewerChromeFade) {
-            chromeVisible.toggle()
+            chromeVisible = visible
         }
     }
 
@@ -631,7 +663,7 @@ public struct FullScreenViewerView: View {
                 guard !targetURL.isEmpty else { continue }
                 _ = try? await loader.loadPreview(
                     url: targetURL,
-                    cacheKey: "p_\(item.id)",
+                    cacheKey: ViewerUtilities.previewCacheKey(for: item),
                     maxPixelSize: ImageDownsampler.previewMaxPixelSize
                 )
             }
@@ -701,8 +733,8 @@ private struct ViewerStaticPhotoPageView: View {
     private func loadStaticPhotoPipeline() async {
         loadError = nil
         let loader = container.remoteImageLoader
-        let previewKey = "p_\(item.id)"
-        let thumbKey = "t_\(item.id)"
+        let previewKey = ViewerUtilities.previewCacheKey(for: item)
+        let thumbKey = ViewerUtilities.thumbnailCacheKey(for: item)
 
         // Fast synchronous RAM hit for 2048px HD preview
         if let cachedPreview = loader.cachedImage(cacheKey: previewKey, category: .preview) {
@@ -763,15 +795,25 @@ private struct ViewerStaticPhotoPageView: View {
 
 // MARK: - 120Hz UIPageViewController Horizontal Pager with Immediate Drag-Start Video Pause
 
+private struct ViewerPageRenderSnapshot: Equatable {
+    let pageIndex: Int
+    let item: PictureItem
+    let viewerChromeVisible: Bool
+    let viewerBottomBarInset: Int
+    let isActivePage: Bool
+}
+
 private struct ViewerHorizontalPagerRepresentable: UIViewControllerRepresentable {
     let items: [PictureItem]
     @Binding var currentIndex: Int
     let viewerChromeVisible: Bool
+    let viewerBottomBarInset: CGFloat
     let container: AppContainer
     let appState: AppState
     let router: AppRouter
     let toastCenter: PMToastCenter
     let onSingleTap: () -> Void
+    let onChromeVisibilityRequest: (Bool) -> Void
     let onDismissDragProgress: (CGFloat) -> Void
     let onSwipeDownDismiss: () -> Void
 
@@ -813,8 +855,13 @@ private struct ViewerHorizontalPagerRepresentable: UIViewControllerRepresentable
                 uiViewController.setViewControllers([page], direction: .forward, animated: false)
             }
         } else if let visiblePage = uiViewController.viewControllers?.first as? ViewerIndexedHostingController,
-                  visiblePage.pageIndex == safeIndex {
-            visiblePage.rootView = coordinator.makePageRootView(at: safeIndex, isActive: true)
+                  visiblePage.pageIndex == safeIndex,
+                  safeIndex < items.count {
+            let nextSnapshot = coordinator.makeRenderSnapshot(at: safeIndex, isActive: true)
+            if visiblePage.lastRenderedSnapshot != nextSnapshot {
+                visiblePage.lastRenderedSnapshot = nextSnapshot
+                visiblePage.rootView = coordinator.makePageRootView(at: safeIndex, isActive: true)
+            }
         }
     }
 
@@ -823,16 +870,32 @@ private struct ViewerHorizontalPagerRepresentable: UIViewControllerRepresentable
         var parent: ViewerHorizontalPagerRepresentable
         var lastSyncedKeys: [String] = []
         var lastDisplayedIndex: Int = -1
+        private var pausedVideoItemKeyForSwipe: String?
 
         init(parent: ViewerHorizontalPagerRepresentable) {
             self.parent = parent
         }
 
+        func makeRenderSnapshot(at index: Int, isActive: Bool) -> ViewerPageRenderSnapshot {
+            ViewerPageRenderSnapshot(
+                pageIndex: index,
+                item: parent.items[index],
+                viewerChromeVisible: parent.viewerChromeVisible,
+                viewerBottomBarInset: Int(parent.viewerBottomBarInset.rounded()),
+                isActivePage: isActive
+            )
+        }
+
         func makePageController(at index: Int) -> ViewerIndexedHostingController? {
             guard index >= 0, index < parent.items.count else { return nil }
             let isActive = (index == parent.currentIndex)
+            let snapshot = makeRenderSnapshot(at: index, isActive: isActive)
             let rootView = makePageRootView(at: index, isActive: isActive)
-            return ViewerIndexedHostingController(pageIndex: index, rootView: rootView)
+            return ViewerIndexedHostingController(
+                pageIndex: index,
+                rootView: rootView,
+                renderedSnapshot: snapshot
+            )
         }
 
         func makePageRootView(at index: Int, isActive: Bool) -> AnyView {
@@ -844,7 +907,10 @@ private struct ViewerHorizontalPagerRepresentable: UIViewControllerRepresentable
                         item: item,
                         isActivePage: isActive,
                         viewerChromeVisible: parent.viewerChromeVisible,
+                        viewerBottomBarInset: parent.viewerBottomBarInset,
+                        autoPlayWhenActive: true,
                         onSingleTap: parent.onSingleTap,
+                        onChromeVisibilityRequest: parent.onChromeVisibilityRequest,
                         onDismissDragProgress: parent.onDismissDragProgress,
                         onSwipeDownDismiss: parent.onSwipeDownDismiss
                     )
@@ -906,7 +972,17 @@ private struct ViewerHorizontalPagerRepresentable: UIViewControllerRepresentable
             _ pageViewController: UIPageViewController,
             willTransitionTo pendingViewControllers: [UIViewController]
         ) {
-            _ = (pageViewController, pendingViewControllers)
+            _ = pendingViewControllers
+            if let visible = pageViewController.viewControllers?.first as? ViewerIndexedHostingController,
+               visible.pageIndex >= 0,
+               visible.pageIndex < parent.items.count {
+                let currentKey = parent.items[visible.pageIndex].uniqueKey
+                pausedVideoItemKeyForSwipe = ViewerActiveVideoBridge.shared.isActivelyPlayingOrBuffering(itemKey: currentKey)
+                    ? currentKey
+                    : nil
+            } else {
+                pausedVideoItemKeyForSwipe = nil
+            }
             // Immediately pause any active video the moment horizontal dragging begins.
             VideoPlaybackCoordinator.shared.pauseAll()
         }
@@ -918,8 +994,18 @@ private struct ViewerHorizontalPagerRepresentable: UIViewControllerRepresentable
             transitionCompleted completed: Bool
         ) {
             _ = (finished, previousViewControllers)
-            guard completed,
-                  let visible = pageViewController.viewControllers?.first as? ViewerIndexedHostingController else {
+            if !completed {
+                if let keyToResume = pausedVideoItemKeyForSwipe {
+                    pausedVideoItemKeyForSwipe = nil
+                    ViewerActiveVideoBridge.shared.resumeAfterSwipeCancel(itemKey: keyToResume)
+                }
+                return
+            }
+
+            pausedVideoItemKeyForSwipe = nil
+            guard let visible = pageViewController.viewControllers?.first as? ViewerIndexedHostingController,
+                  visible.pageIndex >= 0,
+                  visible.pageIndex < parent.items.count else {
                 return
             }
             VideoPlaybackCoordinator.shared.stopAll()
@@ -927,16 +1013,22 @@ private struct ViewerHorizontalPagerRepresentable: UIViewControllerRepresentable
             if parent.currentIndex != visible.pageIndex {
                 parent.currentIndex = visible.pageIndex
             }
-            visible.rootView = makePageRootView(at: visible.pageIndex, isActive: true)
+            let nextSnapshot = makeRenderSnapshot(at: visible.pageIndex, isActive: true)
+            if visible.lastRenderedSnapshot != nextSnapshot {
+                visible.lastRenderedSnapshot = nextSnapshot
+                visible.rootView = makePageRootView(at: visible.pageIndex, isActive: true)
+            }
         }
     }
 }
 
 private final class ViewerIndexedHostingController: UIHostingController<AnyView> {
     let pageIndex: Int
+    var lastRenderedSnapshot: ViewerPageRenderSnapshot?
 
-    init(pageIndex: Int, rootView: AnyView) {
+    init(pageIndex: Int, rootView: AnyView, renderedSnapshot: ViewerPageRenderSnapshot) {
         self.pageIndex = pageIndex
+        self.lastRenderedSnapshot = renderedSnapshot
         super.init(rootView: rootView)
         view.backgroundColor = .clear
     }

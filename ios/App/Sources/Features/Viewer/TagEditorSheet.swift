@@ -460,7 +460,6 @@ public struct TagEditorSheet: View {
                     summary: result.summary.isEmpty ? trimmedSummary : result.summary
                 )
                 appState.notifyItemMutated(updatedItem)
-                appState.requestGalleryReload()
                 PMHaptics.success()
                 toastCenter.showSuccess("✅ 标签已保存，搜索立即生效")
                 router.dismissSheet()

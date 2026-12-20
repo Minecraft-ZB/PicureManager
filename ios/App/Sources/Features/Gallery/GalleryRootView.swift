@@ -52,7 +52,7 @@ public struct GalleryRootView: View {
             viewModel.handleResetChromeToken(appState: appState)
         }
         .onChange(of: appState.deletedItemKeys) { deletedKeys in
-            viewModel.handleDeletedItemKeys(deletedKeys)
+            viewModel.handleDeletedItemKeys(deletedKeys, appState: appState)
         }
         .onChange(of: appState.galleryReloadToken) { _ in
             viewModel.handleGalleryReloadToken(appState: appState)
@@ -66,13 +66,19 @@ public struct GalleryRootView: View {
         .onChange(of: appState.aiProfileChangedToken) { _ in
             viewModel.handleAIProfileChanged(appState: appState, router: router)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .pmGalleryBatchActionDidComplete)) { _ in
+            viewModel.handleBatchActionCompleted(appState: appState)
+        }
         .onChange(of: router.activeSheet) { newSheet in
-            if newSheet == nil && viewModel.pendingAIRerunAfterProfileSwitch {
-                // Delay slightly so `aiProfileChangedToken` triggered on dismiss still wins.
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                    if router.activeSheet == nil {
-                        viewModel.pendingAIRerunAfterProfileSwitch = false
+            if newSheet == nil {
+                viewModel.clearPendingBatchActionFlagIfDismissed()
+                if viewModel.pendingAIRerunAfterProfileSwitch {
+                    // Delay slightly so `aiProfileChangedToken` triggered on dismiss still wins.
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        if router.activeSheet == nil {
+                            viewModel.pendingAIRerunAfterProfileSwitch = false
+                        }
                     }
                 }
             }

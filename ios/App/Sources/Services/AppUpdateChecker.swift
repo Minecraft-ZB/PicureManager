@@ -99,8 +99,8 @@ public actor AppUpdateChecker {
     public init(
         session: URLSession = URLSessionFactory.shared.standardSession,
         releaseAPIURLString: String = AppUpdateChecker.defaultLatestReleaseURLString,
-        currentVersion: String = AppGroupConstants.marketingVersion,
-        currentBuild: Int = AppGroupConstants.buildNumber
+        currentVersion: String = AppUpdateChecker.resolveCurrentVersion(),
+        currentBuild: Int = AppUpdateChecker.resolveCurrentBuild()
     ) {
         self.session = session
         self.releaseAPIURL = URL(string: releaseAPIURLString)
@@ -108,6 +108,33 @@ public actor AppUpdateChecker {
             ?? URL(fileURLWithPath: "/")
         self.currentVersion = currentVersion
         self.currentBuild = currentBuild
+    }
+
+    /// Reads the live marketing version from `Bundle.main.infoDictionary` (`CFBundleShortVersionString`),
+    /// falling back to `AppGroupConstants.marketingVersion`.
+    public static func resolveCurrentVersion(bundle: Bundle = .main) -> String {
+        if let raw = bundle.infoDictionary?["CFBundleShortVersionString"] as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return AppGroupConstants.marketingVersion
+    }
+
+    /// Reads the live build number from `Bundle.main.infoDictionary` (`CFBundleVersion`),
+    /// falling back to `AppGroupConstants.buildNumber`.
+    public static func resolveCurrentBuild(bundle: Bundle = .main) -> Int {
+        if let raw = bundle.infoDictionary?["CFBundleVersion"] as? String,
+           let parsed = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+           parsed > 0 {
+            return parsed
+        }
+        if let num = bundle.infoDictionary?["CFBundleVersion"] as? NSNumber,
+           num.intValue > 0 {
+            return num.intValue
+        }
+        return AppGroupConstants.buildNumber
     }
 
     /// Queries GitHub Releases API for the latest iOS `.ipa` release and compares semantic version / build.
@@ -131,6 +158,21 @@ public actor AppUpdateChecker {
             if http.statusCode == 404 {
                 return .none
             }
+            if http.statusCode == 403 || http.statusCode == 429 {
+                let remaining = http.value(forHTTPHeaderField: "X-RateLimit-Remaining")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let bodyLower = (String(data: data, encoding: .utf8) ?? "").lowercased()
+                if http.statusCode == 429 || remaining == "0" || bodyLower.contains("rate limit") {
+                    throw APIError.fromHTTP(
+                        statusCode: http.statusCode,
+                        message: "GitHub 接口访问频次受限，请稍后再试或前往 GitHub Releases 页面手动检查更新"
+                    )
+                }
+                throw APIError.fromHTTP(
+                    statusCode: 403,
+                    message: "GitHub 接口访问受限（HTTP 403），可能触发频次限制，请稍后再试"
+                )
+            }
             throw APIError.fromHTTP(statusCode: http.statusCode, message: "检查更新失败（HTTP \(http.statusCode)）")
         }
 
@@ -146,7 +188,11 @@ public actor AppUpdateChecker {
             return .none
         }
 
-        let ipaAsset = Self.selectBestIPAAsset(from: release.assets)
+        // Ignore releases that do not publish an iOS .ipa asset (e.g. Android-only releases).
+        guard let ipaAsset = Self.selectBestIPAAsset(from: release.assets) else {
+            return .none
+        }
+
         let isNewer = Self.isRemoteVersionNewer(
             remoteTag: tag,
             remoteName: release.name,
@@ -155,7 +201,7 @@ public actor AppUpdateChecker {
         )
 
         let cleanDisplayVersion = Self.normalizedDisplayVersion(from: tag)
-        let downloadURL = ipaAsset?.browserDownloadUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let downloadURL = ipaAsset.browserDownloadUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         let releasePageURL = release.htmlUrl.trimmingCharacters(in: .whitespacesAndNewlines)
 
         return AppUpdateInfo(
@@ -165,8 +211,8 @@ public actor AppUpdateChecker {
             releaseNotes: release.body.trimmingCharacters(in: .whitespacesAndNewlines),
             downloadUrl: downloadURL.isEmpty ? releasePageURL : downloadURL,
             releasePageUrl: releasePageURL,
-            assetName: ipaAsset?.name ?? "",
-            assetSizeBytes: ipaAsset?.size ?? 0,
+            assetName: ipaAsset.name,
+            assetSizeBytes: ipaAsset.size,
             publishedAt: release.publishedAt
         )
     }
@@ -189,8 +235,8 @@ public actor AppUpdateChecker {
     public static func isRemoteVersionNewer(
         remoteTag: String,
         remoteName: String = "",
-        currentVersion: String = AppGroupConstants.marketingVersion,
-        currentBuild: Int = AppGroupConstants.buildNumber
+        currentVersion: String = AppUpdateChecker.resolveCurrentVersion(),
+        currentBuild: Int = AppUpdateChecker.resolveCurrentBuild()
     ) -> Bool {
         let remoteSemver = parseSemverTuple(remoteTag)
         let localSemver = parseSemverTuple(currentVersion)

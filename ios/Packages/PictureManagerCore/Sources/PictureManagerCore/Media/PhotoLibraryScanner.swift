@@ -384,6 +384,51 @@ public final class PhotoLibraryScanner: PhotoLibraryScannerProtocol, PhotoAssetF
     /// Safety margin (256 MiB) required before staging a local media resource to temporary disk.
     public static let diskSpaceSafetyMarginBytes: Int64 = 256 * 1024 * 1024
 
+    /// Known localized title groups for iOS system Smart Albums so switching system display language
+    /// never silently breaks already-saved whitelist preferences.
+    private static let smartAlbumLocaleGroups: [Set<String>] = [
+        ["截屏", "屏幕快照", "screenshots"],
+        ["自拍", "selfies"],
+        ["动图", "animated"],
+        ["视频", "videos"],
+        ["个人收藏", "favorites", "favourites"],
+        ["最近项目", "所有照片", "相机胶卷", "recents", "all photos", "camera roll"],
+    ]
+
+    /// Evaluates whether a PhotoKit collection matches the user's saved whitelist.
+    /// Supports stable `collection.localIdentifier` matching first, with fallback to `localizedTitle`
+    /// and cross-locale Smart Album aliases for backward compatibility with already-saved preferences.
+    public static func matchesWhitelist(
+        collectionIdentifier: String,
+        collectionName: String,
+        isSmartAlbum: Bool = false,
+        whitelist: Set<String>
+    ) -> Bool {
+        guard !whitelist.isEmpty else { return false }
+        if !collectionIdentifier.isEmpty && whitelist.contains(collectionIdentifier) {
+            return true
+        }
+        if whitelist.contains(collectionName) {
+            return true
+        }
+        if isSmartAlbum {
+            return smartAlbumAliasesMatch(name: collectionName, whitelist: whitelist)
+        }
+        return false
+    }
+
+    /// Returns true when `name` belongs to the same known Smart Album locale group as any entry in `whitelist`.
+    public static func smartAlbumAliasesMatch(name: String, whitelist: Set<String>) -> Bool {
+        let loweredName = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !loweredName.isEmpty else { return false }
+        guard let group = smartAlbumLocaleGroups.first(where: { $0.contains(loweredName) }) else {
+            return false
+        }
+        return whitelist.contains { entry in
+            group.contains(entry.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+    }
+
     private let stageDirectoryURL: URL
 
     public init(stageDirectoryURL: URL? = nil) {
@@ -738,7 +783,14 @@ public final class PhotoLibraryScanner: PhotoLibraryScannerProtocol, PhotoAssetF
 
             for item in candidateCollections {
                 try Task.checkCancellation()
-                guard whitelistFolders.contains(item.name) else { continue }
+                guard Self.matchesWhitelist(
+                    collectionIdentifier: item.collection.localIdentifier,
+                    collectionName: item.name,
+                    isSmartAlbum: !item.isUserAlbum,
+                    whitelist: whitelistFolders
+                ) else {
+                    continue
+                }
                 guard !MediaFormatSets.isExcludedFolderName(item.name) else { continue }
 
                 let assets = PHAsset.fetchAssets(in: item.collection, options: fetchOptions)
@@ -1026,16 +1078,159 @@ public final class PhotoLibraryScanner: PhotoLibraryScannerProtocol, PhotoAssetF
         to destinationURL: URL,
         options: PHAssetResourceRequestOptions
     ) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            let latch = OnceContinuationLatch()
-            PHAssetResourceManager.default().writeData(for: resource, toFile: destinationURL, options: options) { error in
-                guard latch.tryClaim() else { return }
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume(returning: ())
+        if Task.isCancelled {
+            throw APIError.cancelled
+        }
+
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try? fm.removeItem(at: destinationURL)
+        }
+        guard fm.createFile(atPath: destinationURL.path, contents: nil) else {
+            throw APIError.fileReadFailed("无法创建本地临时导出文件")
+        }
+        let handle = try FileHandle(forWritingTo: destinationURL)
+
+        final class ResourceDataRequestBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var requestId: PHAssetResourceDataRequestID = PHInvalidAssetResourceDataRequestID
+            private var cancelled = false
+            private var finished = false
+            private var didCompleteFromPhotoKit = false
+            private var writeError: (any Error)?
+            private var fileHandle: FileHandle?
+            private var continuation: CheckedContinuation<Void, any Error>?
+
+            init(fileHandle: FileHandle) {
+                self.fileHandle = fileHandle
+            }
+
+            func start(
+                continuation: CheckedContinuation<Void, any Error>,
+                launch: () -> PHAssetResourceDataRequestID
+            ) {
+                let alreadyCancelled: Bool = lock.withLock {
+                    if cancelled || finished {
+                        closeHandleLocked(synchronize: false)
+                        return true
+                    }
+                    self.continuation = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    continuation.resume(throwing: APIError.cancelled)
+                    return
+                }
+
+                let reqId = launch()
+                let cancelNow: Bool = lock.withLock {
+                    requestId = reqId
+                    return (cancelled || writeError != nil) && !didCompleteFromPhotoKit
+                }
+                if cancelNow && reqId != PHInvalidAssetResourceDataRequestID {
+                    PHAssetResourceManager.default().cancelDataRequest(reqId)
                 }
             }
+
+            func appendData(_ data: Data) {
+                guard !data.isEmpty else { return }
+                let failedReqId: PHAssetResourceDataRequestID? = lock.withLock {
+                    guard !cancelled, !finished, writeError == nil, let fh = fileHandle else {
+                        return nil
+                    }
+                    do {
+                        try autoreleasepool {
+                            try fh.write(contentsOf: data)
+                        }
+                        return nil
+                    } catch {
+                        writeError = error
+                        closeHandleLocked(synchronize: false)
+                        return requestId != PHInvalidAssetResourceDataRequestID ? requestId : nil
+                    }
+                }
+                if let failedReqId {
+                    PHAssetResourceManager.default().cancelDataRequest(failedReqId)
+                }
+            }
+
+            func complete(error: (any Error)?) {
+                let result: (CheckedContinuation<Void, any Error>?, Result<Void, any Error>) = lock.withLock {
+                    didCompleteFromPhotoKit = true
+                    guard !finished else { return (nil, .success(())) }
+                    finished = true
+                    let pendingError = writeError
+                    let didCancel = cancelled
+                    let cont = continuation
+                    continuation = nil
+                    let shouldSync = !didCancel && pendingError == nil && error == nil
+                    closeHandleLocked(synchronize: shouldSync)
+                    if didCancel {
+                        return (cont, .failure(APIError.cancelled))
+                    }
+                    if let pendingError {
+                        return (cont, .failure(pendingError))
+                    }
+                    if let error {
+                        return (cont, .failure(error))
+                    }
+                    return (cont, .success(()))
+                }
+                guard let cont = result.0 else { return }
+                switch result.1 {
+                case .success:
+                    cont.resume(returning: ())
+                case .failure(let err):
+                    cont.resume(throwing: err)
+                }
+            }
+
+            func cancel() {
+                let action: (PHAssetResourceDataRequestID, CheckedContinuation<Void, any Error>?) = lock.withLock {
+                    cancelled = true
+                    closeHandleLocked(synchronize: false)
+                    let reqId = requestId
+                    if !finished, let cont = continuation {
+                        finished = true
+                        continuation = nil
+                        return (reqId, cont)
+                    }
+                    return (reqId, nil)
+                }
+                if action.0 != PHInvalidAssetResourceDataRequestID {
+                    PHAssetResourceManager.default().cancelDataRequest(action.0)
+                }
+                action.1?.resume(throwing: APIError.cancelled)
+            }
+
+            private func closeHandleLocked(synchronize: Bool) {
+                guard let fh = fileHandle else { return }
+                if synchronize {
+                    try? fh.synchronize()
+                }
+                try? fh.close()
+                fileHandle = nil
+            }
+        }
+
+        let box = ResourceDataRequestBox(fileHandle: handle)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                box.start(continuation: continuation) {
+                    PHAssetResourceManager.default().requestData(
+                        for: resource,
+                        options: options,
+                        dataReceivedHandler: { chunk in
+                            box.appendData(chunk)
+                        },
+                        completionHandler: { error in
+                            box.complete(error: error)
+                        }
+                    )
+                }
+            }
+        } onCancel: {
+            box.cancel()
         }
     }
 

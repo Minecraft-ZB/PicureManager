@@ -124,6 +124,7 @@ actor KeyboardThumbnailLoader {
     static let memoryLimitBytes: Int = 8 * 1024 * 1024
     static let memoryCountLimit: Int = 80
     static let maxThumbnailPixelSize: Int = 240
+    static let maxQuickPreviewPixelSize: Int = 480
     static let maxConcurrentRequests: Int = 2
 
     private struct TrackedTask {
@@ -284,6 +285,40 @@ actor KeyboardThumbnailLoader {
         return image
     }
 
+    /// Loads a transient ImageIO-downsampled quick-preview image (`<= 480px` longest edge)
+    /// inside `autoreleasepool` without storing into the 8 MiB thumbnail `NSCache`.
+    func loadQuickPreview(
+        url: String,
+        maxPixelSize: Int = KeyboardThumbnailLoader.maxQuickPreviewPixelSize
+    ) async -> UIImage? {
+        let cleanURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanURL.isEmpty else { return nil }
+
+        let currentServer = serverUrl
+        let currentToken = apiToken
+        guard !currentServer.isEmpty, !currentToken.isEmpty else { return nil }
+
+        let clampedMax = min(Self.maxQuickPreviewPixelSize, max(120, maxPixelSize))
+        let client = apiClient
+        let gate = concurrencyGate
+
+        do {
+            return try await gate.withPermit {
+                try Task.checkCancellation()
+                let rawData = try await client.fetchMediaData(
+                    serverUrl: currentServer,
+                    token: currentToken,
+                    relativeOrAbsoluteUrl: cleanURL,
+                    timeoutSeconds: URLSessionFactory.thumbTimeout
+                )
+                try Task.checkCancellation()
+                return Self.downsampleImage(data: rawData, maxPixelSize: clampedMax)
+            }
+        } catch {
+            return nil
+        }
+    }
+
     func cancel(token: UUID) {
         if let tracked = activeTasks.removeValue(forKey: token) {
             tracked.task.cancel()
@@ -310,6 +345,12 @@ actor KeyboardThumbnailLoader {
     /// Downsamples raw encoded bytes strictly to `maxThumbnailPixelSize` (`240px`) via
     /// `CGImageSourceCreateThumbnailAtIndex` inside `autoreleasepool` without decoding the full bitmap.
     nonisolated static func downsampleThumbnail(data: Data) -> UIImage? {
+        downsampleImage(data: data, maxPixelSize: maxThumbnailPixelSize)
+    }
+
+    /// Downsamples raw encoded bytes to `maxPixelSize` via `CGImageSourceCreateThumbnailAtIndex`
+    /// inside `autoreleasepool` so the extension never decodes full-size bitmaps into RAM.
+    nonisolated static func downsampleImage(data: Data, maxPixelSize: Int) -> UIImage? {
         guard !data.isEmpty else { return nil }
         return autoreleasepool {
             guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
@@ -320,7 +361,7 @@ actor KeyboardThumbnailLoader {
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceShouldCacheImmediately: false,
                 kCGImageSourceShouldCache: false,
-                kCGImageSourceThumbnailMaxPixelSize: maxThumbnailPixelSize,
+                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
             ]
             guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
                 return nil

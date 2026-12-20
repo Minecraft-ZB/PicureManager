@@ -759,6 +759,9 @@ public struct ImageHostShareSheet: View {
                 selfLoading = false
                 selfShares = response.shares
                 selfGlobalCdnConfigured = response.globalCdnConfigured
+                if !response.shares.isEmpty {
+                    NotificationCenter.default.post(name: .pmGalleryBatchActionDidComplete, object: nil)
+                }
                 if response.shares.isEmpty {
                     selfError = response.error.isEmpty ? "未能生成外链" : response.error
                 }
@@ -905,6 +908,9 @@ public struct ImageHostShareSheet: View {
 
             isUploadingExternal = false
             externalUploadProgressText = ""
+            if !externalRecords.isEmpty {
+                NotificationCenter.default.post(name: .pmGalleryBatchActionDidComplete, object: nil)
+            }
             if !externalRecords.isEmpty && externalFailedItems.isEmpty {
                 PMHaptics.success()
             } else if !externalFailedItems.isEmpty {

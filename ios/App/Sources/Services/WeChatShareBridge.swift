@@ -173,6 +173,84 @@ public final class WeChatShareBridge {
             .appendingPathComponent("share_bridge", isDirectory: true)
     }
 
+    // MARK: - Direct Lossless Clipboard Copy (Zero Photos Writes)
+
+    /// Downloads a single non-video image and copies its original bytes losslessly to `UIPasteboard`
+    /// without writing into iOS Photos or requesting photo library permissions.
+    public func copyImageToPasteboard(
+        _ item: PictureItem,
+        recordSendStats: Bool = true
+    ) async -> WeChatSendResult {
+        guard !item.isVideo else {
+            return WeChatSendResult(
+                ok: false,
+                channel: .saveAlbumOriginal,
+                failedCount: 1,
+                copiedToPasteboard: false,
+                error: "视频不支持直接复制到剪贴板，请使用存相册或原文件转发"
+            )
+        }
+
+        do {
+            let fileURL = try await remoteImageLoader.loadOriginalFile(item: item)
+            let size = Self.fileSize(at: fileURL)
+            if size > Int64(Self.maxPasteboardImageBytes) {
+                return WeChatSendResult(
+                    ok: false,
+                    channel: .saveAlbumOriginal,
+                    failedCount: 1,
+                    copiedToPasteboard: false,
+                    error: "原图体积超过 40MB，不支持剪贴板直贴，请改用存相册或原文件转发"
+                )
+            }
+
+            let copied = Self.copyLosslessImageToPasteboard(
+                fileURL: fileURL,
+                ext: item.ext,
+                mime: item.mime
+            )
+            guard copied else {
+                return WeChatSendResult(
+                    ok: false,
+                    channel: .saveAlbumOriginal,
+                    failedCount: 1,
+                    copiedToPasteboard: false,
+                    error: "复制原图到剪贴板失败，请重试"
+                )
+            }
+
+            if recordSendStats {
+                recordItemsSentSilently([item])
+            }
+            let tempCount = await tempSendCount()
+            return WeChatSendResult(
+                ok: true,
+                channel: .saveAlbumOriginal,
+                succeededCount: 1,
+                failedCount: 0,
+                copiedToPasteboard: true,
+                tempAlbumCount: tempCount,
+                message: "✅ 已无损复制原图到剪贴板，切回微信可直接粘贴发送"
+            )
+        } catch {
+            return WeChatSendResult(
+                ok: false,
+                channel: .saveAlbumOriginal,
+                failedCount: 1,
+                copiedToPasteboard: false,
+                error: "原图下载失败，无法复制到剪贴板：\(error.localizedDescription)"
+            )
+        }
+    }
+
+    /// Removes stale `Caches/share_bridge/` temporary folders older than 30 minutes (safe to call on app startup).
+    public func cleanupStaleShareStaging() {
+        let root = shareStagingRoot
+        Task.detached(priority: .utility) {
+            Self.removeStaleStagingFolders(in: root, excluding: nil)
+        }
+    }
+
     // MARK: - Unified Dispatch
 
     public func send(
@@ -230,43 +308,85 @@ public final class WeChatShareBridge {
             var copiedToPasteboard = false
             var saveFailures = failedCount
 
+            var supportedSpecs: [BatchAssetWriteSpec] = []
+            supportedSpecs.reserveCapacity(downloaded.count)
+
             for (index, pair) in downloaded.enumerated() {
                 let item = pair.item
-                let fileURL = pair.fileURL
+                if MediaDownloader.isPhotoKitUnsupportedContainer(ext: item.ext, mimeType: item.mime) {
+                    saveFailures += 1
+                    continue
+                }
                 let safeFilename = Self.buildTempSendFilename(for: item, index: index)
                 let creationDate = now.addingTimeInterval(Double(total - index))
-
-                do {
-                    let assetId = try await saveLosslessAsset(
-                        fileURL: fileURL,
+                supportedSpecs.append(
+                    BatchAssetWriteSpec(
+                        index: index,
+                        fileURL: pair.fileURL,
                         isVideo: item.isVideo,
                         originalFilename: safeFilename,
-                        creationDate: creationDate,
+                        creationDate: creationDate
+                    )
+                )
+            }
+
+            var createdIdsByIndex: [Int: String] = [:]
+            if !supportedSpecs.isEmpty {
+                do {
+                    createdIdsByIndex = try await Self.saveLosslessAssetsBatchOffMainActor(
+                        specs: supportedSpecs,
                         albumIdentifier: albumId
                     )
-                    let fileSize = Self.fileSize(at: fileURL)
-                    if !assetId.isEmpty {
-                        ledgerEntries.append(
-                            TempSendEntry(
-                                assetIdentifier: assetId,
-                                filename: safeFilename,
-                                isVideo: item.isVideo,
-                                sizeBytes: fileSize > 0 ? fileSize : item.sizeBytes
-                            )
-                        )
-                    }
-                    savedItems.append(item)
-
-                    // Single non-video image: also copy losslessly to UIPasteboard for instant paste in WeChat.
-                    if batch.count == 1 && !item.isVideo {
-                        copiedToPasteboard = Self.copyLosslessImageToPasteboard(
-                            fileURL: fileURL,
-                            ext: item.ext,
-                            mime: item.mime
-                        )
-                    }
                 } catch {
-                    saveFailures += 1
+                    let nsError = error as NSError
+                    let userCancelled = nsError.domain == PHPhotosErrorDomain
+                        && nsError.code == PHPhotosError.userCancelled.rawValue
+                    if supportedSpecs.count > 1 && !userCancelled {
+                        // Graceful per-item fallback if one corrupted asset aborted the batch transaction.
+                        for spec in supportedSpecs {
+                            do {
+                                let assetId = try await saveLosslessAsset(
+                                    fileURL: spec.fileURL,
+                                    isVideo: spec.isVideo,
+                                    originalFilename: spec.originalFilename,
+                                    creationDate: spec.creationDate,
+                                    albumIdentifier: albumId
+                                )
+                                createdIdsByIndex[spec.index] = assetId
+                            } catch {
+                                saveFailures += 1
+                            }
+                        }
+                    } else {
+                        saveFailures += supportedSpecs.count
+                    }
+                }
+            }
+
+            for spec in supportedSpecs {
+                guard let assetId = createdIdsByIndex[spec.index] else { continue }
+                let pair = downloaded[spec.index]
+                let item = pair.item
+                let fileSize = Self.fileSize(at: pair.fileURL)
+                if !assetId.isEmpty {
+                    ledgerEntries.append(
+                        TempSendEntry(
+                            assetIdentifier: assetId,
+                            filename: spec.originalFilename,
+                            isVideo: item.isVideo,
+                            sizeBytes: fileSize > 0 ? fileSize : item.sizeBytes
+                        )
+                    )
+                }
+                savedItems.append(item)
+
+                // Single non-video image: also copy losslessly to UIPasteboard for instant paste in WeChat.
+                if batch.count == 1 && !item.isVideo {
+                    copiedToPasteboard = Self.copyLosslessImageToPasteboard(
+                        fileURL: pair.fileURL,
+                        ext: item.ext,
+                        mime: item.mime
+                    )
                 }
             }
 
@@ -602,18 +722,26 @@ public final class WeChatShareBridge {
     }
 
     private func cleanupStaleStagingFolders(excluding activeName: String) {
+        Self.removeStaleStagingFolders(in: shareStagingRoot, excluding: activeName)
+    }
+
+    private nonisolated static func removeStaleStagingFolders(in root: URL, excluding activeName: String?) {
         let fm = FileManager.default
         guard let children = try? fm.contentsOfDirectory(
-            at: shareStagingRoot,
-            includingPropertiesForKeys: [.creationDateKey],
+            at: root,
+            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey],
             options: [.skipsHiddenFiles]
         ) else {
             return
         }
         let cutoff = Date().addingTimeInterval(-1800) // 30 minutes
-        for folder in children where folder.lastPathComponent != activeName {
-            let created = (try? folder.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            if created < cutoff {
+        for folder in children {
+            if let activeName, folder.lastPathComponent == activeName {
+                continue
+            }
+            let values = try? folder.resourceValues(forKeys: [.creationDateKey, .contentModificationDateKey])
+            let timestamp = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+            if timestamp < cutoff {
                 try? fm.removeItem(at: folder)
             }
         }
@@ -708,6 +836,14 @@ public final class WeChatShareBridge {
 
     // MARK: - Non-Isolated PhotoKit Helpers (Swift 6 Safe)
 
+    private struct BatchAssetWriteSpec: Sendable {
+        let index: Int
+        let fileURL: URL
+        let isVideo: Bool
+        let originalFilename: String
+        let creationDate: Date
+    }
+
     /// Executes `PHPhotoLibrary.performChanges` outside `@MainActor` isolation so PhotoKit's
     /// internal background change queue never trips Swift 6's MainActor executor assertion (`SIGTRAP`).
     private nonisolated static func createTempSendAlbum(title: String) async throws -> String {
@@ -717,6 +853,52 @@ public final class WeChatShareBridge {
             createdIdBox.set(request.placeholderForCreatedAssetCollection.localIdentifier)
         }
         return createdIdBox.get()
+    }
+
+    /// Writes 1–9 assets into `QuBaoBaoSend` inside ONE single `PHPhotoLibrary.shared().performChanges`
+    /// transaction and returns `[spec.index: createdAssetLocalIdentifier]`.
+    private nonisolated static func saveLosslessAssetsBatchOffMainActor(
+        specs: [BatchAssetWriteSpec],
+        albumIdentifier: String
+    ) async throws -> [Int: String] {
+        let createdIdsBox = ShareBridgeLockedBox<[Int: String]>([:])
+
+        try await PHPhotoLibrary.shared().performChanges {
+            var placeholders: [PHObjectPlaceholder] = []
+            placeholders.reserveCapacity(specs.count)
+            var idsByIndex: [Int: String] = [:]
+            idsByIndex.reserveCapacity(specs.count)
+
+            for spec in specs {
+                let options = PHAssetResourceCreationOptions()
+                options.originalFilename = spec.originalFilename
+                options.shouldMoveFile = false
+
+                let creation = PHAssetCreationRequest.forAsset()
+                creation.creationDate = spec.creationDate
+                let resourceType: PHAssetResourceType = spec.isVideo ? .video : .photo
+                creation.addResource(with: resourceType, fileURL: spec.fileURL, options: options)
+
+                if let placeholder = creation.placeholderForCreatedAsset {
+                    placeholders.append(placeholder)
+                    idsByIndex[spec.index] = placeholder.localIdentifier
+                }
+            }
+
+            if !placeholders.isEmpty,
+               let collection = PHAssetCollection.fetchAssetCollections(
+                   withLocalIdentifiers: [albumIdentifier],
+                   options: nil
+               ).firstObject,
+               collection.canPerform(.addContent),
+               let albumChange = PHAssetCollectionChangeRequest(for: collection) {
+                albumChange.addAssets(placeholders as NSArray)
+            }
+
+            createdIdsBox.set(idsByIndex)
+        }
+
+        return createdIdsBox.get()
     }
 
     private nonisolated static func saveLosslessAssetOffMainActor(

@@ -137,19 +137,43 @@ public actor AppPreferencesStore: PreferencesStoreProtocol {
     }
 
     public func getAPIToken() async -> String {
-        let value = await (try? keychain.readString(account: KeychainAccountKey.apiToken)) ?? ""
-        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rawValue = try? await keychain.readString(account: KeychainAccountKey.apiToken) {
+            let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if defaults.object(forKey: AppPreferencesKey.apiToken.rawValue) != nil {
+                    defaults.removeObject(forKey: AppPreferencesKey.apiToken.rawValue)
+                }
+                return trimmed
+            }
+        }
+        // Safely migrate any legacy plaintext api_token without wiping it if Keychain write fails.
+        if let legacy = defaults.string(forKey: AppPreferencesKey.apiToken.rawValue)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !legacy.isEmpty {
+            do {
+                try await keychain.writeString(legacy, account: KeychainAccountKey.apiToken)
+                defaults.removeObject(forKey: AppPreferencesKey.apiToken.rawValue)
+            } catch {
+                // Keep legacy token intact until Keychain write succeeds.
+            }
+            return legacy
+        }
+        return ""
     }
 
     public func setAPIToken(_ token: String) async {
-        // Ensure plaintext token never lingers in UserDefaults.
-        defaults.removeObject(forKey: AppPreferencesKey.apiToken.rawValue)
-
         let clean = token.trimmingCharacters(in: .whitespacesAndNewlines)
         if clean.isEmpty {
+            defaults.removeObject(forKey: AppPreferencesKey.apiToken.rawValue)
             try? await keychain.delete(account: KeychainAccountKey.apiToken)
         } else {
-            try? await keychain.writeString(clean, account: KeychainAccountKey.apiToken)
+            do {
+                try await keychain.writeString(clean, account: KeychainAccountKey.apiToken)
+                // Only scrub any legacy plaintext token after Keychain write succeeds.
+                defaults.removeObject(forKey: AppPreferencesKey.apiToken.rawValue)
+            } catch {
+                // Preserve existing state without silently wiping credentials on Keychain failure.
+            }
         }
     }
 
@@ -442,6 +466,8 @@ public actor AppPreferencesStore: PreferencesStoreProtocol {
     public func getAISearchProfiles() async -> [AISearchProfile] {
         let raw = defaults.string(forKey: AppPreferencesKey.aiSearchProfilesJson.rawValue) ?? ""
         var parsed: [AISearchProfile] = []
+        var storageProfiles: [AISearchProfile] = []
+        var unmigratedInlineKeys: [String: String] = [:]
         var needsRewrite = false
 
         if !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -471,17 +497,27 @@ public actor AppPreferencesStore: PreferencesStoreProtocol {
                     needsRewrite = true
                 }
 
-                // If legacy JSON had an inline api_key, migrate it into Keychain and scrub UserDefaults.
+                // If legacy JSON had an inline api_key, migrate it into Keychain and scrub UserDefaults
+                // ONLY when the Keychain write actually succeeded (never wipe secrets on Keychain error).
+                var retainInlineKey = false
                 if migrated.provider == .openAIAPI, !migrated.apiKey.isEmpty {
                     let keyAccount = KeychainAccountKey.aiProfileAPIKey(profileId: migrated.id)
                     let existingKey = await (try? keychain.readString(account: keyAccount)) ?? ""
-                    if existingKey.isEmpty {
-                        try? await keychain.writeString(migrated.apiKey, account: keyAccount)
+                    if !existingKey.isEmpty {
+                        needsRewrite = true
+                    } else {
+                        do {
+                            try await keychain.writeString(migrated.apiKey, account: keyAccount)
+                            needsRewrite = true
+                        } catch {
+                            retainInlineKey = true
+                            unmigratedInlineKeys[migrated.id] = migrated.apiKey
+                        }
                     }
-                    needsRewrite = true
                 }
 
                 parsed.append(migrated.redactedForNonSecretStorage())
+                storageProfiles.append(retainInlineKey ? migrated : migrated.redactedForNonSecretStorage())
             }
         }
 
@@ -494,7 +530,7 @@ public actor AppPreferencesStore: PreferencesStoreProtocol {
         }
 
         if needsRewrite {
-            persistRedactedAIProfiles(parsed)
+            persistAIProfilesPreservingUnmigratedSecrets(storageProfiles)
         }
 
         var hydrated: [AISearchProfile] = []
@@ -502,9 +538,10 @@ public actor AppPreferencesStore: PreferencesStoreProtocol {
         for profile in parsed {
             if profile.provider == .openAIAPI {
                 let keyAccount = KeychainAccountKey.aiProfileAPIKey(profileId: profile.id)
-                let key = await ((try? keychain.readString(account: keyAccount)) ?? "")
+                let keychainKey = await ((try? keychain.readString(account: keyAccount)) ?? "")
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                hydrated.append(profile.withAPIKey(key))
+                let effectiveKey = keychainKey.isEmpty ? (unmigratedInlineKeys[profile.id] ?? "") : keychainKey
+                hydrated.append(profile.withAPIKey(effectiveKey))
             } else {
                 hydrated.append(profile.withAPIKey(""))
             }
@@ -712,9 +749,13 @@ public actor AppPreferencesStore: PreferencesStoreProtocol {
 
     private func persistRedactedAIProfiles(_ profiles: [AISearchProfile]) {
         let redacted = profiles.map { $0.redactedForNonSecretStorage() }
+        persistAIProfilesPreservingUnmigratedSecrets(redacted)
+    }
+
+    private func persistAIProfilesPreservingUnmigratedSecrets(_ profiles: [AISearchProfile]) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        if let data = try? encoder.encode(redacted),
+        if let data = try? encoder.encode(profiles),
            let json = String(data: data, encoding: .utf8) {
             defaults.set(json, forKey: AppPreferencesKey.aiSearchProfilesJson.rawValue)
         }

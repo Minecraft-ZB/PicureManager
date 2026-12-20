@@ -112,7 +112,7 @@ private struct KeyboardDependencies: Sendable {
 private enum KeyboardFilterTarget: Equatable {
     case all
     case library(id: String, name: String)
-    case folder(String)
+    case folders([String])
 
     var buttonTitle: String {
         switch self {
@@ -120,18 +120,41 @@ private enum KeyboardFilterTarget: Equatable {
             return "📁 目录"
         case let .library(_, name):
             return "📚 \(name)"
-        case let .folder(name):
-            return "📁 \(name)"
+        case let .folders(names):
+            if names.count == 1, let first = names.first {
+                return "📁 \(first)"
+            }
+            return names.isEmpty ? "📁 目录" : "📁 \(names.count)目录"
         }
     }
 
     var isActive: Bool {
-        self != .all
+        switch self {
+        case .all:
+            return false
+        case .library:
+            return true
+        case let .folders(names):
+            return !names.isEmpty
+        }
+    }
+
+    var selectedFolderNames: [String] {
+        if case let .folders(names) = self {
+            return names
+        }
+        return []
     }
 }
 
+private enum FilterPickerRowKind: Equatable {
+    case all
+    case library(id: String, name: String)
+    case folder(String)
+}
+
 private struct FilterPickerOption: Equatable {
-    let target: KeyboardFilterTarget
+    let kind: FilterPickerRowKind
     let title: String
     let countText: String
 }
@@ -164,6 +187,7 @@ final class KeyboardViewController: UIInputViewController {
     private var isConfigured: Bool = false
     private var currentQuery: String = ""
     private var activeFilter: KeyboardFilterTarget = .all
+    private var lastSyncedAppGroupFolders: [String]?
     private var folders: [FolderItem] = []
     private var libraries: [LibraryInfo] = []
     private var filterOptions: [FilterPickerOption] = []
@@ -175,6 +199,7 @@ final class KeyboardViewController: UIInputViewController {
     private var lastErrorMessage: String?
     private var searchGeneration: UInt64 = 0
     private var copyingItemKey: String?
+    private var previewingItem: PictureItem?
     private var lastDisappearDate: Date?
     private var lastGridWidth: CGFloat = 0
 
@@ -184,6 +209,7 @@ final class KeyboardViewController: UIInputViewController {
     private var searchTask: Task<Void, Never>?
     private var metadataTask: Task<Void, Never>?
     private var copyTask: Task<Void, Never>?
+    private var previewLoadTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
 
     // Height Constraint
@@ -219,6 +245,21 @@ final class KeyboardViewController: UIInputViewController {
     private let filterHeaderLabel = UILabel()
     private let filterCloseButton = UIButton(type: .system)
     private let filterTableView = UITableView(frame: .zero, style: .plain)
+    private var filterBackdropTapGesture: UITapGestureRecognizer?
+
+    // Lightweight Long-Press Quick Preview Overlay (<= 480px transient decode)
+    private let previewBackdropView = UIView()
+    private let previewCardView = UIView()
+    private let previewImageContainer = UIView()
+    private let previewImageView = UIImageView()
+    private let previewSpinner = UIActivityIndicatorView(style: .medium)
+    private let previewMediaBadgeLabel = UILabel()
+    private let previewTitleLabel = UILabel()
+    private let previewMetaLabel = UILabel()
+    private let previewTagsLabel = UILabel()
+    private let previewCopyButton = UIButton(type: .system)
+    private let previewCloseButton = UIButton(type: .system)
+    private var previewBackdropTapGesture: UITapGestureRecognizer?
 
     // Gate Card (Used for !hasFullAccess and Unconfigured/Unauthenticated states)
     private let gateContainerView = UIView()
@@ -247,8 +288,10 @@ final class KeyboardViewController: UIInputViewController {
         configureHeightConstraint()
         buildMainInterface()
         buildFilterDropdownOverlay()
+        buildQuickPreviewOverlay()
         buildGateInterface()
         buildToastOverlay()
+        updateInputModeSwitchKeyVisibility()
         applyCurrentVisualState()
         refreshAccessAndSession()
     }
@@ -256,17 +299,20 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         updatePreferredHeightForTraitCollection()
+        updateInputModeSwitchKeyVisibility()
         refreshAccessAndSession()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         lastDisappearDate = Date()
+        dismissQuickPreview()
         cancelTransientWork(cancelSession: false)
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        updateInputModeSwitchKeyVisibility()
         let width = gridCollectionView.bounds.width
         if width > 0, abs(width - lastGridWidth) > 0.5 {
             lastGridWidth = width
@@ -276,6 +322,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
+        updateInputModeSwitchKeyVisibility()
         if previousTraitCollection?.verticalSizeClass != traitCollection.verticalSizeClass {
             updatePreferredHeightForTraitCollection()
         }
@@ -283,6 +330,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
+        dismissQuickPreview()
         copyTask?.cancel()
         copyTask = nil
         copyingItemKey = nil
@@ -317,6 +365,18 @@ final class KeyboardViewController: UIInputViewController {
         let target = traitCollection.verticalSizeClass == .compact ? Self.compactHeight : Self.portraitHeight
         if keyboardHeightConstraint?.constant != target {
             keyboardHeightConstraint?.constant = target
+        }
+    }
+
+    /// Respects `UIInputViewController.needsInputModeSwitchKey` so Face ID iPhones with a system bottom
+    /// globe key do not display a duplicate globe button, while Home-button iPhones and iPads keep it visible.
+    private func updateInputModeSwitchKeyVisibility() {
+        let showGlobe = needsInputModeSwitchKey
+        if globeButton.isHidden == showGlobe {
+            globeButton.isHidden = !showGlobe
+        }
+        if gateGlobeButton.isHidden == showGlobe {
+            gateGlobeButton.isHidden = !showGlobe
         }
     }
 
@@ -526,6 +586,13 @@ final class KeyboardViewController: UIInputViewController {
         gridCollectionView.dataSource = self
         gridCollectionView.delegate = self
 
+        let longPressGesture = UILongPressGestureRecognizer(
+            target: self,
+            action: #selector(handleGridLongPress(_:))
+        )
+        longPressGesture.minimumPressDuration = 0.38
+        gridCollectionView.addGestureRecognizer(longPressGesture)
+
         mainContainerView.addSubview(gridCollectionView)
 
         // Centered empty/loading/error state overlay over grid
@@ -582,6 +649,7 @@ final class KeyboardViewController: UIInputViewController {
         dismissTap.cancelsTouchesInView = false
         dismissTap.delegate = self
         filterBackdropView.addGestureRecognizer(dismissTap)
+        filterBackdropTapGesture = dismissTap
 
         filterCardView.translatesAutoresizingMaskIntoConstraints = false
         filterCardView.backgroundColor = KeyboardPalette.modal
@@ -595,12 +663,12 @@ final class KeyboardViewController: UIInputViewController {
         headerBar.backgroundColor = KeyboardPalette.card
 
         filterHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
-        filterHeaderLabel.text = "切换搜图范围（图库 / 目录）"
+        filterHeaderLabel.text = "筛选范围（图库单选 · 目录可多选）"
         filterHeaderLabel.font = .systemFont(ofSize: 12.5, weight: .bold)
         filterHeaderLabel.textColor = KeyboardPalette.textPrimary
 
         filterCloseButton.translatesAutoresizingMaskIntoConstraints = false
-        filterCloseButton.setTitle("关闭", for: .normal)
+        filterCloseButton.setTitle("完成", for: .normal)
         filterCloseButton.setTitleColor(KeyboardPalette.accentBlue, for: .normal)
         filterCloseButton.titleLabel?.font = .systemFont(ofSize: 12, weight: .semibold)
         filterCloseButton.addTarget(self, action: #selector(handleFilterCloseTap), for: .touchUpInside)
@@ -648,6 +716,163 @@ final class KeyboardViewController: UIInputViewController {
             filterTableView.leadingAnchor.constraint(equalTo: filterCardView.leadingAnchor),
             filterTableView.trailingAnchor.constraint(equalTo: filterCardView.trailingAnchor),
             filterTableView.bottomAnchor.constraint(equalTo: filterCardView.bottomAnchor),
+        ])
+    }
+
+    private func buildQuickPreviewOverlay() {
+        previewBackdropView.translatesAutoresizingMaskIntoConstraints = false
+        previewBackdropView.backgroundColor = UIColor.black.withAlphaComponent(0.76)
+        previewBackdropView.isHidden = true
+
+        let dismissTap = UITapGestureRecognizer(target: self, action: #selector(handlePreviewBackdropTap))
+        dismissTap.cancelsTouchesInView = false
+        dismissTap.delegate = self
+        previewBackdropView.addGestureRecognizer(dismissTap)
+        previewBackdropTapGesture = dismissTap
+
+        previewCardView.translatesAutoresizingMaskIntoConstraints = false
+        previewCardView.backgroundColor = KeyboardPalette.modal
+        previewCardView.layer.cornerRadius = 14
+        previewCardView.layer.borderWidth = 1
+        previewCardView.layer.borderColor = KeyboardPalette.borderStrong.cgColor
+        previewCardView.clipsToBounds = true
+
+        previewImageContainer.translatesAutoresizingMaskIntoConstraints = false
+        previewImageContainer.backgroundColor = KeyboardPalette.canvas
+        previewImageContainer.layer.cornerRadius = 10
+        previewImageContainer.layer.borderWidth = 0.75
+        previewImageContainer.layer.borderColor = KeyboardPalette.border.cgColor
+        previewImageContainer.clipsToBounds = true
+
+        previewImageView.translatesAutoresizingMaskIntoConstraints = false
+        previewImageView.contentMode = .scaleAspectFit
+        previewImageView.clipsToBounds = true
+        previewImageView.backgroundColor = .clear
+
+        previewSpinner.translatesAutoresizingMaskIntoConstraints = false
+        previewSpinner.color = KeyboardPalette.accentSky
+        previewSpinner.hidesWhenStopped = true
+
+        previewMediaBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        previewMediaBadgeLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .bold)
+        previewMediaBadgeLabel.textColor = .white
+        previewMediaBadgeLabel.layer.cornerRadius = 5
+        previewMediaBadgeLabel.clipsToBounds = true
+        previewMediaBadgeLabel.isHidden = true
+
+        previewImageContainer.addSubview(previewImageView)
+        previewImageContainer.addSubview(previewSpinner)
+        previewImageContainer.addSubview(previewMediaBadgeLabel)
+
+        previewTitleLabel.translatesAutoresizingMaskIntoConstraints = false
+        previewTitleLabel.font = .systemFont(ofSize: 13, weight: .bold)
+        previewTitleLabel.textColor = KeyboardPalette.textPrimary
+        previewTitleLabel.numberOfLines = 2
+        previewTitleLabel.lineBreakMode = .byTruncatingTail
+
+        previewMetaLabel.translatesAutoresizingMaskIntoConstraints = false
+        previewMetaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        previewMetaLabel.textColor = KeyboardPalette.textSecondary
+        previewMetaLabel.numberOfLines = 2
+        previewMetaLabel.lineBreakMode = .byTruncatingTail
+
+        previewTagsLabel.translatesAutoresizingMaskIntoConstraints = false
+        previewTagsLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        previewTagsLabel.textColor = KeyboardPalette.accentSky
+        previewTagsLabel.numberOfLines = 3
+        previewTagsLabel.lineBreakMode = .byTruncatingTail
+
+        styleToolbarButton(
+            previewCopyButton,
+            title: "📋 复制发图",
+            backgroundColor: KeyboardPalette.accentBlue,
+            borderColor: KeyboardPalette.accentSky.withAlphaComponent(0.6),
+            textColor: KeyboardPalette.textPrimary,
+            fontSize: 12.5,
+            horizontalPadding: 10
+        )
+        previewCopyButton.heightAnchor.constraint(equalToConstant: 36).isActive = true
+        previewCopyButton.addTarget(self, action: #selector(handlePreviewCopyTap), for: .touchUpInside)
+
+        styleToolbarButton(
+            previewCloseButton,
+            title: "✕ 关闭",
+            backgroundColor: KeyboardPalette.secondaryButton,
+            borderColor: KeyboardPalette.borderStrong,
+            textColor: KeyboardPalette.textSoftWhite,
+            fontSize: 12,
+            horizontalPadding: 10
+        )
+        previewCloseButton.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        previewCloseButton.addTarget(self, action: #selector(handlePreviewCloseTap), for: .touchUpInside)
+
+        let infoStack = UIStackView(arrangedSubviews: [
+            previewTitleLabel,
+            previewMetaLabel,
+            previewTagsLabel,
+        ])
+        infoStack.translatesAutoresizingMaskIntoConstraints = false
+        infoStack.axis = .vertical
+        infoStack.alignment = .fill
+        infoStack.spacing = 4
+
+        let actionStack = UIStackView(arrangedSubviews: [previewCopyButton, previewCloseButton])
+        actionStack.translatesAutoresizingMaskIntoConstraints = false
+        actionStack.axis = .vertical
+        actionStack.alignment = .fill
+        actionStack.spacing = 6
+
+        let rightColumn = UIView()
+        rightColumn.translatesAutoresizingMaskIntoConstraints = false
+        rightColumn.addSubview(infoStack)
+        rightColumn.addSubview(actionStack)
+
+        previewCardView.addSubview(previewImageContainer)
+        previewCardView.addSubview(rightColumn)
+        previewBackdropView.addSubview(previewCardView)
+        mainContainerView.addSubview(previewBackdropView)
+
+        NSLayoutConstraint.activate([
+            previewBackdropView.topAnchor.constraint(equalTo: mainContainerView.topAnchor),
+            previewBackdropView.leadingAnchor.constraint(equalTo: mainContainerView.leadingAnchor),
+            previewBackdropView.trailingAnchor.constraint(equalTo: mainContainerView.trailingAnchor),
+            previewBackdropView.bottomAnchor.constraint(equalTo: mainContainerView.bottomAnchor),
+
+            previewCardView.topAnchor.constraint(equalTo: previewBackdropView.topAnchor, constant: 10),
+            previewCardView.leadingAnchor.constraint(equalTo: previewBackdropView.leadingAnchor, constant: 10),
+            previewCardView.trailingAnchor.constraint(equalTo: previewBackdropView.trailingAnchor, constant: -10),
+            previewCardView.bottomAnchor.constraint(equalTo: previewBackdropView.bottomAnchor, constant: -10),
+
+            previewImageContainer.topAnchor.constraint(equalTo: previewCardView.topAnchor, constant: 10),
+            previewImageContainer.leadingAnchor.constraint(equalTo: previewCardView.leadingAnchor, constant: 10),
+            previewImageContainer.bottomAnchor.constraint(equalTo: previewCardView.bottomAnchor, constant: -10),
+            previewImageContainer.widthAnchor.constraint(equalTo: previewCardView.widthAnchor, multiplier: 0.50),
+
+            previewImageView.topAnchor.constraint(equalTo: previewImageContainer.topAnchor, constant: 2),
+            previewImageView.leadingAnchor.constraint(equalTo: previewImageContainer.leadingAnchor, constant: 2),
+            previewImageView.trailingAnchor.constraint(equalTo: previewImageContainer.trailingAnchor, constant: -2),
+            previewImageView.bottomAnchor.constraint(equalTo: previewImageContainer.bottomAnchor, constant: -2),
+
+            previewSpinner.centerXAnchor.constraint(equalTo: previewImageContainer.centerXAnchor),
+            previewSpinner.centerYAnchor.constraint(equalTo: previewImageContainer.centerYAnchor),
+
+            previewMediaBadgeLabel.leadingAnchor.constraint(equalTo: previewImageContainer.leadingAnchor, constant: 6),
+            previewMediaBadgeLabel.bottomAnchor.constraint(equalTo: previewImageContainer.bottomAnchor, constant: -6),
+            previewMediaBadgeLabel.heightAnchor.constraint(equalToConstant: 18),
+
+            rightColumn.topAnchor.constraint(equalTo: previewCardView.topAnchor, constant: 10),
+            rightColumn.leadingAnchor.constraint(equalTo: previewImageContainer.trailingAnchor, constant: 10),
+            rightColumn.trailingAnchor.constraint(equalTo: previewCardView.trailingAnchor, constant: -10),
+            rightColumn.bottomAnchor.constraint(equalTo: previewCardView.bottomAnchor, constant: -10),
+
+            infoStack.topAnchor.constraint(equalTo: rightColumn.topAnchor),
+            infoStack.leadingAnchor.constraint(equalTo: rightColumn.leadingAnchor),
+            infoStack.trailingAnchor.constraint(equalTo: rightColumn.trailingAnchor),
+
+            actionStack.leadingAnchor.constraint(equalTo: rightColumn.leadingAnchor),
+            actionStack.trailingAnchor.constraint(equalTo: rightColumn.trailingAnchor),
+            actionStack.bottomAnchor.constraint(equalTo: rightColumn.bottomAnchor),
+            actionStack.topAnchor.constraint(greaterThanOrEqualTo: infoStack.bottomAnchor, constant: 8),
         ])
     }
 
@@ -866,6 +1091,23 @@ final class KeyboardViewController: UIInputViewController {
             apiToken = nextToken
             isConfigured = configured
 
+            // Synchronize folder filter with App Group `selectedFolders` written by Main App or previous session.
+            let syncedFolders = snapshot.selectedFolders
+            var folderFilterChanged = false
+            if credentialsChanged || lastSyncedAppGroupFolders == nil {
+                activeFilter = syncedFolders.isEmpty ? .all : .folders(syncedFolders)
+                lastSyncedAppGroupFolders = syncedFolders
+                folderFilterChanged = true
+            } else if lastSyncedAppGroupFolders != syncedFolders {
+                lastSyncedAppGroupFolders = syncedFolders
+                if case .library = activeFilter {
+                    // Preserve explicit single-library filter during this session unless credentials changed.
+                } else {
+                    activeFilter = syncedFolders.isEmpty ? .all : .folders(syncedFolders)
+                    folderFilterChanged = true
+                }
+            }
+
             await deps.thumbnailLoader.updateCredentials(serverUrl: nextServer, token: nextToken)
             guard !Task.isCancelled else { return }
 
@@ -877,7 +1119,7 @@ final class KeyboardViewController: UIInputViewController {
             showMainKeyboard()
             applyCurrentVisualState()
 
-            if credentialsChanged || items.isEmpty {
+            if credentialsChanged || folderFilterChanged || items.isEmpty {
                 loadFoldersAndLibraries()
                 scheduleSearch(immediate: true)
             }
@@ -907,7 +1149,9 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             gateMessageLabel.text = "请先打开「趣宝宝找图」主 App 配置服务器地址并登录账号，登录态将自动同步到此键盘。"
         }
-        gatePrivacyLabel.text = "完成登录后点击下方「刷新状态」，或点击「切换键盘」返回系统输入法。"
+        gatePrivacyLabel.text = needsInputModeSwitchKey
+            ? "完成登录后点击下方「刷新状态」，或点击「切换键盘」返回系统输入法。"
+            : "完成登录后点击下方「刷新状态」，或使用左下角系统地球键切回输入法。"
         updateButtonTitle(
             gateRefreshButton,
             title: "🔄 刷新状态",
@@ -1019,7 +1263,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func rebuildFilterOptions() {
         var options: [FilterPickerOption] = [
-            FilterPickerOption(target: .all, title: "🌐 全部目录与图库", countText: ""),
+            FilterPickerOption(kind: .all, title: "🌐 全部目录与图库", countText: ""),
         ]
 
         let visibleLibraries = libraries.filter {
@@ -1028,19 +1272,33 @@ final class KeyboardViewController: UIInputViewController {
         for lib in visibleLibraries {
             options.append(
                 FilterPickerOption(
-                    target: .library(id: lib.id, name: lib.name),
+                    kind: .library(id: lib.id, name: lib.name),
                     title: "📚 \(lib.name)",
                     countText: "\(lib.itemCount)张"
                 )
             )
         }
 
+        var seenFolderNames = Set<String>()
         for folder in folders where !folder.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let trimmed = folder.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if seenFolderNames.insert(trimmed).inserted {
+                options.append(
+                    FilterPickerOption(
+                        kind: .folder(trimmed),
+                        title: "📁 \(trimmed)",
+                        countText: "\(folder.count)张"
+                    )
+                )
+            }
+        }
+        // Keep any App Group persisted folder visible in the dropdown even if metadata is still loading.
+        for saved in activeFilter.selectedFolderNames where seenFolderNames.insert(saved).inserted {
             options.append(
                 FilterPickerOption(
-                    target: .folder(folder.name),
-                    title: "📁 \(folder.name)",
-                    countText: "\(folder.count)张"
+                    kind: .folder(saved),
+                    title: "📁 \(saved)",
+                    countText: ""
                 )
             )
         }
@@ -1115,19 +1373,186 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     @objc private func handleClearTap() {
-        let trimmedQuery = currentQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedQuery.isEmpty || activeFilter.isActive else { return }
+        let hadQuery = !currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hadFilter = activeFilter.isActive
+        guard hadQuery || hadFilter else {
+            showToast("当前已是全部图库，无需清空", duration: 1.5)
+            return
+        }
 
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         setFilterDropdownVisible(false)
+        dismissQuickPreview()
 
-        if !trimmedQuery.isEmpty {
-            currentQuery = ""
-        } else {
+        currentQuery = ""
+        if hadFilter {
+            let hadFolderFilter = !activeFilter.selectedFolderNames.isEmpty
             activeFilter = .all
+            if hadFolderFilter {
+                persistSelectedFoldersToAppGroup([])
+            }
         }
+
         applyCurrentVisualState()
         scheduleSearch(immediate: true)
+
+        if hadQuery && hadFilter {
+            showToast("已清空搜索词与筛选范围", duration: 1.8)
+        } else if hadQuery {
+            showToast("已清空搜索词", duration: 1.6)
+        } else {
+            showToast("已重置为全部目录", duration: 1.6)
+        }
+    }
+
+    @objc private func handleGridLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began else { return }
+        let location = gesture.location(in: gridCollectionView)
+        guard let indexPath = gridCollectionView.indexPathForItem(at: location),
+              indexPath.item >= 0,
+              indexPath.item < items.count else {
+            return
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        showQuickPreview(for: items[indexPath.item])
+    }
+
+    @objc private func handlePreviewBackdropTap() {
+        dismissQuickPreview()
+    }
+
+    @objc private func handlePreviewCloseTap() {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        dismissQuickPreview()
+    }
+
+    @objc private func handlePreviewCopyTap() {
+        guard let item = previewingItem else { return }
+        dismissQuickPreview()
+        copyItemToPasteboard(item)
+    }
+
+    private func showQuickPreview(for item: PictureItem) {
+        setFilterDropdownVisible(false)
+        previewLoadTask?.cancel()
+        previewLoadTask = nil
+        previewingItem = item
+
+        previewTitleLabel.text = item.displayTitle()
+
+        var metaParts: [String] = []
+        if item.width > 0 && item.height > 0 {
+            metaParts.append("\(item.width)×\(item.height)")
+        }
+        let sizeStr = item.formatSize()
+        if !sizeStr.isEmpty {
+            metaParts.append(sizeStr)
+        }
+        let extStr = item.ext.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !extStr.isEmpty {
+            metaParts.append(extStr)
+        }
+        if !item.folder.isEmpty {
+            metaParts.append("📁 \(item.folder)")
+        }
+        previewMetaLabel.text = metaParts.isEmpty ? "原画素材" : metaParts.joined(separator: " · ")
+
+        let tagPreview = Self.buildPreviewTagsSummary(for: item)
+        previewTagsLabel.text = tagPreview
+        previewTagsLabel.isHidden = tagPreview.isEmpty
+
+        if item.isVideo {
+            let duration = item.formatDuration()
+            previewMediaBadgeLabel.text = duration.isEmpty ? " ▶ 视频 " : " ▶ \(duration) "
+            previewMediaBadgeLabel.backgroundColor = UIColor.black.withAlphaComponent(0.78)
+            previewMediaBadgeLabel.isHidden = false
+        } else if item.isGif {
+            previewMediaBadgeLabel.text = " GIF "
+            previewMediaBadgeLabel.backgroundColor = KeyboardPalette.gifPurple
+            previewMediaBadgeLabel.isHidden = false
+        } else if item.isPrivate {
+            previewMediaBadgeLabel.text = " 私密 "
+            previewMediaBadgeLabel.backgroundColor = KeyboardPalette.accentRed.withAlphaComponent(0.92)
+            previewMediaBadgeLabel.isHidden = false
+        } else {
+            previewMediaBadgeLabel.isHidden = true
+        }
+
+        let cachedThumbKey = "kbd_thumb_\(item.uniqueKey)"
+        let instantThumb = deps.thumbnailLoader.cachedImage(forKey: cachedThumbKey)
+        previewImageView.image = instantThumb
+
+        previewBackdropView.isHidden = false
+        mainContainerView.bringSubviewToFront(previewBackdropView)
+        view.bringSubviewToFront(toastContainerView)
+
+        let targetURL = Self.resolveQuickPreviewURL(for: item)
+        guard !targetURL.isEmpty else {
+            previewSpinner.stopAnimating()
+            return
+        }
+
+        if instantThumb == nil {
+            previewSpinner.startAnimating()
+        }
+        let expectedKey = item.uniqueKey
+        let loader = deps.thumbnailLoader
+        previewLoadTask = Task { [weak self] in
+            let image = await loader.loadQuickPreview(
+                url: targetURL,
+                maxPixelSize: KeyboardThumbnailLoader.maxQuickPreviewPixelSize
+            )
+            guard !Task.isCancelled, let self, self.previewingItem?.uniqueKey == expectedKey else {
+                return
+            }
+            self.previewSpinner.stopAnimating()
+            if let image {
+                self.previewImageView.image = image
+            }
+        }
+    }
+
+    private func dismissQuickPreview() {
+        previewLoadTask?.cancel()
+        previewLoadTask = nil
+        previewingItem = nil
+        previewSpinner.stopAnimating()
+        previewImageView.image = nil
+        previewBackdropView.isHidden = true
+    }
+
+    private static func resolveQuickPreviewURL(for item: PictureItem) -> String {
+        if item.isVideo {
+            let hasDistinctImagePreview = item.hasPreview
+                && !item.previewUrl.isEmpty
+                && item.previewUrl != item.originalUrl
+            return hasDistinctImagePreview ? item.previewUrl : item.thumbUrl
+        }
+        if !item.previewUrl.isEmpty && item.previewUrl != item.originalUrl {
+            return item.previewUrl
+        }
+        return item.thumbUrl.isEmpty ? item.previewUrl : item.thumbUrl
+    }
+
+    private static func buildPreviewTagsSummary(for item: PictureItem) -> String {
+        var seen = Set<String>()
+        var tags: [String] = []
+        let candidates = item.userTags + [item.brand, item.model, item.kit] + item.parts
+        for raw in candidates {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty, clean != "未知", seen.insert(clean).inserted else { continue }
+            tags.append("#\(clean)")
+            if tags.count >= 6 { break }
+        }
+        return tags.joined(separator: " ")
+    }
+
+    private func persistSelectedFoldersToAppGroup(_ folders: [String]) {
+        lastSyncedAppGroupFolders = folders
+        let store = deps.preferencesStore
+        Task {
+            await store.setSelectedFolders(folders)
+        }
     }
 
     @objc private func handleQuickChipTap(_ sender: UIButton) {
@@ -1238,8 +1663,8 @@ final class KeyboardViewController: UIInputViewController {
         case .all:
             selectedFolders = []
             selectedLibraryId = nil
-        case let .folder(name):
-            selectedFolders = [name]
+        case let .folders(names):
+            selectedFolders = names
             selectedLibraryId = nil
         case let .library(id, _):
             selectedFolders = []
@@ -1605,6 +2030,8 @@ final class KeyboardViewController: UIInputViewController {
         metadataTask = nil
         copyTask?.cancel()
         copyTask = nil
+        previewLoadTask?.cancel()
+        previewLoadTask = nil
         toastTask?.cancel()
         toastTask = nil
         copyingItemKey = nil
@@ -1707,7 +2134,19 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
         }
 
         let option = filterOptions[indexPath.row]
-        let isSelected = option.target == activeFilter
+        let isSelected: Bool
+        switch option.kind {
+        case .all:
+            isSelected = activeFilter == .all
+        case let .library(id, _):
+            if case let .library(activeId, _) = activeFilter {
+                isSelected = (activeId == id)
+            } else {
+                isSelected = false
+            }
+        case let .folder(name):
+            isSelected = activeFilter.selectedFolderNames.contains(name)
+        }
         cell.configure(title: option.title, countText: option.countText, isSelected: isSelected)
         return cell
     }
@@ -1716,10 +2155,41 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
         guard indexPath.row >= 0, indexPath.row < filterOptions.count else { return }
         let option = filterOptions[indexPath.row]
         UISelectionFeedbackGenerator().selectionChanged()
-        activeFilter = option.target
-        setFilterDropdownVisible(false)
-        applyCurrentVisualState()
-        scheduleSearch(immediate: true)
+
+        switch option.kind {
+        case .all:
+            activeFilter = .all
+            persistSelectedFoldersToAppGroup([])
+            setFilterDropdownVisible(false)
+            applyCurrentVisualState()
+            scheduleSearch(immediate: true)
+
+        case let .library(id, name):
+            activeFilter = .library(id: id, name: name)
+            persistSelectedFoldersToAppGroup([])
+            setFilterDropdownVisible(false)
+            applyCurrentVisualState()
+            scheduleSearch(immediate: true)
+
+        case let .folder(name):
+            var selectedSet = Set(activeFilter.selectedFolderNames)
+            if selectedSet.contains(name) {
+                selectedSet.remove(name)
+            } else {
+                selectedSet.insert(name)
+            }
+            let ordered = folders
+                .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { selectedSet.contains($0) }
+            let extras = selectedSet.subtracting(ordered).sorted()
+            let nextFolders = ordered + extras
+
+            activeFilter = nextFolders.isEmpty ? .all : .folders(nextFolders)
+            persistSelectedFoldersToAppGroup(nextFolders)
+            filterTableView.reloadData()
+            applyCurrentVisualState()
+            scheduleSearch(immediate: true)
+        }
     }
 }
 
@@ -1727,8 +2197,15 @@ extension KeyboardViewController: UITableViewDataSource, UITableViewDelegate {
 
 extension KeyboardViewController: UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        let location = touch.location(in: filterBackdropView)
-        return !filterCardView.frame.contains(location)
+        if gestureRecognizer === filterBackdropTapGesture {
+            let location = touch.location(in: filterBackdropView)
+            return !filterCardView.frame.contains(location)
+        }
+        if gestureRecognizer === previewBackdropTapGesture {
+            let location = touch.location(in: previewBackdropView)
+            return !previewCardView.frame.contains(location)
+        }
+        return true
     }
 }
 

@@ -5,7 +5,7 @@ public enum AppGroupConstants {
     public static let defaultBundleIdentifier = "com.qubaobao.picturemanager"
     public static let marketingVersion = "1.13.0"
     public static let displayVersion = "v1.13.0-multihost"
-    public static let buildNumber = 43
+    public static let buildNumber = 44
     public static let backgroundSyncTaskSuffix = ".sync"
 
     /// Derives the shared App Group identifier (`group.<mainBundleId>`) from either

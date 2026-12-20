@@ -31,46 +31,58 @@ public struct SyncCenterSheet: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            stickyHeader
+        ScrollViewReader { scrollProxy in
+            VStack(spacing: 0) {
+                stickyHeader
 
-            ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 14) {
-                    permissionStatusBanner
-                    liveConsoleSection
-                    uploadTargetLibraryCard
-                    syncStrategyAndFormatsCard
-                    localAlbumWhitelistCard
-                    postTagAutoCleanCard
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("sync_top_anchor")
+                        permissionStatusBanner
+                        liveConsoleSection
+                        uploadTargetLibraryCard
+                        syncStrategyAndFormatsCard
+                        localAlbumWhitelistCard
+                        postTagAutoCleanCard
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 14)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
-            }
 
-            stickyFooter
-        }
-        .background(PMColor.bgModal.ignoresSafeArea())
-        .task {
-            await viewModel.bindAndLoad(
-                container: container,
-                appState: appState,
-                toastCenter: toastCenter
-            )
-        }
-        .onChange(of: appState.syncProgress.running) { running in
-            if !running {
-                Task {
-                    await viewModel.loadPreferencesAndLocalState()
+                stickyFooter(scrollProxy: scrollProxy)
+            }
+            .background(PMColor.bgModal.ignoresSafeArea())
+            .task {
+                await viewModel.bindAndLoad(
+                    container: container,
+                    appState: appState,
+                    toastCenter: toastCenter
+                )
+            }
+            .onChange(of: appState.syncProgress.running) { running in
+                if running {
+                    withAnimation(PMAnimation.appleEaseOut(duration: 0.25)) {
+                        scrollProxy.scrollTo("sync_top_anchor", anchor: .top)
+                    }
+                } else {
+                    Task {
+                        await viewModel.loadPreferencesAndLocalState()
+                    }
                 }
             }
-        }
-        .alert("当前非 Wi-Fi 网络", isPresented: $viewModel.showWifiOverrideConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("忽略限制并立即同步") {
-                viewModel.startSyncNow(ignoreWifiGuard: true)
+            .alert("当前非 Wi-Fi 网络", isPresented: $viewModel.showWifiOverrideConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("忽略限制并立即同步") {
+                    viewModel.startSyncNow(ignoreWifiGuard: true)
+                    withAnimation(PMAnimation.appleEaseOut(duration: 0.25)) {
+                        scrollProxy.scrollTo("sync_top_anchor", anchor: .top)
+                    }
+                }
+            } message: {
+                Text("你已开启「仅 Wi-Fi 同步」，当前设备正在使用移动网络。本次手动同步是否临时忽略 Wi-Fi 限制并立即无损上传？")
             }
-        } message: {
-            Text("你已开启「仅 Wi-Fi 同步」，当前设备正在使用移动网络。本次手动同步是否临时忽略 Wi-Fi 限制并立即无损上传？")
         }
     }
 
@@ -265,24 +277,14 @@ public struct SyncCenterSheet: View {
                 viewModel.stopSync()
             }
 
-            HStack(spacing: 10) {
-                if appState.syncProgress.running {
-                    PMFilledButton(
-                        "⏹ 停止同步",
-                        backgroundColor: PMColor.accentRed,
-                        height: 44
-                    ) {
-                        viewModel.stopSync()
-                    }
-                } else {
-                    PMFilledButton(
-                        "🚀 立即同步",
-                        backgroundColor: PMColor.accentBlue,
-                        height: 44,
-                        isDisabled: !appState.canPerformWriteOperations || !viewModel.photoAuthState.isReadable
-                    ) {
-                        Task { await viewModel.requestStartSync() }
-                    }
+            if !appState.syncProgress.running {
+                PMFilledButton(
+                    "🚀 立即同步",
+                    backgroundColor: PMColor.accentBlue,
+                    height: 44,
+                    isDisabled: !appState.canPerformWriteOperations || !viewModel.photoAuthState.isReadable
+                ) {
+                    Task { _ = await viewModel.requestStartSync() }
                 }
             }
         }
@@ -442,7 +444,9 @@ public struct SyncCenterSheet: View {
                         get: { viewModel.autoSyncEnabled },
                         set: { newVal in
                             PMHaptics.selection()
-                            viewModel.autoSyncEnabled = newVal
+                            withAnimation(newVal ? PMAnimation.sectionExpand : PMAnimation.sectionCollapse) {
+                                viewModel.autoSyncEnabled = newVal
+                            }
                             Task { await viewModel.persistAllSyncPreferences() }
                         }
                     )) {
@@ -457,26 +461,29 @@ public struct SyncCenterSheet: View {
                     }
                     .tint(PMColor.accentGreen)
 
-                    PMNestedSubGroup(accentColor: PMColor.accentBlue) {
-                        Toggle(isOn: Binding(
-                            get: { viewModel.wifiOnlySync },
-                            set: { newVal in
-                                PMHaptics.selection()
-                                viewModel.wifiOnlySync = newVal
-                                Task { await viewModel.persistAllSyncPreferences() }
+                    if viewModel.autoSyncEnabled {
+                        PMNestedSubGroup(accentColor: PMColor.accentBlue) {
+                            Toggle(isOn: Binding(
+                                get: { viewModel.wifiOnlySync },
+                                set: { newVal in
+                                    PMHaptics.selection()
+                                    viewModel.wifiOnlySync = newVal
+                                    Task { await viewModel.persistAllSyncPreferences() }
+                                }
+                            )) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("仅 Wi-Fi 同步")
+                                        .font(PMFont.childRowTitle)
+                                        .foregroundStyle(PMColor.textPrimary)
+                                    Text("移动网络下暂停自动同步，手动点击立即同步时将先弹单次确认")
+                                        .font(PMFont.caption)
+                                        .foregroundStyle(PMColor.textSecondary)
+                                }
                             }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("仅 Wi-Fi 同步")
-                                    .font(PMFont.childRowTitle)
-                                    .foregroundStyle(PMColor.textPrimary)
-                                Text("移动网络下暂停自动同步，手动点击立即同步时将先弹单次确认")
-                                    .font(PMFont.caption)
-                                    .foregroundStyle(PMColor.textSecondary)
-                            }
+                            .tint(PMColor.accentBlue)
+                            .padding(.vertical, 4)
                         }
-                        .tint(PMColor.accentBlue)
-                        .padding(.vertical, 4)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
                     }
                 }
             }
@@ -1043,42 +1050,63 @@ public struct SyncCenterSheet: View {
 
     // MARK: - Sticky Footer
 
-    private var stickyFooter: some View {
+    private func stickyFooter(scrollProxy: ScrollViewProxy) -> some View {
         VStack(spacing: 0) {
             PMGroupedDivider(insetLeading: 0)
             HStack(spacing: 10) {
-                PMFilledButton(
-                    "仅保存",
-                    backgroundColor: PMColor.secondaryButtonFill,
-                    foregroundColor: PMColor.textSoftWhite,
-                    borderColor: PMColor.secondaryButtonBorder,
-                    height: 44
-                ) {
-                    Task {
-                        await viewModel.persistAllSyncPreferences()
-                        PMHaptics.success()
-                        toastCenter.showSuccess("已保存同步配置")
-                        router.dismissSheet()
-                    }
-                }
-                .frame(maxWidth: 112)
-
                 if appState.syncProgress.running {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .tint(PMColor.accentBlue)
+                            .scaleEffect(0.85)
+                        Text("同步进行中（\(appState.syncProgress.percent)%）· 可在顶部卡片停止")
+                            .font(.system(size: 12.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(PMColor.accentTeal)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
                     PMFilledButton(
-                        "⏹ 停止同步",
-                        backgroundColor: PMColor.accentRed,
+                        "关闭",
+                        backgroundColor: PMColor.secondaryButtonFill,
+                        foregroundColor: PMColor.textSoftWhite,
+                        borderColor: PMColor.secondaryButtonBorder,
                         height: 44
                     ) {
-                        viewModel.stopSync()
+                        router.dismissSheet()
                     }
+                    .frame(maxWidth: 104)
                 } else {
                     PMFilledButton(
-                        "🚀 保存并立即同步",
+                        "完成",
+                        backgroundColor: PMColor.secondaryButtonFill,
+                        foregroundColor: PMColor.textSoftWhite,
+                        borderColor: PMColor.secondaryButtonBorder,
+                        height: 44
+                    ) {
+                        Task {
+                            await viewModel.persistAllSyncPreferences()
+                            PMHaptics.success()
+                            router.dismissSheet()
+                        }
+                    }
+                    .frame(maxWidth: 112)
+
+                    PMFilledButton(
+                        "🚀 立即同步",
                         backgroundColor: PMColor.accentBlue,
                         height: 44,
                         isDisabled: !appState.canPerformWriteOperations || !viewModel.photoAuthState.isReadable
                     ) {
-                        Task { await viewModel.requestStartSync() }
+                        Task {
+                            let started = await viewModel.requestStartSync()
+                            if started {
+                                withAnimation(PMAnimation.appleEaseOut(duration: 0.25)) {
+                                    scrollProxy.scrollTo("sync_top_anchor", anchor: .top)
+                                }
+                            }
+                        }
                     }
                 }
             }

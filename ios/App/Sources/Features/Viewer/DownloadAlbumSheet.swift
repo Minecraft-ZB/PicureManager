@@ -639,6 +639,10 @@ public struct DownloadAlbumSheet: View {
             )
             completionSummary = summary
 
+            if !cancelled && summary.totalSucceeded > 0 {
+                NotificationCenter.default.post(name: .pmGalleryBatchActionDidComplete, object: nil)
+            }
+
             if !cancelled && failures.isEmpty && filesAppResults.isEmpty {
                 PMHaptics.success()
                 toastCenter.showSuccess(

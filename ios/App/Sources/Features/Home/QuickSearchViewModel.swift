@@ -13,6 +13,7 @@ private final class QuickSearchSessionCache {
     var lastScope: SearchScope = .sample
     var privateActivatedAt: Date?
     var lastAutoClearToken: UInt64 = 0
+    var lastClosedAt: Date?
 
     func resetForAccount(signature: String, autoClearToken: UInt64) {
         accountSignature = signature
@@ -20,6 +21,7 @@ private final class QuickSearchSessionCache {
         lastScope = .sample
         privateActivatedAt = nil
         lastAutoClearToken = autoClearToken
+        lastClosedAt = nil
     }
 }
 
@@ -55,6 +57,7 @@ public final class QuickSearchViewModel: ObservableObject {
 
     @Published public private(set) var isQuickSavingToAlbum: Bool = false
     @Published public private(set) var quickSaveProgressText: String = ""
+    @Published public private(set) var isBatchDeleting: Bool = false
 
     // MARK: - Private Coordination
 
@@ -97,6 +100,15 @@ public final class QuickSearchViewModel: ObservableObject {
 
     public var hasPrivateSelection: Bool {
         selectedItems.contains(where: \.isPrivate)
+    }
+
+    public var deletableSelectedItems: [PictureItem] {
+        guard appState?.canPerformWriteOperations == true else { return [] }
+        return selectedItems.filter { $0.canDelete && !$0.libraryId.isEmpty && !$0.id.isEmpty }
+    }
+
+    public var canBatchDeleteSelection: Bool {
+        !deletableSelectedItems.isEmpty
     }
 
     public var canLoadMore: Bool {
@@ -156,16 +168,34 @@ public final class QuickSearchViewModel: ObservableObject {
 
         let cache = QuickSearchSessionCache.shared
         let signature = "\(appState.serverURL)|\(appState.currentProfile?.userId ?? "")"
+        let freshPrefs = await container.preferencesStore.loadSnapshot()
 
+        var clearedByCollapseTimeout = false
         if !appState.isConfigured || cache.accountSignature != signature {
             cache.resetForAccount(signature: signature, autoClearToken: appState.quickSearchAutoClearToken)
-        } else if cache.lastAutoClearToken != appState.quickSearchAutoClearToken {
-            cache.lastQuery = ""
-            cache.lastAutoClearToken = appState.quickSearchAutoClearToken
+        } else {
+            if cache.lastAutoClearToken != appState.quickSearchAutoClearToken {
+                cache.lastQuery = ""
+                cache.lastAutoClearToken = appState.quickSearchAutoClearToken
+            }
+            if let closedAt = cache.lastClosedAt {
+                cache.lastClosedAt = nil
+                if freshPrefs.autoClearSearchEnabled
+                    && freshPrefs.autoClearOnTimeout
+                    && freshPrefs.autoClearSearchSeconds > 0
+                    && !cache.lastQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    && Date().timeIntervalSince(closedAt) >= TimeInterval(freshPrefs.autoClearSearchSeconds) {
+                    cache.lastQuery = ""
+                    clearedByCollapseTimeout = true
+                }
+            }
         }
 
         // Restore query without firing a spurious debounce before initial fetch.
         setQueryProgrammatically(cache.lastQuery)
+        if clearedByCollapseTimeout {
+            toastCenter.show("🧹 离开超时，已自动清空搜索框", style: .info)
+        }
 
         // Restore scope while enforcing canAccessPrivate and 5-minute auto-reset expiry.
         if !appState.canAccessPrivate {
@@ -208,7 +238,30 @@ public final class QuickSearchViewModel: ObservableObject {
         }
     }
 
+    public func handleReappearIfNeeded() {
+        guard isAttached, let appState else { return }
+        let cache = QuickSearchSessionCache.shared
+        guard let closedAt = cache.lastClosedAt else { return }
+        cache.lastClosedAt = nil
+
+        let prefs = appState.preferences
+        let elapsed = Date().timeIntervalSince(closedAt)
+        if prefs.autoClearSearchEnabled
+            && prefs.autoClearOnTimeout
+            && prefs.autoClearSearchSeconds > 0
+            && elapsed >= TimeInterval(prefs.autoClearSearchSeconds) {
+            let hadQuery = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            cache.lastQuery = ""
+            if hadQuery {
+                setQueryProgrammatically("")
+                triggerSearchImmediately()
+                toastCenter?.show("🧹 离开超时，已自动清空搜索框", style: .info)
+            }
+        }
+    }
+
     public func teardown() {
+        QuickSearchSessionCache.shared.lastClosedAt = Date()
         debounceTask?.cancel()
         debounceTask = nil
         searchTask?.cancel()
@@ -480,6 +533,66 @@ public final class QuickSearchViewModel: ObservableObject {
         }
     }
 
+    public func performBatchDelete() async {
+        guard !isBatchDeleting,
+              let container,
+              let appState else {
+            return
+        }
+        if appState.isStaff {
+            toastCenter?.showWarning("当前为客服只读模式，无法删除图片")
+            return
+        }
+        guard appState.canPerformWriteOperations else {
+            toastCenter?.showWarning("当前账号无删除权限")
+            return
+        }
+        let targets = deletableSelectedItems
+        guard !targets.isEmpty else {
+            toastCenter?.showWarning("所选项目均为只读，无法删除")
+            return
+        }
+
+        // Strictly serialize `item_id` via `ItemRefByItemId` for `POST /api/items/delete`.
+        let refs = targets.map { ItemRefByItemId(libraryId: $0.libraryId, itemId: $0.id) }
+        let deletedKeys = targets.map(\.uniqueKey)
+
+        isBatchDeleting = true
+        defer { isBatchDeleting = false }
+
+        let credentials = await container.currentCredentials()
+        guard !credentials.serverUrl.isEmpty, !credentials.token.isEmpty else {
+            toastCenter?.showError("未配置服务器连接，无法删除")
+            return
+        }
+
+        do {
+            let result = try await container.apiClient.deleteItemsBatch(
+                serverUrl: credentials.serverUrl,
+                token: credentials.token,
+                items: refs
+            )
+            guard result.ok || result.deleted > 0 else {
+                let msg = result.error.isEmpty ? "删除失败" : result.error
+                PMHaptics.error()
+                toastCenter?.showError("删除失败：\(msg)")
+                return
+            }
+
+            applyDeletedKeys(Set(deletedKeys))
+            clearSelection()
+            appState.notifyItemsDeleted(uniqueKeys: deletedKeys)
+            Task {
+                await appState.refreshLibraries()
+            }
+            PMHaptics.success()
+            toastCenter?.showSuccess("🗑️ 已移入 \(result.retentionDays) 天回收站（\(result.deleted) 项）")
+        } catch {
+            PMHaptics.error()
+            toastCenter?.showError("删除失败：\(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Reactive Cross-Feature Event Synchronization
 
     public func handleAutoClearTokenChanged(_ newToken: UInt64) {
@@ -542,7 +655,53 @@ public final class QuickSearchViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Network Search & Infinite Pagination
+    // MARK: - Network Search, Pull-to-Refresh & Infinite Pagination
+
+    public func refreshResults() async {
+        guard let container, let appState, appState.isConfigured else { return }
+
+        debounceTask?.cancel()
+        debounceTask = nil
+        searchTask?.cancel()
+        searchTask = nil
+        searchGeneration &+= 1
+        let generation = searchGeneration
+
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentScope = appState.canAccessPrivate ? scope : .sample
+        let currentFolders = selectedFolders
+        let deletedSnapshot = appState.deletedItemKeys
+
+        let credentials = await container.currentCredentials()
+        guard !credentials.serverUrl.isEmpty, !credentials.token.isEmpty else { return }
+
+        do {
+            async let searchCall = container.apiClient.search(
+                serverUrl: credentials.serverUrl,
+                token: credentials.token,
+                query: trimmedQuery,
+                scope: currentScope,
+                limit: Self.pageSize,
+                offset: 0,
+                mode: .query,
+                folders: currentFolders,
+                libraryId: nil,
+                sort: .latest,
+                filter: .all
+            )
+            async let foldersCall: Void = appState.refreshFolders(scope: currentScope)
+            let (response, _) = try await (searchCall, foldersCall)
+
+            guard !Task.isCancelled, searchGeneration == generation else { return }
+            let latestDeleted = appState.deletedItemKeys.isEmpty ? deletedSnapshot : appState.deletedItemKeys
+            applySearchResponse(response, reset: true, deletedKeys: latestDeleted)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard searchGeneration == generation else { return }
+            toastCenter?.showError("刷新失败：\(error.localizedDescription)")
+        }
+    }
 
     public func loadMoreIfNeeded(currentIndex: Int) {
         guard canLoadMore else { return }

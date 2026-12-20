@@ -124,6 +124,13 @@ public struct AppSheetHostModifier: ViewModifier {
                 ZStack {
                     PMColor.bgModal.ignoresSafeArea()
                     registry.makeSheetView(route)
+                    if router.nestedSheet == nil {
+                        PMToastOverlay(
+                            toastCenter: appState.toastCenter,
+                            bottomInset: 24
+                        )
+                        .zIndex(100)
+                    }
                 }
                 .preferredColorScheme(.dark)
                 .environmentObject(container)
@@ -135,6 +142,11 @@ public struct AppSheetHostModifier: ViewModifier {
                     ZStack {
                         PMColor.bgModal.ignoresSafeArea()
                         registry.makeSheetView(nestedRoute)
+                        PMToastOverlay(
+                            toastCenter: appState.toastCenter,
+                            bottomInset: 24
+                        )
+                        .zIndex(100)
                     }
                     .preferredColorScheme(.dark)
                     .environmentObject(container)

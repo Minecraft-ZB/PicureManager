@@ -122,6 +122,8 @@ public final class AppContainer: ObservableObject {
             preferences: preferences,
             localSyncEngine: syncEngine,
             photoLibraryScanner: scanner,
+            autoCleanEngine: autoClean,
+            autoCleanLedger: autoCleanLedger,
             bundleIdentifier: resolvedBundleId
         )
 

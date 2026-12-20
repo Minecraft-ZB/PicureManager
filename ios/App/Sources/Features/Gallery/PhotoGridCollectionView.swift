@@ -165,9 +165,32 @@ public struct PhotoGridCollectionView: UIViewRepresentable {
             collectionView.reloadData()
         }
 
-        // 3. Smooth animated layout update when column count changes (pinch or button cycle).
+        // 3. Smooth animated layout update anchored to focal item when column count changes.
         if previousColumns != coordinator.columns {
+            let wasAtTop = (collectionView.contentOffset.y + collectionView.contentInset.top) <= 4
+            let anchorIndexPath: IndexPath? = {
+                if let pending = coordinator.pendingPinchAnchorIndexPath,
+                   pending.item < items.count {
+                    return pending
+                }
+                let visibleMidY = collectionView.contentOffset.y
+                    + collectionView.contentInset.top
+                    + max(0, collectionView.bounds.height - collectionView.contentInset.top) * 0.35
+                let probePoint = CGPoint(x: collectionView.bounds.midX, y: visibleMidY)
+                if let hit = collectionView.indexPathForItem(at: probePoint), hit.item < items.count {
+                    return hit
+                }
+                let sortedVisible = collectionView.indexPathsForVisibleItems.sorted()
+                if !sortedVisible.isEmpty {
+                    let mid = sortedVisible[sortedVisible.count / 2]
+                    return mid.item < items.count ? mid : nil
+                }
+                return nil
+            }()
+            coordinator.pendingPinchAnchorIndexPath = nil
+
             if let layout = collectionView.collectionViewLayout as? UICollectionViewFlowLayout {
+                coordinator.isAdjustingInsets = true
                 UIView.animate(
                     withDuration: 0.22,
                     delay: 0,
@@ -175,10 +198,19 @@ public struct PhotoGridCollectionView: UIViewRepresentable {
                     initialSpringVelocity: 0.4,
                     options: [.allowUserInteraction]
                 ) {
-                    collectionView.performBatchUpdates({
-                        layout.invalidateLayout()
-                    })
+                    layout.invalidateLayout()
+                    collectionView.layoutIfNeeded()
+                    if wasAtTop {
+                        collectionView.setContentOffset(
+                            CGPoint(x: 0, y: -collectionView.contentInset.top),
+                            animated: false
+                        )
+                    } else if let anchor = anchorIndexPath, anchor.item < items.count {
+                        collectionView.scrollToItem(at: anchor, at: .centeredVertically, animated: false)
+                    }
                 }
+                coordinator.lastContentOffsetY = collectionView.contentOffset.y
+                coordinator.isAdjustingInsets = false
             }
             for case let cell as PhotoGridCell in collectionView.visibleCells {
                 if let indexPath = collectionView.indexPath(for: cell), indexPath.item < items.count {
@@ -273,6 +305,8 @@ public struct PhotoGridCollectionView: UIViewRepresentable {
         weak var longPressGesture: UILongPressGestureRecognizer?
 
         var isAdjustingInsets = false
+        var isPinching = false
+        var pendingPinchAnchorIndexPath: IndexPath?
         var lastContentOffsetY: CGFloat = 0
         var lastScrollToTopToken: UInt64 = 0
         private var hasScaledInCurrentPinch = false
@@ -361,7 +395,10 @@ public struct PhotoGridCollectionView: UIViewRepresentable {
         }
 
         public func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            guard !isAdjustingInsets else { return }
+            guard !isAdjustingInsets && !isPinching else {
+                lastContentOffsetY = scrollView.contentOffset.y
+                return
+            }
             let currentY = scrollView.contentOffset.y
             let topInset = scrollView.contentInset.top
             let effectiveOffsetY = currentY + topInset
@@ -398,9 +435,20 @@ public struct PhotoGridCollectionView: UIViewRepresentable {
         @objc func handlePinch(_ gesture: UIPinchGestureRecognizer) {
             switch gesture.state {
             case .began:
+                isPinching = true
                 hasScaledInCurrentPinch = false
+                if let cv = collectionView {
+                    let center = gesture.location(in: cv)
+                    pendingPinchAnchorIndexPath = cv.indexPathForItem(at: center)
+                    // Arrest any active scroll momentum immediately so pinch stays locked to the focal area.
+                    cv.setContentOffset(cv.contentOffset, animated: false)
+                    lastContentOffsetY = cv.contentOffset.y
+                }
             case .changed:
                 guard !hasScaledInCurrentPinch else { return }
+                if pendingPinchAnchorIndexPath == nil, let cv = collectionView {
+                    pendingPinchAnchorIndexPath = cv.indexPathForItem(at: gesture.location(in: cv))
+                }
                 if gesture.scale > 1.22 && columns > 2 {
                     hasScaledInCurrentPinch = true
                     parent.onPinchColumnChange(columns - 1)
@@ -410,6 +458,10 @@ public struct PhotoGridCollectionView: UIViewRepresentable {
                 }
             case .ended, .cancelled, .failed:
                 hasScaledInCurrentPinch = false
+                isPinching = false
+                if let cv = collectionView {
+                    lastContentOffsetY = cv.contentOffset.y
+                }
             default:
                 break
             }
@@ -430,11 +482,8 @@ public struct PhotoGridCollectionView: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            if gestureRecognizer === pinchGesture,
-               let cv = collectionView,
-               otherGestureRecognizer === cv.panGestureRecognizer {
-                return true
-            }
+            _ = (gestureRecognizer, otherGestureRecognizer)
+            // Never allow pinch-to-zoom and vertical scroll pan to compete simultaneously.
             return false
         }
     }
@@ -531,7 +580,7 @@ private final class PhotoGridCell: UICollectionViewCell {
         cancelImageLoad()
         representedKey = nextKey
 
-        let cacheKey = "t_\(item.id)"
+        let cacheKey = ViewerUtilities.thumbnailCacheKey(for: item)
         if let loader = remoteImageLoader,
            let cached = loader.cachedImage(cacheKey: cacheKey, category: .thumbnail) {
             imageView.image = cached

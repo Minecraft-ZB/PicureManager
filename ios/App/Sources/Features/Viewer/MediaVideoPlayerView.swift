@@ -10,7 +10,10 @@ public struct MediaVideoPlayerView: View {
     public let item: PictureItem
     public let isActivePage: Bool
     public let viewerChromeVisible: Bool
+    public let viewerBottomBarInset: CGFloat
+    public let autoPlayWhenActive: Bool
     public let onSingleTap: (() -> Void)?
+    public let onChromeVisibilityRequest: ((Bool) -> Void)?
     public let onDismissDragProgress: ((CGFloat) -> Void)?
     public let onSwipeDownDismiss: (() -> Void)?
     public let onRequestDownload: (() -> Void)?
@@ -26,7 +29,10 @@ public struct MediaVideoPlayerView: View {
         item: PictureItem,
         isActivePage: Bool = true,
         viewerChromeVisible: Bool = true,
+        viewerBottomBarInset: CGFloat = 210,
+        autoPlayWhenActive: Bool = false,
         onSingleTap: (() -> Void)? = nil,
+        onChromeVisibilityRequest: ((Bool) -> Void)? = nil,
         onDismissDragProgress: ((CGFloat) -> Void)? = nil,
         onSwipeDownDismiss: (() -> Void)? = nil,
         onRequestDownload: (() -> Void)? = nil
@@ -34,7 +40,10 @@ public struct MediaVideoPlayerView: View {
         self.item = item
         self.isActivePage = isActivePage
         self.viewerChromeVisible = viewerChromeVisible
+        self.viewerBottomBarInset = viewerBottomBarInset
+        self.autoPlayWhenActive = autoPlayWhenActive
         self.onSingleTap = onSingleTap
+        self.onChromeVisibilityRequest = onChromeVisibilityRequest
         self.onDismissDragProgress = onDismissDragProgress
         self.onSwipeDownDismiss = onSwipeDownDismiss
         self.onRequestDownload = onRequestDownload
@@ -44,14 +53,23 @@ public struct MediaVideoPlayerView: View {
         ZStack {
             PMColor.oledBlack.ignoresSafeArea()
 
-            // Underlying video render surface with native pull-to-dismiss & single tap
+            // Underlying video render surface with native pull-to-dismiss & lockstep single tap
             VideoPlayerSurfaceRepresentable(
                 player: controller.player,
                 onSingleTap: {
                     if controller.isReady {
-                        controller.toggleControlsVisibility()
+                        let nextVisible = !(viewerChromeVisible && controller.controlsVisible)
+                        controller.setControlsVisibility(nextVisible)
+                        if let onChromeVisibilityRequest {
+                            onChromeVisibilityRequest(nextVisible)
+                        } else {
+                            onSingleTap?()
+                        }
+                    } else if let onChromeVisibilityRequest {
+                        onChromeVisibilityRequest(!viewerChromeVisible)
+                    } else {
+                        onSingleTap?()
                     }
-                    onSingleTap?()
                 },
                 onDismissDragProgress: onDismissDragProgress,
                 onSwipeDownDismiss: {
@@ -61,7 +79,7 @@ public struct MediaVideoPlayerView: View {
             )
             .ignoresSafeArea()
 
-            // Initial HD cover frame + explicit tap-to-play button (never auto-plays on swipe)
+            // Initial HD cover frame + explicit tap-to-play button (or auto-play when active in viewer)
             if !controller.isReady {
                 coverBackdropView
                     .allowsHitTesting(false)
@@ -70,33 +88,55 @@ public struct MediaVideoPlayerView: View {
             // Stage-specific overlays
             stageOverlayView
 
-            // Bottom frosted glass playback transport bar
+            // Bottom frosted glass playback transport bar positioned cleanly above Viewer bottom bar
             if controller.isReady && controller.controlsVisible {
                 VStack {
                     Spacer(minLength: 0)
                     frostedTransportBar
                         .padding(.horizontal, 12)
-                        .padding(.bottom, viewerChromeVisible ? 172 : 28)
+                        .padding(.bottom, viewerChromeVisible ? (max(viewerBottomBarInset, 140) + 12) : 28)
                 }
                 .transition(.opacity.animation(PMAnimation.viewerChromeFade))
             }
         }
         .onAppear {
-            controller.attach(isVisible: isActivePage && scenePhase == .active)
+            let visibleNow = isActivePage && scenePhase == .active
+            controller.onAutoHideChrome = {
+                onChromeVisibilityRequest?(false)
+            }
+            controller.onRequestShowChrome = {
+                onChromeVisibilityRequest?(true)
+            }
+            controller.attach(isVisible: visibleNow)
             controller.prepareInitialState(for: item)
+            controller.syncControlsVisibility(viewerChromeVisible)
+            if visibleNow && autoPlayWhenActive {
+                controller.autoStartIfIdle(item: item, container: container)
+            }
         }
         .onDisappear {
             controller.detach()
         }
         .onChange(of: isActivePage) { active in
-            controller.updateVisibility(active && scenePhase == .active)
+            let visibleNow = active && scenePhase == .active
+            controller.updateVisibility(visibleNow)
+            if visibleNow && autoPlayWhenActive {
+                controller.autoStartIfIdle(item: item, container: container)
+            }
         }
         .onChange(of: scenePhase) { phase in
             controller.updateVisibility(isActivePage && phase == .active)
         }
+        .onChange(of: viewerChromeVisible) { visible in
+            controller.syncControlsVisibility(visible)
+        }
         .onChange(of: item.uniqueKey) { _ in
             controller.stopAndReset(returnToCover: true)
             controller.prepareInitialState(for: item)
+            controller.syncControlsVisibility(viewerChromeVisible)
+            if isActivePage && scenePhase == .active && autoPlayWhenActive {
+                controller.autoStartIfIdle(item: item, container: container)
+            }
         }
     }
 
@@ -118,9 +158,9 @@ public struct MediaVideoPlayerView: View {
             && !hasVideoFileExtension(trimmedPreview)
 
         if previewIsRasterImage {
-            return (trimmedPreview, "p_\(item.id)", .preview())
+            return (trimmedPreview, ViewerUtilities.previewCacheKey(for: item), .preview())
         }
-        return (trimmedThumb, "t_\(item.id)", .thumbnail())
+        return (trimmedThumb, ViewerUtilities.thumbnailCacheKey(for: item), .thumbnail())
     }
 
     private static func hasVideoFileExtension(_ rawURL: String) -> Bool {
@@ -468,10 +508,58 @@ public struct MediaVideoPlayerView: View {
     }
 }
 
+// MARK: - Viewer Swipe-Cancel Video Resume Bridge
+
+/// Lightweight `@MainActor` registry tracking live viewer video controllers so a cancelled horizontal
+/// swipe (`UIPageViewControllerDelegate.didFinishAnimating` with `completed == false`) cleanly resumes
+/// playback without tearing down the buffered `AVPlayerItem`.
+@MainActor
+final class ViewerActiveVideoBridge {
+    private struct WeakBox {
+        weak var controller: MediaVideoPlayerController?
+    }
+
+    static let shared = ViewerActiveVideoBridge()
+
+    private var entries: [WeakBox] = []
+
+    func register(_ controller: MediaVideoPlayerController) {
+        prune()
+        if !entries.contains(where: { $0.controller === controller }) {
+            entries.append(WeakBox(controller: controller))
+        }
+    }
+
+    func unregister(_ controller: MediaVideoPlayerController) {
+        entries.removeAll { $0.controller == nil || $0.controller === controller }
+    }
+
+    func isActivelyPlayingOrBuffering(itemKey: String) -> Bool {
+        prune()
+        return entries.contains { box in
+            guard let ctrl = box.controller, ctrl.currentItemKey == itemKey else { return false }
+            return ctrl.isActivelyPlayingOrBuffering
+        }
+    }
+
+    func resumeAfterSwipeCancel(itemKey: String) {
+        prune()
+        for box in entries {
+            guard let ctrl = box.controller, ctrl.currentItemKey == itemKey else { continue }
+            ctrl.resumeAfterSwipeCancel()
+            break
+        }
+    }
+
+    private func prune() {
+        entries.removeAll { $0.controller == nil }
+    }
+}
+
 // MARK: - @MainActor Video Playback State Machine
 
 @MainActor
-private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackControllable {
+final class MediaVideoPlayerController: ObservableObject, VideoPlaybackControllable {
     enum PlaybackStage: Equatable {
         case idleCover
         case loading(message: String, progress: Double?)
@@ -484,6 +572,9 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
     private static let autoHideDelayNanos: UInt64 = 3_500_000_000
 
     let player = AVPlayer()
+
+    var onAutoHideChrome: (() -> Void)?
+    var onRequestShowChrome: (() -> Void)?
 
     @Published private(set) var stage: PlaybackStage = .idleCover
     @Published private(set) var isPlaying = false
@@ -510,9 +601,20 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
     private var autoHideTask: Task<Void, Never>?
     private var exportTask: Task<Void, Never>?
     private var currentItemMeta: PictureItem?
+    private weak var lastContainerForResume: AppContainer?
+
+    var currentItemKey: String {
+        currentItemMeta?.uniqueKey ?? ""
+    }
 
     var isReady: Bool {
         if case .ready = stage { return true }
+        return false
+    }
+
+    var isActivelyPlayingOrBuffering: Bool {
+        if isPlaying { return true }
+        if case .loading = stage { return allowAutoPlay }
         return false
     }
 
@@ -533,6 +635,7 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
     func attach(isVisible visible: Bool) {
         self.isVisible = visible
         VideoPlaybackCoordinator.shared.register(self)
+        ViewerActiveVideoBridge.shared.register(self)
     }
 
     func detach() {
@@ -540,6 +643,7 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
         exportTask?.cancel()
         exportTask = nil
         stopAndReset(returnToCover: true)
+        ViewerActiveVideoBridge.shared.unregister(self)
         VideoPlaybackCoordinator.shared.unregister(self)
     }
 
@@ -561,6 +665,47 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
         }
     }
 
+    /// Auto-starts playback cleanly when landing on an active video page inside `FullScreenViewerView`,
+    /// skipping MKV/WebM unsupported containers and never overriding a user's manual pause.
+    func autoStartIfIdle(item: PictureItem, container: AppContainer) {
+        guard isVisible,
+              UIApplication.shared.applicationState == .active,
+              case .idleCover = stage else {
+            return
+        }
+        guard !MediaDownloader.isPhotoKitUnsupportedContainer(ext: item.ext, mimeType: item.mime) else {
+            return
+        }
+        startPlayback(item: item, container: container)
+    }
+
+    /// Resumes playback when a horizontal pager drag is cancelled (`completed == false`).
+    func resumeAfterSwipeCancel() {
+        guard isVisible, UIApplication.shared.applicationState == .active else { return }
+        switch stage {
+        case .ready:
+            guard !isPlaying else { return }
+            let session = VideoPlaybackCoordinator.shared.beginPlayback(for: self)
+            playbackSessionID = session
+            allowAutoPlay = true
+            configurePlaybackAudioSession()
+            player.isMuted = isMuted
+            player.playImmediately(atRate: currentSpeed)
+            isPlaying = true
+            if controlsVisible {
+                scheduleAutoHide()
+            }
+        case .loading:
+            allowAutoPlay = true
+        case .idleCover:
+            if let item = currentItemMeta, let container = lastContainerForResume {
+                startPlayback(item: item, container: container)
+            }
+        case .unsupportedContainer, .failed:
+            break
+        }
+    }
+
     // MARK: - VideoPlaybackControllable
 
     func pauseForCoordinator() {
@@ -579,6 +724,7 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
 
     func startPlayback(item: PictureItem, container: AppContainer) {
         currentItemMeta = item
+        lastContainerForResume = container
         if MediaDownloader.isPhotoKitUnsupportedContainer(ext: item.ext, mimeType: item.mime) {
             stage = .unsupportedContainer(
                 reason: "该视频为 .\(item.ext.lowercased()) 封装格式，iOS 原生播放器不支持解码。可无损下载至「文件」App 或用第三方播放器打开。"
@@ -592,7 +738,6 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
         playbackSessionID = session
         allowAutoPlay = true
         isColdStreamNoticeVisible = false
-        controlsVisible = true
         configurePlaybackAudioSession()
 
         loadTask = Task { [weak self] in
@@ -771,8 +916,9 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
             player.isMuted = isMuted
             player.playImmediately(atRate: currentSpeed)
             isPlaying = true
-            controlsVisible = true
-            scheduleAutoHide()
+            if controlsVisible {
+                scheduleAutoHide()
+            }
 
         case .failed:
             guard VideoPlaybackCoordinator.shared.isCurrentSession(sessionID) else { return }
@@ -838,6 +984,7 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
         } else {
             isPlaying = false
             controlsVisible = true
+            onRequestShowChrome?()
             autoHideTask?.cancel()
             autoHideTask = nil
         }
@@ -852,6 +999,7 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
             player.pause()
             isPlaying = false
             controlsVisible = true
+            onRequestShowChrome?()
             autoHideTask?.cancel()
             autoHideTask = nil
         } else {
@@ -865,7 +1013,9 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
             player.isMuted = isMuted
             player.playImmediately(atRate: currentSpeed)
             isPlaying = true
-            scheduleAutoHide()
+            if controlsVisible {
+                scheduleAutoHide()
+            }
         }
     }
 
@@ -890,9 +1040,25 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
         }
     }
 
-    func toggleControlsVisibility() {
-        controlsVisible.toggle()
-        if controlsVisible {
+    func syncControlsVisibility(_ visible: Bool) {
+        if controlsVisible != visible {
+            withAnimation(PMAnimation.viewerChromeFade) {
+                controlsVisible = visible
+            }
+        }
+        if visible {
+            scheduleAutoHide()
+        } else {
+            autoHideTask?.cancel()
+            autoHideTask = nil
+        }
+    }
+
+    func setControlsVisibility(_ visible: Bool) {
+        withAnimation(PMAnimation.viewerChromeFade) {
+            controlsVisible = visible
+        }
+        if visible {
             scheduleAutoHide()
         } else {
             autoHideTask?.cancel()
@@ -1042,6 +1208,7 @@ private final class MediaVideoPlayerController: ObservableObject, VideoPlaybackC
                 withAnimation(PMAnimation.viewerChromeFade) {
                     self.controlsVisible = false
                 }
+                self.onAutoHideChrome?()
             }
         }
     }

@@ -119,12 +119,15 @@ private final class BGTaskCompletionBox: @unchecked Sendable {
 public final class BackgroundSyncScheduler {
     public nonisolated static let photoChangeDebounceSeconds: TimeInterval = 3.0
     public nonisolated static let backgroundEarliestBeginInterval: TimeInterval = 15 * 60
+    public nonisolated static let startupAutoCleanDelaySeconds: TimeInterval = 25.0
 
     public let taskIdentifier: String
 
     private let preferences: any PreferencesStoreProtocol
     private let localSyncEngine: LocalSyncEngine
     private let photoLibraryScanner: PhotoLibraryScanner
+    private let autoCleanEngine: AutoCleanEngine?
+    private let autoCleanLedger: (any AutoCleanLedgerProtocol)?
 
     private var didRegisterBGTask = false
     private var photoObserverProxy: PhotoLibraryChangeObserverProxy?
@@ -134,6 +137,8 @@ public final class BackgroundSyncScheduler {
         preferences: any PreferencesStoreProtocol,
         localSyncEngine: LocalSyncEngine,
         photoLibraryScanner: PhotoLibraryScanner,
+        autoCleanEngine: AutoCleanEngine? = nil,
+        autoCleanLedger: (any AutoCleanLedgerProtocol)? = nil,
         bundleIdentifier: String? = Bundle.main.bundleIdentifier
     ) {
         let resolvedBundleId: String
@@ -146,6 +151,8 @@ public final class BackgroundSyncScheduler {
         self.preferences = preferences
         self.localSyncEngine = localSyncEngine
         self.photoLibraryScanner = photoLibraryScanner
+        self.autoCleanEngine = autoCleanEngine
+        self.autoCleanLedger = autoCleanLedger
     }
 
     deinit {
@@ -236,9 +243,16 @@ public final class BackgroundSyncScheduler {
         }
     }
 
+    /// Invoked once on app startup to start the foreground observer and trigger the 25s delayed AutoClean check.
+    public func handleAppStartup() async {
+        startForegroundPhotoObserverIfAuthorized()
+        await scheduleDelayedAutoCleanIfNeeded()
+    }
+
     /// Invoked whenever `scenePhase` becomes `.active`.
     public func handleReturnToForeground() async {
         startForegroundPhotoObserverIfAuthorized()
+        await scheduleDelayedAutoCleanIfNeeded()
 
         let snapshot = await preferences.loadSnapshot()
         let hasWhitelist = snapshot.syncWhitelistFolders.contains { !MediaFormatSets.isExcludedFolderName($0) }
@@ -246,6 +260,30 @@ public final class BackgroundSyncScheduler {
         guard photoLibraryScanner.authorizationStatus().isReadable else { return }
 
         await localSyncEngine.startSync(ignoreWifiGuard: false)
+    }
+
+    /// Triggers a delayed (default 25s) AutoClean verification check whenever `autoCleanAfterTagEnabled`
+    /// is enabled and pending cleanup receipts exist in the ledger.
+    public func scheduleDelayedAutoCleanIfNeeded(
+        delaySeconds: TimeInterval = BackgroundSyncScheduler.startupAutoCleanDelaySeconds
+    ) async {
+        guard let autoCleanEngine else { return }
+        let snapshot = await preferences.loadSnapshot()
+        guard snapshot.isConfigured && snapshot.autoCleanAfterTagEnabled else { return }
+        guard photoLibraryScanner.authorizationStatus().isReadable else { return }
+
+        let pendingCount: Int
+        if let autoCleanLedger {
+            pendingCount = await autoCleanLedger.count()
+        } else {
+            pendingCount = await autoCleanEngine.pendingReceiptCount()
+        }
+        guard pendingCount > 0 else { return }
+
+        await autoCleanEngine.scheduleDelayedPoll(
+            delaySeconds: delaySeconds,
+            backfillSyncedWhitelist: false
+        )
     }
 
     /// Invoked when `scenePhase` enters `.background`.

@@ -811,6 +811,8 @@ public enum QuickChips {
     ]
 
     /// Checks whether `chip` is currently present in `query` as a standalone token (case-insensitive).
+    /// ASCII/alphanumeric edges use `(?<![a-zA-Z0-9/])` and `(?![a-zA-Z0-9/])` boundaries so substrings
+    /// inside model codes or slash-delimited tokens (e.g. `W463A` or `W463/W464`) are never matched.
     public static func containsChip(_ chip: String, in query: String) -> Bool {
         let trimmedChip = chip.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedChip.isEmpty else { return false }
@@ -820,30 +822,26 @@ public enum QuickChips {
         if tokens.contains(where: { $0.caseInsensitiveCompare(trimmedChip) == .orderedSame }) {
             return true
         }
-        let escaped = NSRegularExpression.escapedPattern(for: trimmedChip)
-        let pattern = "(?i)(?:^|[^A-Za-z0-9])\(escaped)(?:$|[^A-Za-z0-9])"
+        let pattern = chipBoundaryPattern(for: trimmedChip)
         return query.range(of: pattern, options: .regularExpression) != nil
     }
 
-    /// Toggles `chip` in `query`: appends with a space if absent, or removes matching token(s) if present.
+    /// Toggles `chip` in `query`: appends with a space if absent, or removes only the first matching
+    /// boundary-checked token if present without corrupting unrelated substrings.
     public static func toggleChip(_ chip: String, in query: String) -> String {
         let trimmedChip = chip.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedChip.isEmpty else { return query }
-        let tokens = query
+        var tokens = query
             .components(separatedBy: .whitespacesAndNewlines)
             .filter { !$0.isEmpty }
-        if tokens.contains(where: { $0.caseInsensitiveCompare(trimmedChip) == .orderedSame }) {
-            return tokens
-                .filter { $0.caseInsensitiveCompare(trimmedChip) != .orderedSame }
-                .joined(separator: " ")
+        if let matchIndex = tokens.firstIndex(where: { $0.caseInsensitiveCompare(trimmedChip) == .orderedSame }) {
+            tokens.remove(at: matchIndex)
+            return tokens.joined(separator: " ")
         }
-        if containsChip(trimmedChip, in: query) {
-            let escaped = NSRegularExpression.escapedPattern(for: trimmedChip)
-            let stripped = query.replacingOccurrences(
-                of: "(?i)\(escaped)",
-                with: " ",
-                options: .regularExpression
-            )
+        let pattern = chipBoundaryPattern(for: trimmedChip)
+        if let matchRange = query.range(of: pattern, options: .regularExpression) {
+            var stripped = query
+            stripped.replaceSubrange(matchRange, with: " ")
             return stripped
                 .components(separatedBy: .whitespacesAndNewlines)
                 .filter { !$0.isEmpty }
@@ -853,5 +851,23 @@ public enum QuickChips {
             return trimmedChip
         }
         return (tokens + [trimmedChip]).joined(separator: " ")
+    }
+
+    private static func chipBoundaryPattern(for trimmedChip: String) -> String {
+        let escaped = NSRegularExpression.escapedPattern(for: trimmedChip)
+        let prefix = isASCIIAlnum(trimmedChip.first) ? "(?<![a-zA-Z0-9/])" : ""
+        let suffix = isASCIIAlnum(trimmedChip.last) ? "(?![a-zA-Z0-9/])" : ""
+        return "(?i)\(prefix)\(escaped)\(suffix)"
+    }
+
+    private static func isASCIIAlnum(_ character: Character?) -> Bool {
+        guard let character,
+              character.unicodeScalars.count == 1,
+              let scalar = character.unicodeScalars.first else {
+            return false
+        }
+        return (scalar >= "a" && scalar <= "z")
+            || (scalar >= "A" && scalar <= "Z")
+            || (scalar >= "0" && scalar <= "9")
     }
 }

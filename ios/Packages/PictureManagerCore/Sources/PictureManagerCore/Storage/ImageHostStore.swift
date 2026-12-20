@@ -48,10 +48,21 @@ public actor ImageHostStore: ImageHostStoreProtocol {
         }
     }
 
+    private struct UnmigratedPlaintextSecrets {
+        var token: String = ""
+        var accessKey: String = ""
+        var headersJson: String = ""
+
+        var isEmpty: Bool {
+            token.isEmpty && accessKey.isEmpty && headersJson.isEmpty
+        }
+    }
+
     public let fileURL: URL
 
     private let keychain: any KeychainStoreProtocol
     private var redactedProfiles: [ImageHostProfile] = []
+    private var unmigratedPlaintextSecrets: [String: UnmigratedPlaintextSecrets] = [:]
     private var activeProfileId: String = ImageHostProfile.defaultSelfHostedId
     private var externalShares: [ExternalShareRecord] = []
     private var loaded = false
@@ -211,6 +222,7 @@ public actor ImageHostStore: ImageHostStoreProtocol {
         }
 
         await deleteSecrets(forProfileId: cleanId)
+        unmigratedPlaintextSecrets.removeValue(forKey: cleanId)
 
         if !redactedProfiles.contains(where: { $0.id == ImageHostProfile.defaultSelfHostedId }) {
             redactedProfiles.insert(ImageHostProfile.defaultSelfHosted.redactedForNonSecretStorage(), at: 0)
@@ -302,15 +314,30 @@ public actor ImageHostStore: ImageHostStoreProtocol {
     // MARK: - Keychain Secret Helpers
 
     private func persistSecrets(for profile: ImageHostProfile) async {
-        await writeOrDeleteSecret(profile.token, account: KeychainAccountKey.imageHostToken(profileId: profile.id))
-        await writeOrDeleteSecret(
+        let tokenOK = await writeOrDeleteSecret(
+            profile.token,
+            account: KeychainAccountKey.imageHostToken(profileId: profile.id)
+        )
+        let akOK = await writeOrDeleteSecret(
             profile.accessKey,
             account: KeychainAccountKey.imageHostAccessKey(profileId: profile.id)
         )
-        await writeOrDeleteSecret(
+        let headersOK = await writeOrDeleteSecret(
             profile.headersJson,
             account: KeychainAccountKey.imageHostHeadersJSON(profileId: profile.id)
         )
+        if tokenOK && akOK && headersOK {
+            unmigratedPlaintextSecrets.removeValue(forKey: profile.id)
+        } else if var retained = unmigratedPlaintextSecrets[profile.id] {
+            if tokenOK { retained.token = "" }
+            if akOK { retained.accessKey = "" }
+            if headersOK { retained.headersJson = "" }
+            if retained.isEmpty {
+                unmigratedPlaintextSecrets.removeValue(forKey: profile.id)
+            } else {
+                unmigratedPlaintextSecrets[profile.id] = retained
+            }
+        }
     }
 
     private func deleteSecrets(forProfileId profileId: String) async {
@@ -319,30 +346,41 @@ public actor ImageHostStore: ImageHostStoreProtocol {
         try? await keychain.delete(account: KeychainAccountKey.imageHostHeadersJSON(profileId: profileId))
     }
 
-    private func writeOrDeleteSecret(_ value: String, account: String) async {
+    @discardableResult
+    private func writeOrDeleteSecret(_ value: String, account: String) async -> Bool {
         let clean = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.isEmpty {
-            try? await keychain.delete(account: account)
-        } else {
-            try? await keychain.writeString(clean, account: account)
+        do {
+            if clean.isEmpty {
+                try await keychain.delete(account: account)
+            } else {
+                try await keychain.writeString(clean, account: account)
+            }
+            return true
+        } catch {
+            return false
         }
     }
 
     private func hydrateProfile(_ profile: ImageHostProfile) async -> ImageHostProfile {
-        let token =
+        let fallback = unmigratedPlaintextSecrets[profile.id]
+        let kcToken =
             await ((try? keychain.readString(account: KeychainAccountKey.imageHostToken(profileId: profile.id))) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-        let accessKey =
+        let kcAccessKey =
             await ((try? keychain.readString(account: KeychainAccountKey.imageHostAccessKey(profileId: profile.id))) ??
                 "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let headersJson =
+        let kcHeadersJson =
             await (
                 (try? keychain.readString(account: KeychainAccountKey.imageHostHeadersJSON(profileId: profile.id))) ??
                     ""
             )
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return profile.withSecrets(token: token, accessKey: accessKey, headersJson: headersJson)
+        return profile.withSecrets(
+            token: kcToken.isEmpty ? (fallback?.token ?? "") : kcToken,
+            accessKey: kcAccessKey.isEmpty ? (fallback?.accessKey ?? "") : kcAccessKey,
+            headersJson: kcHeadersJson.isEmpty ? (fallback?.headersJson ?? "") : kcHeadersJson
+        )
     }
 
     private func hydrateProfiles(_ list: [ImageHostProfile]) async -> [ImageHostProfile] {
@@ -387,25 +425,62 @@ public actor ImageHostStore: ImageHostStoreProtocol {
                     ? String(rawProfile.type.label.prefix(Self.maxProfileNameLength))
                     : trimmedName
 
-                // Migrate any inline plaintext secrets found on disk into Keychain and scrub disk file.
+                // Migrate any inline plaintext secrets found on disk into Keychain and scrub disk file
+                // ONLY for fields whose Keychain write succeeded (never wipe secrets when Keychain fails).
                 if !rawProfile.token.isEmpty || !rawProfile.accessKey.isEmpty || !rawProfile.headersJson.isEmpty {
                     let tokenAccount = KeychainAccountKey.imageHostToken(profileId: cleanId)
                     let akAccount = KeychainAccountKey.imageHostAccessKey(profileId: cleanId)
                     let headersAccount = KeychainAccountKey.imageHostHeadersJSON(profileId: cleanId)
 
-                    if !rawProfile.token.isEmpty,
-                       await ((try? keychain.readString(account: tokenAccount)) ?? "").isEmpty {
-                        try? await keychain.writeString(rawProfile.token, account: tokenAccount)
+                    var retained = UnmigratedPlaintextSecrets()
+                    var migratedAnyField = false
+
+                    if !rawProfile.token.isEmpty {
+                        let existing = await (try? keychain.readString(account: tokenAccount)) ?? ""
+                        if !existing.isEmpty {
+                            migratedAnyField = true
+                        } else {
+                            do {
+                                try await keychain.writeString(rawProfile.token, account: tokenAccount)
+                                migratedAnyField = true
+                            } catch {
+                                retained.token = rawProfile.token
+                            }
+                        }
                     }
-                    if !rawProfile.accessKey.isEmpty,
-                       await ((try? keychain.readString(account: akAccount)) ?? "").isEmpty {
-                        try? await keychain.writeString(rawProfile.accessKey, account: akAccount)
+                    if !rawProfile.accessKey.isEmpty {
+                        let existing = await (try? keychain.readString(account: akAccount)) ?? ""
+                        if !existing.isEmpty {
+                            migratedAnyField = true
+                        } else {
+                            do {
+                                try await keychain.writeString(rawProfile.accessKey, account: akAccount)
+                                migratedAnyField = true
+                            } catch {
+                                retained.accessKey = rawProfile.accessKey
+                            }
+                        }
                     }
-                    if !rawProfile.headersJson.isEmpty,
-                       await ((try? keychain.readString(account: headersAccount)) ?? "").isEmpty {
-                        try? await keychain.writeString(rawProfile.headersJson, account: headersAccount)
+                    if !rawProfile.headersJson.isEmpty {
+                        let existing = await (try? keychain.readString(account: headersAccount)) ?? ""
+                        if !existing.isEmpty {
+                            migratedAnyField = true
+                        } else {
+                            do {
+                                try await keychain.writeString(rawProfile.headersJson, account: headersAccount)
+                                migratedAnyField = true
+                            } catch {
+                                retained.headersJson = rawProfile.headersJson
+                            }
+                        }
                     }
-                    needsRewrite = true
+
+                    if !retained.isEmpty {
+                        unmigratedPlaintextSecrets[cleanId] = retained
+                    }
+                    if migratedAnyField {
+                        needsRewrite = true
+                    }
                 }
 
                 let sanitized = ImageHostProfile(
@@ -469,10 +544,21 @@ public actor ImageHostStore: ImageHostStoreProtocol {
     }
 
     private func persist() {
+        let diskProfiles = redactedProfiles.map { profile -> ImageHostProfile in
+            let redacted = profile.redactedForNonSecretStorage()
+            if let retained = unmigratedPlaintextSecrets[profile.id], !retained.isEmpty {
+                return redacted.withSecrets(
+                    token: retained.token,
+                    accessKey: retained.accessKey,
+                    headersJson: retained.headersJson
+                )
+            }
+            return redacted
+        }
         let payload = DiskPayload(
             initialized: true,
             activeProfileId: activeProfileId,
-            profiles: redactedProfiles.map { $0.redactedForNonSecretStorage() },
+            profiles: diskProfiles,
             externalShares: externalShares
         )
         let encoder = JSONEncoder()

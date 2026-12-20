@@ -324,6 +324,18 @@ enum ViewerUtilities {
         return "☁️ 云盘冷存（发图/查看自动回源）"
     }
 
+    /// Unified thumbnail cache key shared across QuickSearchWorkbench, Gallery grid, and Viewer.
+    /// Uses `"t_\(item.uniqueKey)"` whenever `libraryId` is non-empty to prevent cross-library ID collisions,
+    /// falling back to `"t_\(item.id)"` only when `libraryId` is empty.
+    static func thumbnailCacheKey(for item: PictureItem) -> String {
+        item.libraryId.isEmpty ? "t_\(item.id)" : "t_\(item.uniqueKey)"
+    }
+
+    /// Unified HD preview cache key preventing cross-library ID collisions.
+    static func previewCacheKey(for item: PictureItem) -> String {
+        item.libraryId.isEmpty ? "p_\(item.id)" : "p_\(item.uniqueKey)"
+    }
+
     /// Copies text to system pasteboard with tactile feedback and toast confirmation.
     @MainActor
     static func copyToClipboard(
@@ -340,4 +352,10 @@ enum ViewerUtilities {
         PMHaptics.selection()
         toastCenter.showSuccess("已复制\(label)")
     }
+}
+
+extension Notification.Name {
+    /// Broadcast by batch modal sheets (`BatchTagSheet`, `TransferSheet`, `DownloadAlbumSheet`,
+    /// `ImageHostShareSheet`, `WeChatSendSheet`) when a batch operation completes so Gallery exits multi-select.
+    static let pmGalleryBatchActionDidComplete = Notification.Name("com.qubaobao.gallery.batchActionDidComplete")
 }

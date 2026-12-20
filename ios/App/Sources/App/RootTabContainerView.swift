@@ -54,12 +54,15 @@ public struct RootTabContainerView: View {
             AppFullScreenHostView(registry: registry)
                 .zIndex(10)
 
-            // Global top/bottom dark capsule Toast queue above everything.
-            PMToastOverlay(
-                toastCenter: appState.toastCenter,
-                bottomInset: appState.effectiveDockHidden ? 24 : PMSpacing.dockHeight + 16
-            )
-            .zIndex(20)
+            // Global top/bottom dark capsule Toast queue above root tabs and full-screen ZStack overlays.
+            // Suppressed while a `.sheet` is active so only the topmost modal presentation renders the toast.
+            if router.activeSheet == nil {
+                PMToastOverlay(
+                    toastCenter: appState.toastCenter,
+                    bottomInset: appState.effectiveDockHidden ? 24 : PMSpacing.dockHeight + 16
+                )
+                .zIndex(20)
+            }
         }
         .pmSheetHost(registry: registry)
         .onChange(of: appState.activeTab) { newTab in

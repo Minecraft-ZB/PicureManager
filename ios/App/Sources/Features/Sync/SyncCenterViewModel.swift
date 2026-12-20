@@ -532,39 +532,40 @@ public final class SyncCenterViewModel: ObservableObject {
 
     // MARK: - Live Sync Controls
 
-    public func requestStartSync() async {
-        guard let appState, let toastCenter else { return }
+    @discardableResult
+    public func requestStartSync() async -> Bool {
+        guard let appState, let toastCenter else { return false }
 
         guard appState.isConfigured else {
             PMHaptics.warning()
             toastCenter.showWarning("请先在「设置」配置并登录云端图库账号")
-            return
+            return false
         }
         guard !appState.isStaff else {
             PMHaptics.warning()
             toastCenter.showWarning("客服只读账号不支持上传同步")
-            return
+            return false
         }
         guard photoAuthState.isReadable else {
             PMHaptics.warning()
             toastCenter.showWarning("请先授予系统相册访问权限")
-            return
+            return false
         }
         let targets = activeUploadTargets(from: appState.libraries)
         if targets.isEmpty {
             PMHaptics.warning()
             toastCenter.showWarning("请先在上方勾选至少 1 个云端上传目标图库")
-            return
+            return false
         }
         guard hasEffectiveUploadMediaType else {
             PMHaptics.warning()
             toastCenter.showWarning("请至少开启 1 种上传文件类型（图片、GIF 或视频）")
-            return
+            return false
         }
         guard !whitelistFolders.isEmpty else {
             PMHaptics.warning()
             toastCenter.showWarning("请先勾选至少 1 个本地相册白名单")
-            return
+            return false
         }
 
         await persistAllSyncPreferences()
@@ -572,10 +573,11 @@ public final class SyncCenterViewModel: ObservableObject {
         if wifiOnlySync && !isOnWifiOrEthernet {
             PMHaptics.warning()
             showWifiOverrideConfirm = true
-            return
+            return false
         }
 
         startSyncNow(ignoreWifiGuard: true)
+        return true
     }
 
     public func startSyncNow(ignoreWifiGuard: Bool) {
