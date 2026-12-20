@@ -30,6 +30,8 @@
 		68A786FC88D9ECF8592DF892 /* WeChatShareBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23F2FBDD8C164797B4BD3281 /* WeChatShareBridge.swift */; };
 		6C44719B0C28F2D25E5915F9 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9A0BEBE58368161CE2AC397 /* HomeView.swift */; };
 		8CD9BA2C32CD37A848D0DFEC /* AppUpdateChecker.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED7E65C30600A9219AAD7C64 /* AppUpdateChecker.swift */; };
+		8CFAC58442795C1AA768C9DD /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 224F281D5CA4AB2ED6130AF1 /* PrivacyInfo.xcprivacy */; };
+		8FE7918B7EC550CD10CE16EA /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = E3EB5B8E2BCC0933C928FCCF /* PrivacyInfo.xcprivacy */; };
 		949DB239BCEE75F1D343B602 /* GalleryViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 028212A8839382CEACA2FD47 /* GalleryViewModel.swift */; };
 		9C00761C69FE722E02A30BE2 /* ItemDetailSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9419E3CD918352C80F638AF8 /* ItemDetailSheet.swift */; };
 		9EA0F149297B9C4674B47401 /* ViewerSharedHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E7ABEFCE545F4011A5724BB /* ViewerSharedHelpers.swift */; };
@@ -110,6 +112,7 @@
 		1DAED35785D89811A8A84ED2 /* GalleryRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GalleryRootView.swift; sourceTree = "<group>"; };
 		20A252AD08B076402138B88E /* AnimatedGIFView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnimatedGIFView.swift; sourceTree = "<group>"; };
 		21A44D140FF15D1B8D5C0C4B /* QuickSearchViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickSearchViewModel.swift; sourceTree = "<group>"; };
+		224F281D5CA4AB2ED6130AF1 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		23F2FBDD8C164797B4BD3281 /* WeChatShareBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeChatShareBridge.swift; sourceTree = "<group>"; };
 		26EFE097BF3A603BD5304EFC /* BatchTagSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BatchTagSheet.swift; sourceTree = "<group>"; };
 		2C8332CF96570960D0E5C177 /* WeChatSendSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WeChatSendSheet.swift; sourceTree = "<group>"; };
@@ -138,6 +141,7 @@
 		93019A79A3BF3B646D154741 /* MediaVideoPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaVideoPlayerView.swift; sourceTree = "<group>"; };
 		93CD2323D1B020B2656D0B21 /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewController.swift; sourceTree = "<group>"; };
 		9419E3CD918352C80F638AF8 /* ItemDetailSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemDetailSheet.swift; sourceTree = "<group>"; };
+		96E91DB49B265E31508F2344 /* AppStore.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = AppStore.xcconfig; sourceTree = "<group>"; };
 		9CD46DF56F742EC3CF479E80 /* PictureManagerUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PictureManagerUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A70B89F55EA487C537F131D9 /* FullScreenViewerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FullScreenViewerView.swift; sourceTree = "<group>"; };
 		AA5B5C32BA51CEEFD87D90E0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -152,6 +156,7 @@
 		CD6604B75ACE0DA73D483B51 /* ImageHostShareSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImageHostShareSheet.swift; sourceTree = "<group>"; };
 		CFECC40F7C6CBE6EE74C244D /* PictureManagerTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = PictureManagerTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		DAE6EEC54D67D6D0DB1FF1CB /* BackgroundSyncScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundSyncScheduler.swift; sourceTree = "<group>"; };
+		E3EB5B8E2BCC0933C928FCCF /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		E6DE4A89933FA8D92E118040 /* InteractivePhotoView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InteractivePhotoView.swift; sourceTree = "<group>"; };
 		ED7E65C30600A9219AAD7C64 /* AppUpdateChecker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUpdateChecker.swift; sourceTree = "<group>"; };
 		F2B552929B7D320E1ECE033E /* PhotoGridCollectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoGridCollectionView.swift; sourceTree = "<group>"; };
@@ -297,6 +302,7 @@
 			children = (
 				C77D69286C88BE89CF606CE4 /* Info.plist */,
 				86099324A622FF81F0AB539A /* Keyboard.entitlements */,
+				E3EB5B8E2BCC0933C928FCCF /* PrivacyInfo.xcprivacy */,
 				64700FEC7CD98D4F49682172 /* Sources */,
 			);
 			path = Keyboard;
@@ -319,6 +325,7 @@
 				FF1B10F0644F8B0691F03643 /* Assets.xcassets */,
 				AA5B5C32BA51CEEFD87D90E0 /* Info.plist */,
 				6F97F0420570DFBAFAC97C50 /* PictureManager.entitlements */,
+				224F281D5CA4AB2ED6130AF1 /* PrivacyInfo.xcprivacy */,
 				BEF097239D3703A315E6A667 /* Sources */,
 			);
 			path = App;
@@ -353,6 +360,7 @@
 		C4727DD875CBFA35063CCF1A /* Config */ = {
 			isa = PBXGroup;
 			children = (
+				96E91DB49B265E31508F2344 /* AppStore.xcconfig */,
 				38B45BAFF8404518BAD0DB5F /* Debug.xcconfig */,
 				0C072DD1412EA588C35C39D0 /* Release.xcconfig */,
 			);
@@ -426,6 +434,7 @@
 			buildConfigurationList = FDE45A60B4EA821BAF958751 /* Build configuration list for PBXNativeTarget "PictureManagerKeyboard" */;
 			buildPhases = (
 				337349DFC6B7B4CB84D0C3AA /* Sources */,
+				241D78BCFA96273B278D2BF4 /* Resources */,
 				40F5ACDA64CCCB1E9096D5C0 /* Frameworks */,
 			);
 			buildRules = (
@@ -520,11 +529,20 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		241D78BCFA96273B278D2BF4 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				8FE7918B7EC550CD10CE16EA /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		33BAB0B4401471297EFF61DB /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
 				CA35714A9378714BF3A0CC30 /* Assets.xcassets in Resources */,
+				8CFAC58442795C1AA768C9DD /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -628,6 +646,88 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		1568E94B8B5D7EC22B90114D /* AppStore */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = App/PictureManager.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = App/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PM_BUNDLE_ID)";
+				PRODUCT_NAME = PictureManager;
+				SDKROOT = iphoneos;
+			};
+			name = AppStore;
+		};
+		16EBEE170A92C1448446B131 /* AppStore */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 96E91DB49B265E31508F2344 /* AppStore.xcconfig */;
+			buildSettings = {
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+			};
+			name = AppStore;
+		};
+		1C67D96C3D7D6F65DFD394FC /* AppStore */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Extensions/Keyboard/Keyboard.entitlements;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Extensions/Keyboard/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PM_BUNDLE_ID).keyboard";
+				PRODUCT_NAME = PictureManagerKeyboard;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+			};
+			name = AppStore;
+		};
 		2598032386598F83A9D8DFEB /* Release */ = {
 			isa = XCBuildConfiguration;
 			baseConfigurationReference = 0C072DD1412EA588C35C39D0 /* Release.xcconfig */;
@@ -742,6 +842,22 @@
 			};
 			name = Release;
 		};
+		5BFF726ECF25D2123904A902 /* AppStore */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PM_BUNDLE_ID).uitests";
+				SDKROOT = iphoneos;
+				TEST_TARGET_NAME = PictureManager;
+			};
+			name = AppStore;
+		};
 		5F44996984F3A12CFF177C79 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -795,6 +911,22 @@
 				SDKROOT = iphoneos;
 			};
 			name = Release;
+		};
+		94A65EF0D19739CA11F8FF53 /* AppStore */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(PM_BUNDLE_ID).tests";
+				SDKROOT = iphoneos;
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/PictureManager.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/PictureManager";
+			};
+			name = AppStore;
 		};
 		A473A8F6425EAE449EA0A975 /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -867,6 +999,7 @@
 		3B2A6D20EC85500669A6E585 /* Build configuration list for PBXNativeTarget "PictureManagerUITests" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
+				5BFF726ECF25D2123904A902 /* AppStore */,
 				270AFC00934DB7468DDDB461 /* Debug */,
 				A473A8F6425EAE449EA0A975 /* Release */,
 			);
@@ -876,6 +1009,7 @@
 		9E02DF658E2E99D67FF2F66E /* Build configuration list for PBXNativeTarget "PictureManagerTests" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
+				94A65EF0D19739CA11F8FF53 /* AppStore */,
 				5F44996984F3A12CFF177C79 /* Debug */,
 				5884B238AA5216C4D395E720 /* Release */,
 			);
@@ -885,6 +1019,7 @@
 		9FAAAA93F892BEAF2C047BC4 /* Build configuration list for PBXNativeTarget "PictureManager" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
+				1568E94B8B5D7EC22B90114D /* AppStore */,
 				31E51421F78F79AA30A3C7DD /* Debug */,
 				7F4B58385D347EB146DCE04A /* Release */,
 			);
@@ -894,6 +1029,7 @@
 		A05FA2AD37C00456177669C9 /* Build configuration list for PBXProject "PictureManager" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
+				16EBEE170A92C1448446B131 /* AppStore */,
 				BC50B7337174CC1E66E85432 /* Debug */,
 				2598032386598F83A9D8DFEB /* Release */,
 			);
@@ -903,6 +1039,7 @@
 		FDE45A60B4EA821BAF958751 /* Build configuration list for PBXNativeTarget "PictureManagerKeyboard" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
+				1C67D96C3D7D6F65DFD394FC /* AppStore */,
 				2A12FC39249F4C4B0A123A46 /* Debug */,
 				77FE85A1ADA33C71C23C3D39 /* Release */,
 			);

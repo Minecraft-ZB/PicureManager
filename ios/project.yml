@@ -7,9 +7,15 @@ options:
   generateEmptyDirectories: false
   defaultConfig: Debug
 
+configs:
+  Debug: debug
+  Release: release
+  AppStore: release
+
 configFiles:
   Debug: Config/Debug.xcconfig
   Release: Config/Release.xcconfig
+  AppStore: Config/AppStore.xcconfig
 
 packages:
   PictureManagerCore:
@@ -23,6 +29,7 @@ targets:
     sources:
       - path: App/Sources
       - path: App/Assets.xcassets
+      - path: App/PrivacyInfo.xcprivacy
       - path: App/Info.plist
         buildPhase: none
       - path: App/PictureManager.entitlements
@@ -50,6 +57,7 @@ targets:
     deploymentTarget: "16.0"
     sources:
       - path: Extensions/Keyboard/Sources
+      - path: Extensions/Keyboard/PrivacyInfo.xcprivacy
       - path: Extensions/Keyboard/Info.plist
         buildPhase: none
       - path: Extensions/Keyboard/Keyboard.entitlements
@@ -127,3 +135,25 @@ schemes:
       config: Debug
     archive:
       config: Release
+
+  PictureManager-AppStore:
+    build:
+      targets:
+        PictureManager:
+          - running
+          - profiling
+          - archiving
+          - analyzing
+        PictureManagerKeyboard:
+          - running
+          - profiling
+          - archiving
+          - analyzing
+    run:
+      config: AppStore
+    profile:
+      config: AppStore
+    analyze:
+      config: AppStore
+    archive:
+      config: AppStore

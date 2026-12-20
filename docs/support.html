@@ -1,0 +1,367 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>技术支持 Support — 趣宝宝找图 (PictureManager)</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --surface: #ffffff;
+      --surface-muted: #f0f2f6;
+      --text: #1d1d1f;
+      --text-secondary: #515154;
+      --text-muted: #6e6e73;
+      --border: #d8dbe2;
+      --accent: #0071e3;
+      --accent-soft: rgba(0, 113, 227, 0.1);
+      --green: #16803c;
+      --green-soft: rgba(22, 128, 60, 0.1);
+      --shadow: 0 8px 28px rgba(0, 0, 0, 0.06);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0d12;
+        --surface: #141821;
+        --surface-muted: #1b2130;
+        --text: #f5f5f7;
+        --text-secondary: #c7ccd6;
+        --text-muted: #8e96a6;
+        --border: #262e40;
+        --accent: #38bdf8;
+        --accent-soft: rgba(56, 189, 248, 0.14);
+        --green: #34d399;
+        --green-soft: rgba(52, 211, 153, 0.14);
+        --shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 32px 20px 64px;
+    }
+
+    header.hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 28px 28px 24px;
+      box-shadow: var(--shadow);
+      margin-bottom: 24px;
+    }
+
+    .hero-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+
+    .brand {
+      font-weight: 700;
+      font-size: 15px;
+      color: var(--accent);
+    }
+
+    .pill-nav {
+      display: inline-flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-block;
+      padding: 6px 13px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+      color: var(--accent);
+      background: var(--accent-soft);
+      transition: opacity 0.15s ease;
+    }
+
+    .pill:hover {
+      opacity: 0.85;
+    }
+
+    h1 {
+      margin: 4px 0 8px;
+      font-size: 28px;
+      line-height: 1.28;
+      letter-spacing: -0.3px;
+    }
+
+    .meta {
+      margin: 0;
+      font-size: 14px;
+      color: var(--text-muted);
+    }
+
+    section.card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 24px 28px;
+      box-shadow: var(--shadow);
+      margin-bottom: 20px;
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      font-size: 20px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h3 {
+      margin: 18px 0 6px;
+      font-size: 16px;
+      color: var(--text);
+    }
+
+    p {
+      margin: 8px 0;
+      color: var(--text-secondary);
+      font-size: 15px;
+    }
+
+    ol, ul {
+      margin: 8px 0 12px;
+      padding-left: 22px;
+      color: var(--text-secondary);
+      font-size: 15px;
+    }
+
+    li {
+      margin: 6px 0;
+    }
+
+    .step-box {
+      background: var(--surface-muted);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      margin: 12px 0;
+    }
+
+    .step-box strong {
+      color: var(--text);
+    }
+
+    .cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-top: 14px;
+    }
+
+    .btn {
+      display: inline-block;
+      padding: 10px 18px;
+      border-radius: 12px;
+      font-size: 14.5px;
+      font-weight: 600;
+      text-decoration: none;
+      background: var(--accent);
+      color: #ffffff;
+    }
+
+    .btn-secondary {
+      background: var(--surface-muted);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+
+    .btn:hover {
+      opacity: 0.9;
+    }
+
+    details {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px 16px;
+      margin: 10px 0;
+      background: var(--surface-muted);
+    }
+
+    summary {
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 15px;
+      color: var(--text);
+    }
+
+    details p {
+      margin-top: 10px;
+      margin-bottom: 2px;
+      font-size: 14.5px;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--surface-muted);
+      color: var(--text);
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    footer {
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-muted);
+      margin-top: 28px;
+    }
+
+    @media (max-width: 640px) {
+      .container {
+        padding: 18px 14px 48px;
+      }
+      header.hero, section.card {
+        padding: 20px 18px;
+        border-radius: 16px;
+      }
+      h1 {
+        font-size: 23px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="hero">
+      <div class="hero-top">
+        <div class="brand">趣宝宝找图 · PictureManager</div>
+        <nav class="pill-nav" aria-label="Navigation">
+          <a class="pill" href="#quickstart">快速上手</a>
+          <a class="pill" href="#keyboard">找图键盘教程</a>
+          <a class="pill" href="#faq">常见问题</a>
+          <a class="pill" href="./privacy.html">隐私政策</a>
+        </nav>
+      </div>
+      <h1>技术支持与使用指南 / Support</h1>
+      <p class="meta">适用于 趣宝宝找图（PictureManager）iOS / iPadOS 原生版（支持 iOS 16.0 及以上）</p>
+    </header>
+
+    <section class="card" id="quickstart">
+      <h2>1. 快速连接自托管图库服务器</h2>
+      <p>「趣宝宝找图」是私有自托管图库客户端，首次打开后请按以下步骤连接您的服务器：</p>
+      <ol>
+        <li>打开底部<strong>「设置」</strong>页（或点击首页「立即配置连接」）。</li>
+        <li>输入您的自托管服务器地址，例如 <code>https://img.example.com</code> 或局域网地址 <code>http://nas.local:8080</code>。</li>
+        <li>根据您的部署方式选择任一登录方式：
+          <ul>
+            <li><strong>邮箱密码登录：</strong>仅填写服务器地址，点击保存探活后，输入已注册的邮箱与密码登录。</li>
+            <li><strong>邀请码注册：</strong>向主管理员获取邀请码，在「邀请码注册」中创建独立私人图库账号。</li>
+            <li><strong>访问口令登录：</strong>直接输入 8 位以上管理员口令或客服只读口令，一步验证并接入图库。</li>
+          </ul>
+        </li>
+      </ol>
+      <div class="step-box">
+        <strong>核心功能一览：</strong>
+        <ul>
+          <li><strong>极速找图工作台：</strong>21 个常用改装/素材快捷标签、中文语音搜图、私密内容三态防误发保护。</li>
+          <li><strong>原生云端图库：</strong>封面墙、2~5 列双指捏合缩放、长按多选、跨图库无损复制/移动、30 天回收站。</li>
+          <li><strong>本地相册无损同步：</strong>白名单相册原图分片断点续传、SHA-256 去重、云端校验后安全释放空间。</li>
+          <li><strong>三通道发图与多图床外链：</strong>支持存相册发真原图（<code>QuBaoBaoSend</code> 可一键清空）、快捷转发、原文件无损分享及 9 类外链图床管理。</li>
+        </ul>
+      </div>
+    </section>
+
+    <section class="card" id="keyboard">
+      <h2>2. 如何开启「趣宝宝找图键盘」（聊天内原地搜图）</h2>
+      <p>开启自定义搜图键盘后，您无需离开微信或其他聊天应用，即可直接搜索自托管图库并一键复制原图粘贴发送：</p>
+      <ol>
+        <li>打开 iPhone / iPad 的系统<strong>「设置」</strong> App。</li>
+        <li>依次进入<strong>「通用」→「键盘」→「键盘」→「添加新键盘…」</strong>。</li>
+        <li>在第三方键盘列表中选择<strong>「趣宝宝找图」</strong>。</li>
+        <li>返回上一级键盘列表，点击刚添加的<strong>「趣宝宝找图 — 趣宝宝找图键盘」</strong>。</li>
+        <li>打开<strong>「允许完全访问」</strong>开关并确认。</li>
+        <li>切回聊天输入框，轻点或长按键盘左下角的<strong>「🌐 地球键」</strong>切换至「趣宝宝找图键盘」即可开始搜图。</li>
+      </ol>
+      <div class="step-box">
+        <strong>为什么需要开启「允许完全访问」？</strong><br />
+        iOS 系统沙盒规定，自定义键盘只有开启「允许完全访问」后才允许发起网络请求（连接您自己的图库服务器）、通过 App Group 读取主应用已登录的凭据，以及将选中图片写入剪贴板。<strong>本键盘绝不会记录或上传您在任何聊天窗口中的打字内容</strong>。详见 <a href="./privacy.html">《隐私政策》</a>。
+      </div>
+    </section>
+
+    <section class="card" id="faq">
+      <h2>3. 常见问题（FAQ）</h2>
+
+      <details open>
+        <summary>Q1：为什么首次连接局域网服务器时提示无法连接？</summary>
+        <p>请确认已在系统「设置 → 趣宝宝找图」中开启<strong>「本地网络」</strong>权限，且手机与服务器位于同一局域网并核对端口号与 <code>http://</code> / <code>https://</code> 协议前缀。</p>
+      </details>
+
+      <details>
+        <summary>Q2：相册权限选了「部分访问」，想同步全部照片怎么办？</summary>
+        <p>在首页「系统权限与运行状态」中点击「相册读写权限」即可增选更多照片，或前往系统「设置 → 趣宝宝找图 → 照片」切换为<strong>「所有照片」</strong>。</p>
+      </details>
+
+      <details>
+        <summary>Q3：「QuBaoBaoSend」临时发图相册占用空间如何清理？</summary>
+        <p>发图产生的临时相册文件会在首页顶部与「设置 → 清理临时发图相册」实时显示数量，点击即可通过单次系统确认弹窗一键清空，不影响云端原图与您的其他相册。</p>
+      </details>
+
+      <details>
+        <summary>Q4：键盘扩展提示未登录或未同步配置怎么办？</summary>
+        <p>请先在主 App「设置」中完成服务器连接与账号登录，并确认系统键盘设置中已为「趣宝宝找图键盘」开启「允许完全访问」，随后重新切换键盘即可自动同步登录状态。</p>
+      </details>
+
+      <details>
+        <summary>Q5：如何彻底清除本机缓存、退出账号或删除数据？</summary>
+        <p>在「设置」中可点击「清空本地图片缓存」释放缩略图与预览占用；点击「切换 / 退出」可立即清除本机 Keychain 登录令牌与同步缓存；云端图片可在应用内移入 30 天回收站并彻底删除，或在您的自托管服务器上直接管理。</p>
+      </details>
+    </section>
+
+    <section class="card" id="contact">
+      <h2>4. 反馈问题与获取支持 / Contact Support</h2>
+      <p>
+        如果您在使用过程中遇到任何 Bug、服务器对接疑问或功能建议，欢迎通过 GitHub Issues 提交工单。提交问题时建议附上 iOS 系统版本、App 版本号及复现步骤，以便快速定位处理。
+      </p>
+      <div class="cta-row">
+        <a class="btn" href="https://github.com/Minecraft-ZB/PicureManager/issues" target="_blank" rel="noopener noreferrer">前往 GitHub Issues 提交反馈</a>
+        <a class="btn btn-secondary" href="https://github.com/Minecraft-ZB/PicureManager" target="_blank" rel="noopener noreferrer">查看开源项目主页</a>
+        <a class="btn btn-secondary" href="./privacy.html">阅读隐私政策</a>
+      </div>
+    </section>
+
+    <footer>
+      <p>© 2026 PictureManager（趣宝宝找图） · <a href="./privacy.html">隐私政策 Privacy Policy</a> · <a href="https://github.com/Minecraft-ZB/PicureManager/issues" target="_blank" rel="noopener noreferrer">GitHub Issues</a></p>
+    </footer>
+  </div>
+</body>
+</html>

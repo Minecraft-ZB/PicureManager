@@ -2,6 +2,40 @@ import Foundation
 import PictureManagerCore
 import UIKit
 
+#if PM_APP_STORE
+/// App Store distribution build stub: external package update checking is disabled (Apple Guideline 2.5.2).
+public actor AppUpdateChecker {
+    public static let defaultLatestReleaseURLString = ""
+
+    public init(
+        session: URLSession = URLSessionFactory.shared.standardSession,
+        releaseAPIURLString: String = AppUpdateChecker.defaultLatestReleaseURLString,
+        currentVersion: String = AppGroupConstants.marketingVersion,
+        currentBuild: Int = AppGroupConstants.buildNumber
+    ) {
+        _ = (session, releaseAPIURLString, currentVersion, currentBuild)
+    }
+
+    public func checkLatestRelease() async throws -> AppUpdateInfo {
+        .none
+    }
+
+    @MainActor
+    public static func openDownloadInSafari(info: AppUpdateInfo) {
+        _ = info
+    }
+
+    public static func isRemoteVersionNewer(
+        remoteTag: String,
+        remoteName: String = "",
+        currentVersion: String = AppGroupConstants.marketingVersion,
+        currentBuild: Int = AppGroupConstants.buildNumber
+    ) -> Bool {
+        _ = (remoteTag, remoteName, currentVersion, currentBuild)
+        return false
+    }
+}
+#else
 /// GitHub Releases iOS `.ipa` update checker (Decision D5-A).
 ///
 /// Strictly queries `https://api.github.com/repos/Minecraft-ZB/PicureManager/releases/latest`
@@ -235,3 +269,4 @@ public actor AppUpdateChecker {
         return nil
     }
 }
+#endif

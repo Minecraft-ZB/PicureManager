@@ -1307,6 +1307,64 @@ public struct InviteGeneratorSheet: View {
 
 // MARK: - 6. UpdateReleaseSheet (D5-A GitHub Releases .ipa Update)
 
+#if PM_APP_STORE
+public struct UpdateReleaseSheet: View {
+    @EnvironmentObject private var router: AppRouter
+
+    public let info: AppUpdateInfo
+
+    public init(info: AppUpdateInfo) {
+        self.info = info
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            SettingsSheetHeader(
+                title: "版本信息",
+                subtitle: "当前为 App Store 发行版本，应用更新由 App Store 统一提供。"
+            ) {
+                router.dismissSheet()
+            }
+
+            VStack(alignment: .leading, spacing: 12) {
+                PMDarkCard(
+                    horizontalPadding: 14,
+                    verticalPadding: 12,
+                    cornerRadius: PMRadius.album,
+                    fillColor: PMColor.surfaceInset
+                ) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("趣宝宝找图 · App Store 版")
+                            .font(PMFont.rowTitle)
+                            .foregroundStyle(PMColor.textPrimary)
+                        Text("当前版本：\(AppGroupConstants.displayVersion) (\(AppGroupConstants.buildNumber))")
+                            .font(PMFont.caption.monospacedDigit())
+                            .foregroundStyle(PMColor.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(18)
+
+            PMGroupedDivider(insetLeading: 0)
+
+            PMFilledButton(
+                "关闭",
+                backgroundColor: PMColor.secondaryButtonFill,
+                foregroundColor: PMColor.textSoftWhite,
+                borderColor: PMColor.secondaryButtonBorder,
+                height: 44
+            ) {
+                router.dismissSheet()
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+        }
+        .background(PMColor.bgModal.ignoresSafeArea())
+    }
+}
+#else
 public struct UpdateReleaseSheet: View {
     @EnvironmentObject private var router: AppRouter
 
@@ -1440,3 +1498,4 @@ public struct UpdateReleaseSheet: View {
         return info.publishedAt
     }
 }
+#endif

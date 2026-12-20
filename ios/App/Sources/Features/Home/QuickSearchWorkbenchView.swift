@@ -108,7 +108,12 @@ public struct QuickSearchWorkbenchView: View {
     // MARK: - Top Chrome (Header + Search Input + 21 Quick Chips + Toolbar)
 
     private var topChromePanel: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        #if PM_APP_STORE
+        let headerUpdate: AppUpdateInfo? = nil
+        #else
+        let headerUpdate = appState.availableUpdate
+        #endif
+        return VStack(alignment: .leading, spacing: 8) {
             QuickSearchHeaderRow(
                 speechController: container.speechSearchController,
                 isConfigured: appState.isConfigured,
@@ -116,10 +121,14 @@ public struct QuickSearchWorkbenchView: View {
                 hasLoadedOnce: viewModel.hasLoadedOnce,
                 totalMatches: viewModel.totalMatches,
                 latencyMs: viewModel.latencyMs,
-                availableUpdate: appState.availableUpdate,
+                availableUpdate: headerUpdate,
                 onTapUpdate: { info in
+                    #if PM_APP_STORE
+                    _ = info
+                    #else
                     PMHaptics.selection()
                     router.present(.updateRelease(info: info))
+                    #endif
                 },
                 onClose: {
                     PMHaptics.light()
@@ -763,6 +772,7 @@ private struct QuickSearchHeaderRow: View {
 
             Spacer(minLength: 4)
 
+            #if !PM_APP_STORE
             if let update = availableUpdate, update.available {
                 Button {
                     onTapUpdate(update)
@@ -779,6 +789,7 @@ private struct QuickSearchHeaderRow: View {
                 }
                 .buttonStyle(PMPressableButtonStyle(scaleDown: 0.94))
             }
+            #endif
 
             Button(action: onClose) {
                 Text("关闭 ✕")

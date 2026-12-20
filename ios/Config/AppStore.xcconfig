@@ -1,0 +1,4 @@
+// AppStore.xcconfig
+#include "Release.xcconfig"
+
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = PM_APP_STORE $(inherited)

@@ -162,6 +162,9 @@ public struct HomeView: View {
 
     @ViewBuilder
     private var updateBannerSection: some View {
+        #if PM_APP_STORE
+        EmptyView()
+        #else
         if let update = appState.availableUpdate, update.available {
             let versionText = formattedVersion(update.latestVersion)
             let sizeSuffix = update.assetSizeBytes > 0
@@ -206,6 +209,7 @@ public struct HomeView: View {
             .buttonStyle(PMPressableButtonStyle(scaleDown: 0.97))
             .transition(.opacity.combined(with: .move(edge: .top)))
         }
+        #endif
     }
 
     // MARK: - 3. Cloud Library Summary Card
@@ -959,6 +963,7 @@ public struct HomeView: View {
         }
     }
 
+    #if !PM_APP_STORE
     private func formattedVersion(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("v") || trimmed.hasPrefix("V") {
@@ -966,6 +971,7 @@ public struct HomeView: View {
         }
         return "v\(trimmed)"
     }
+    #endif
 
     private func formattedItemCount(_ count: Int) -> String {
         if count >= 10_000 {

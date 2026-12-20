@@ -132,7 +132,11 @@ public enum SheetRoute: Identifiable, Hashable, Sendable {
         case .libraryShares:
             return "🔗 管理已分享账号"
         case .updateRelease:
+            #if PM_APP_STORE
+            return "版本信息"
+            #else
             return "🆕 发现新版本"
+            #endif
         }
     }
 }

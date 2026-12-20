@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <title>隐私政策 Privacy Policy — 趣宝宝找图 (PictureManager)</title>
+  <style>
+    :root {
+      --bg: #f5f5f7;
+      --surface: #ffffff;
+      --surface-muted: #f0f2f6;
+      --text: #1d1d1f;
+      --text-secondary: #515154;
+      --text-muted: #6e6e73;
+      --border: #d8dbe2;
+      --accent: #0071e3;
+      --accent-soft: rgba(0, 113, 227, 0.1);
+      --green: #16803c;
+      --green-soft: rgba(22, 128, 60, 0.1);
+      --shadow: 0 8px 28px rgba(0, 0, 0, 0.06);
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0d12;
+        --surface: #141821;
+        --surface-muted: #1b2130;
+        --text: #f5f5f7;
+        --text-secondary: #c7ccd6;
+        --text-muted: #8e96a6;
+        --border: #262e40;
+        --accent: #38bdf8;
+        --accent-soft: rgba(56, 189, 248, 0.14);
+        --green: #34d399;
+        --green-soft: rgba(52, 211, 153, 0.14);
+        --shadow: 0 12px 32px rgba(0, 0, 0, 0.38);
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+      line-height: 1.72;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 32px 20px 64px;
+    }
+
+    header.hero {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      padding: 28px 28px 24px;
+      box-shadow: var(--shadow);
+      margin-bottom: 24px;
+    }
+
+    .hero-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 12px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      color: var(--accent);
+      letter-spacing: 0.2px;
+    }
+
+    .pill-nav {
+      display: inline-flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-block;
+      padding: 6px 13px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+      color: var(--accent);
+      background: var(--accent-soft);
+      border: 1px solid transparent;
+      transition: opacity 0.15s ease;
+    }
+
+    .pill:hover {
+      opacity: 0.85;
+    }
+
+    h1 {
+      margin: 4px 0 8px;
+      font-size: 28px;
+      line-height: 1.28;
+      letter-spacing: -0.3px;
+    }
+
+    .meta {
+      font-size: 13.5px;
+      color: var(--text-muted);
+      margin: 0;
+    }
+
+    .summary-banner {
+      margin-top: 18px;
+      padding: 14px 16px;
+      border-radius: 14px;
+      background: var(--green-soft);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 14.5px;
+    }
+
+    .summary-banner strong {
+      color: var(--green);
+    }
+
+    section.card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 26px 28px;
+      box-shadow: var(--shadow);
+      margin-bottom: 22px;
+    }
+
+    .lang-badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.4px;
+      text-transform: uppercase;
+      color: var(--accent);
+      background: var(--accent-soft);
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+
+    h2 {
+      margin: 0 0 14px;
+      font-size: 21px;
+      line-height: 1.35;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    h3 {
+      margin: 22px 0 8px;
+      font-size: 16.5px;
+      color: var(--text);
+    }
+
+    p {
+      margin: 8px 0;
+      color: var(--text-secondary);
+      font-size: 15px;
+    }
+
+    ul {
+      margin: 8px 0 12px;
+      padding-left: 20px;
+      color: var(--text-secondary);
+      font-size: 15px;
+    }
+
+    li {
+      margin: 6px 0;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 14px 0 8px;
+      font-size: 14px;
+      overflow: hidden;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+    }
+
+    th, td {
+      text-align: left;
+      padding: 11px 13px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    th {
+      background: var(--surface-muted);
+      color: var(--text);
+      font-weight: 700;
+    }
+
+    td {
+      color: var(--text-secondary);
+    }
+
+    tr:last-child td {
+      border-bottom: none;
+    }
+
+    a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+
+    a:hover {
+      text-decoration: underline;
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: var(--surface-muted);
+      color: var(--text);
+    }
+
+    footer {
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-muted);
+      margin-top: 28px;
+    }
+
+    @media (max-width: 640px) {
+      .container {
+        padding: 18px 14px 48px;
+      }
+      header.hero, section.card {
+        padding: 20px 18px;
+        border-radius: 16px;
+      }
+      h1 {
+        font-size: 23px;
+      }
+      table, thead, tbody, th, td, tr {
+        display: block;
+      }
+      thead {
+        display: none;
+      }
+      tr {
+        border-bottom: 1px solid var(--border);
+        padding: 10px 0;
+      }
+      tr:last-child {
+        border-bottom: none;
+      }
+      td {
+        border: none;
+        padding: 4px 12px;
+      }
+      td::before {
+        content: attr(data-label) "：";
+        font-weight: 700;
+        color: var(--text);
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="hero">
+      <div class="hero-top">
+        <div class="brand">趣宝宝找图 · PictureManager</div>
+        <nav class="pill-nav" aria-label="Language and links">
+          <a class="pill" href="#zh">中文隐私政策</a>
+          <a class="pill" href="#en">English Policy</a>
+          <a class="pill" href="./support.html">技术支持 / Support</a>
+        </nav>
+      </div>
+      <h1>隐私政策 / Privacy Policy</h1>
+      <p class="meta">适用产品：趣宝宝找图（PictureManager）iOS / iPadOS 客户端及系统自定义键盘扩展 · 生效日期：2026-12-19</p>
+      <div class="summary-banner">
+        <strong>核心隐私承诺：</strong>「趣宝宝找图（PictureManager）」是一款<strong>纯自托管客户端工具</strong>。应用<strong>不集成任何第三方统计、广告、埋点或跨应用追踪 SDK</strong>，开发者不运营公共图床也不收集、存储或转售您的任何照片、视频、账号凭据或输入记录。所有业务通信仅发生在您的设备与您自行指定的服务器之间。
+      </div>
+    </header>
+
+    <!-- Simplified Chinese Section -->
+    <section class="card" id="zh">
+      <span class="lang-badge">简体中文</span>
+      <h2>《趣宝宝找图（PictureManager）》隐私政策</h2>
+
+      <h3>1. 应用架构与数据归属</h3>
+      <p>
+        「趣宝宝找图（PictureManager）」是一款面向个人及团队自建图库的客户端应用。您在使用前需自行填写服务器地址（如您自托管的私有服务器或局域网服务）以及对应的账号邮箱/密码或访问口令。
+      </p>
+      <ul>
+        <li><strong>零中心化数据收集：</strong>本应用不包含任何开发者的远程统计服务、广告 SDK、崩溃遥测或跨应用行为追踪（App Tracking Transparency 追踪状态为否）。</li>
+        <li><strong>端到自托管服务直连：</strong>您的照片、视频、标签、目录与登录令牌仅在您的 iOS/iPadOS 设备与您明确配置的服务器之间传输。</li>
+        <li><strong>可选第三方配置由您掌控：</strong>如您在「设置」中主动配置了自定义图床（如 S3、R2、COS、OSS、GitHub 等）或自定义 AI 搜图 API 接口，相关请求仅在您主动触发上传外链或 AI 搜图时发送至您指定的目标地址，本应用不会留存或中转您的 API Key。</li>
+      </ul>
+
+      <h3>2. 系统权限清单与使用目的</h3>
+      <p>我们遵循「最小必要」原则，仅在您使用对应功能时向 iOS 系统申请相关权限。您可以随时在系统「设置」中撤回任意权限：</p>
+
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 24%;">系统权限</th>
+            <th style="width: 38%;">使用场景与目的</th>
+            <th style="width: 38%;">数据处理与保护方式</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td data-label="系统权限"><strong>相册读取与写入</strong><br /><code>Photos</code></td>
+            <td data-label="使用场景与目的">1）扫描您勾选的白名单本地相册并执行原图无损同步至您自托管的服务器；<br />2）将云端原图/原视频保存至您选择的系统相册或临时发图相册（<code>QuBaoBaoSend</code>）；<br />3）仅在您主动确认后将已归档本地原图移入系统「最近删除」。</td>
+            <td data-label="数据处理与保护方式">仅访问您授权范围内的照片与视频，绝不扫描未勾选相册或向任何第三方服务器上传；支持 iOS「部分访问」与「所有照片」两种授权级别。</td>
+          </tr>
+          <tr>
+            <td data-label="系统权限"><strong>麦克风与语音识别</strong><br /><code>Microphone</code> / <code>Speech</code></td>
+            <td data-label="使用场景与目的">在「极速找图工作台」中通过语音说出关键词（如车型、配件、标签）快速转为文字进行搜图。</td>
+            <td data-label="数据处理与保护方式">仅在您手动点击麦克风按钮时启用，语音转文字由 Apple 系统 <code>Speech</code> 框架处理，应用不录音留存、不向开发者上传任何音频文件。</td>
+          </tr>
+          <tr>
+            <td data-label="系统权限"><strong>本地网络</strong><br /><code>Local Network</code></td>
+            <td data-label="使用场景与目的">连接您部署在家庭或办公局域网（LAN / NAS / 内网 IP）的自托管图库服务器或局域网图床。</td>
+            <td data-label="数据处理与保护方式">仅用于向您填写的局域网服务器地址发起 HTTP/HTTPS API 请求，不扫描或上报局域网内其他设备信息。</td>
+          </tr>
+          <tr>
+            <td data-label="系统权限"><strong>自定义键盘「允许完全访问」</strong><br /><code>Keyboard Open Access</code></td>
+            <td data-label="使用场景与目的">使「趣宝宝找图键盘」扩展能够在聊天界面中访问网络向您自托管的图库服务器搜索图片、通过 App Group / Keychain 共享主应用的登录配置，以及将选中的原图写入系统剪贴板供您粘贴发送。</td>
+            <td data-label="数据处理与保护方式">iOS 系统要求自定义键盘具备网络与共享容器访问时必须开启「允许完全访问」。<strong>本键盘绝不记录、收集、分析或上传您在任何其他应用中输入的文字、密码或聊天内容</strong>；键盘仅在您主动点击搜索关键词或快捷标签时向您自己的服务器发起图库查询。</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>3. 凭据安全、本地存储与数据删除</h3>
+      <ul>
+        <li><strong>凭据加密保存：</strong>您的服务器访问口令、登录令牌、自定义图床密钥及 AI 接口 API Key 均存储于 iOS 系统 Keychain（钥匙串）及受保护的 App Group 共享容器中，不以明文形式写入普通偏好设置或日志。</li>
+        <li><strong>本地缓存管理：</strong>为提升浏览流畅度，应用会在沙盒内缓存缩略图与预览图；您可随时在「设置 → 清空本地图片缓存」一键彻底释放。</li>
+        <li><strong>退出与清除本机数据：</strong>点击「设置 → 切换 / 退出」将立即清除本机登录令牌、目录筛选状态与同步去重缓存；卸载本应用即可彻底删除设备上全部本地沙盒数据。</li>
+        <li><strong>云端数据删除：</strong>您上传至自托管服务器的图片与账号数据完全由您或您的服务器管理员控制，您可在应用内移入 30 天回收站并永久删除，或直接在您的服务器上管理与销毁。</li>
+      </ul>
+
+      <h3>4. 信息共享、转让与公开披露</h3>
+      <p>
+        本应用开发者不收集您的个人数据，因此不存在向任何第三方出售、共享、出租或转让用户个人信息的情形。除您主动配置并连接的目标服务器外，本应用不会与任何第三方服务器交换您的图库内容。
+      </p>
+
+      <h3>5. 未成年人保护</h3>
+      <p>
+        本应用为效率与私有图库管理工具，不面向未满 14 周岁（或当地适用法律规定的未成年人年龄）的用户提供定向收集服务，也不会主动收集未成年人个人信息。
+      </p>
+
+      <h3>6. 隐私政策更新</h3>
+      <p>
+        若应用功能或适用法律法规发生变化，我们可能会更新本隐私政策，并在本页面显著位置标注最新生效日期。重大变更不会在未经您同意的情况下削弱您在本政策项下的隐私权利。
+      </p>
+
+      <h3>7. 联系我们（隐私与技术支持渠道）</h3>
+      <p>
+        如您对本隐私政策、权限使用或数据安全有任何疑问、建议或投诉，可通过以下公开渠道联系我们：
+      </p>
+      <ul>
+        <li><strong>公开支持与隐私工单（GitHub Issues）：</strong><a href="https://github.com/Minecraft-ZB/PicureManager/issues" target="_blank" rel="noopener noreferrer">https://github.com/Minecraft-ZB/PicureManager/issues</a></li>
+        <li><strong>项目主页：</strong><a href="https://github.com/Minecraft-ZB/PicureManager" target="_blank" rel="noopener noreferrer">https://github.com/Minecraft-ZB/PicureManager</a></li>
+        <li><strong>电子邮箱联系说明：</strong>如需通过邮件联络开发者，请查看 App Store 应用页面「开发者支持」或上述项目页面公布的最新联系邮箱（本开源静态文档不硬编码个人私密邮箱）。</li>
+      </ul>
+    </section>
+
+    <!-- English Section -->
+    <section class="card" id="en">
+      <span class="lang-badge">English</span>
+      <h2>PictureManager Privacy Policy</h2>
+
+      <h3>1. Self-Hosted Architecture &amp; Zero Tracking</h3>
+      <p>
+        <strong>PictureManager (趣宝宝找图)</strong> is a native iOS and iPadOS client for user-operated, self-hosted photo and media libraries. You provide your own server URL and credentials.
+      </p>
+      <ul>
+        <li><strong>No Third-Party Analytics, Ads, or Tracking:</strong> The app does not integrate any advertising, analytics, telemetry, or cross-app tracking SDKs (<code>NSPrivacyTracking = false</code>).</li>
+        <li><strong>Direct Device-to-Server Communication:</strong> All photos, videos, tags, and authentication tokens are transmitted strictly between your device and the server address you configure.</li>
+        <li><strong>User-Controlled Optional Integrations:</strong> If you explicitly configure third-party image hosts (e.g., S3, R2, OSS, COS, GitHub) or custom OpenAI-compatible AI search endpoints in Settings, requests are sent directly to those destinations only when you trigger them. The developer never receives or proxies your API keys.</li>
+      </ul>
+
+      <h3>2. iOS Permissions &amp; Data Usage</h3>
+      <table>
+        <thead>
+          <tr>
+            <th style="width: 24%;">Permission</th>
+            <th style="width: 38%;">Purpose</th>
+            <th style="width: 38%;">Data Handling</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td data-label="Permission"><strong>Photo Library</strong><br />(Read &amp; Write)</td>
+            <td data-label="Purpose">Scan user-selected albums for lossless upload sync to your self-hosted server, save original photos/videos to your chosen album or the temporary send album (<code>QuBaoBaoSend</code>), and move verified synced originals to iOS "Recently Deleted" only upon explicit confirmation.</td>
+            <td data-label="Data Handling">Access is strictly limited to your granted scope ("Selected Photos" or "All Photos"). Media is never sent to developer servers or unauthorized third parties.</td>
+          </tr>
+          <tr>
+            <td data-label="Permission"><strong>Microphone &amp; Speech Recognition</strong></td>
+            <td data-label="Purpose">Convert spoken keywords into search queries inside the Quick Search Workbench.</td>
+            <td data-label="Data Handling">Activated only when you tap the microphone button. Audio is processed by Apple's Speech framework and is never recorded or uploaded to developer servers.</td>
+          </tr>
+          <tr>
+            <td data-label="Permission"><strong>Local Network</strong></td>
+            <td data-label="Purpose">Connect to self-hosted picture servers or image hosts running on your private LAN or NAS.</td>
+            <td data-label="Data Handling">Used solely to reach the local host URL you explicitly enter.</td>
+          </tr>
+          <tr>
+            <td data-label="Permission"><strong>Custom Keyboard "Allow Full Access"</strong></td>
+            <td data-label="Purpose">Required by iOS so the <code>PictureManagerKeyboard</code> extension can access the network to query your self-hosted library, read shared server settings/credentials via the App Group and Keychain, and copy selected images to the clipboard for pasting into chats.</td>
+            <td data-label="Data Handling"><strong>We NEVER log, store, analyze, or transmit keystrokes, passwords, or chat messages typed in any app.</strong> Network requests occur solely to search and fetch images from your configured server.</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h3>3. Credential Security, Retention &amp; Deletion</h3>
+      <ul>
+        <li><strong>Local Security:</strong> Authentication tokens, custom image host secrets, and AI API keys are stored locally in the iOS Keychain and protected App Group container—never in plaintext preferences or logs.</li>
+        <li><strong>Deleting Local Data:</strong> You can clear local image caches in Settings, sign out at any time to wipe local tokens and sync caches, or uninstall the app to remove all locally stored data from your device.</li>
+        <li><strong>Server-Side Data:</strong> All uploaded media and account records reside on your self-hosted server under your full control. You can delete items permanently via the in-app 30-day Trash or directly on your server.</li>
+      </ul>
+
+      <h3>4. Children's Privacy &amp; Policy Updates</h3>
+      <p>
+        PictureManager is a general productivity tool and does not knowingly collect personal information from children. Any updates to this policy will be published on this page with an updated effective date.
+      </p>
+
+      <h3>5. Contact &amp; Support</h3>
+      <p>
+        For privacy inquiries, security reports, or support requests, please open an issue on our public repository:
+        <a href="https://github.com/Minecraft-ZB/PicureManager/issues" target="_blank" rel="noopener noreferrer">https://github.com/Minecraft-ZB/PicureManager/issues</a>
+        (or refer to the developer support contact listed on the App Store product page).
+      </p>
+    </section>
+
+    <footer>
+      <p>© 2026 PictureManager（趣宝宝找图） · <a href="./support.html">技术支持 Support</a> · <a href="https://github.com/Minecraft-ZB/PicureManager" target="_blank" rel="noopener noreferrer">GitHub</a></p>
+    </footer>
+  </div>
+</body>
+</html>

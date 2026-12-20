@@ -60,6 +60,7 @@ Thumbs.db
 # iOS build & local tooling outputs
 ios/build/
 ios/dist/
+ios/appstore_assets/
 *.ipa
 *.xcarchive
 *.xcuserdata/

@@ -83,7 +83,9 @@ public final class AppState: ObservableObject {
     private var didBootstrap = false
     private var syncProgressTask: Task<Void, Never>?
     private var lastBackgroundedAt: Date?
+    #if !PM_APP_STORE
     private var lastUpdateCheckAt: Date?
+    #endif
     #if DEBUG
     private var debugUITestServerURLFallback: String?
     private var debugUITestTokenFallback: String?
@@ -151,8 +153,10 @@ public final class AppState: ObservableObject {
             await refreshAll()
         }
 
+        #if !PM_APP_STORE
         // Silent GitHub Releases check (D5-A, never calls backend /api/app/download.apk).
         _ = await checkForUpdates(silent: true)
+        #endif
     }
 
     /// Handles SwiftUI `scenePhase` transitions (D2-A timeout auto-clear, D6-A foreground sync, AVPlayer pause).
@@ -190,12 +194,14 @@ public final class AppState: ObservableObject {
                 // D6-A: Resume foreground observer & trigger incremental sync if auto-sync is enabled.
                 await container.backgroundSyncScheduler.handleReturnToForeground()
 
+                #if !PM_APP_STORE
                 // Silent 6-hour periodic GitHub Releases check.
                 if let lastCheck = lastUpdateCheckAt, Date().timeIntervalSince(lastCheck) < 6 * 3600 {
                     // Skip redundant check within 6 hours.
                 } else {
                     _ = await checkForUpdates(silent: true)
                 }
+                #endif
             }
         @unknown default:
             break
@@ -359,7 +365,11 @@ public final class AppState: ObservableObject {
         await reloadPreferences()
         guard isConfigured else {
             isLoggedIn = false
+            #if PM_APP_STORE
+            lastAccountError = "登录凭据未能安全写入本地存储，请重试"
+            #else
             lastAccountError = "登录凭据未能安全写入本地存储，请重试或检查签名权限"
+            #endif
             return false
         }
 
@@ -401,7 +411,11 @@ public final class AppState: ObservableObject {
         await reloadPreferences()
         guard isConfigured else {
             isLoggedIn = false
+            #if PM_APP_STORE
+            lastAccountError = "访问口令未能安全写入本地存储，请重试"
+            #else
             lastAccountError = "访问口令未能安全写入本地存储，请重试或检查签名权限"
+            #endif
             return false
         }
 
@@ -633,6 +647,11 @@ public final class AppState: ObservableObject {
 
     @discardableResult
     public func checkForUpdates(silent: Bool = true) async -> AppUpdateInfo {
+        #if PM_APP_STORE
+        _ = silent
+        availableUpdate = nil
+        return .none
+        #else
         lastUpdateCheckAt = Date()
         do {
             let info = try await container.appUpdateChecker.checkLatestRelease()
@@ -647,6 +666,7 @@ public final class AppState: ObservableObject {
             }
             return .none
         }
+        #endif
     }
 
     #if DEBUG

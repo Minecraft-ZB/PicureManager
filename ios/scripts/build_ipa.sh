@@ -21,6 +21,7 @@ TrollStore, AltStore, SideStore, Sideloadly, or local re-signing:
 Options:
   --team <TEAM_ID>           Build a signed .xcarchive and export signed .ipa using Apple Development Team ID
   --export-method <METHOD>   Export method when --team is set (default: development; e.g. ad-hoc, app-store-connect)
+                             (app-store-connect automatically uses scheme PictureManager-AppStore & config AppStore)
   --bundle-id <BUNDLE_ID>    Optional PM_BUNDLE_ID override (e.g. com.example.picturemanager)
   -h, --help                 Show this help message
 EOF
@@ -123,16 +124,25 @@ verify_app_bundle() {
 }
 
 if [[ -n "$TEAM_ID" ]]; then
-  ARCHIVE_PATH="$BUILD_DIR/PictureManager.xcarchive"
-  EXPORT_DIR="$BUILD_DIR/Export-Signed"
+  ARCHIVE_SCHEME="PictureManager"
+  ARCHIVE_CONFIG="Release"
+  IPA_SUFFIX="signed"
+  if [[ "$EXPORT_METHOD" == "app-store-connect" ]]; then
+    ARCHIVE_SCHEME="PictureManager-AppStore"
+    ARCHIVE_CONFIG="AppStore"
+    IPA_SUFFIX="appstore"
+  fi
+
+  ARCHIVE_PATH="$BUILD_DIR/${ARCHIVE_SCHEME}.xcarchive"
+  EXPORT_DIR="$BUILD_DIR/Export-${IPA_SUFFIX}"
   EXPORT_PLIST="$BUILD_DIR/ExportOptions.plist"
   rm -rf "$ARCHIVE_PATH" "$EXPORT_DIR"
 
-  echo "==> Archiving signed Release build for team $TEAM_ID"
+  echo "==> Archiving signed ${ARCHIVE_CONFIG} build (scheme=${ARCHIVE_SCHEME}, export=${EXPORT_METHOD}) for team $TEAM_ID"
   xcodebuild \
     -project "$IOS_DIR/PictureManager.xcodeproj" \
-    -scheme PictureManager \
-    -configuration Release \
+    -scheme "$ARCHIVE_SCHEME" \
+    -configuration "$ARCHIVE_CONFIG" \
     -sdk iphoneos \
     -archivePath "$ARCHIVE_PATH" \
     DEVELOPMENT_TEAM="$TEAM_ID" \
@@ -170,7 +180,7 @@ EOF
   SIGNED_IPA_SRC="$(find "$EXPORT_DIR" -maxdepth 1 -name '*.ipa' | head -n 1)"
   [[ -n "$SIGNED_IPA_SRC" ]] || { echo "error: signed export did not produce an .ipa file" >&2; exit 1; }
 
-  IPA_NAME="PictureManager-iOS-v${MARKETING_VERSION}-signed.ipa"
+  IPA_NAME="PictureManager-iOS-v${MARKETING_VERSION}-${IPA_SUFFIX}.ipa"
   IPA_PATH="$DIST_DIR/$IPA_NAME"
   cp -f "$SIGNED_IPA_SRC" "$IPA_PATH"
 else

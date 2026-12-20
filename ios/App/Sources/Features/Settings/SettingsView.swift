@@ -18,7 +18,9 @@ public struct SettingsView: View {
     @State private var isClearingDiskCache = false
     @State private var isCleaningTempAlbum = false
     @State private var isResettingSendStats = false
+    #if !PM_APP_STORE
     @State private var isCheckingUpdate = false
+    #endif
 
     // D2-A Auto-Clear Settings
     @State private var autoClearEnabled = true
@@ -552,6 +554,15 @@ public struct SettingsView: View {
         ) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
+                    #if PM_APP_STORE
+                    Text(
+                        isProtectedVaultFallback
+                            ? "⚠️ 本地安全存储保护模式"
+                            : "⚠️ 键盘共享存储受限提示"
+                    )
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(Color(hex: 0xFFD60A))
+                    #else
                     Text(
                         isProtectedVaultFallback
                             ? "⚠️ 本地加密保险库降级保护（Keychain -34018）"
@@ -559,7 +570,18 @@ public struct SettingsView: View {
                     )
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(Color(hex: 0xFFD60A))
+                    #endif
                 }
+                #if PM_APP_STORE
+                Text(
+                    isProtectedVaultFallback
+                        ? "系统钥匙串访问暂不可用，登录凭据已自动切换至应用沙盒加密存储安全保存（主应用所有功能正常，重启不掉登录）。如需恢复系统钥匙串同步，请尝试重启设备或重新安装应用。"
+                        : "系统共享存储访问暂不可用，账号凭据已安全保存至主应用私有钥匙串（主应用所有功能正常）。如需「趣宝宝找图键盘」自动共享登录状态，请确认已在系统设置中启用该键盘并开启「允许完全访问」。"
+                )
+                .font(PMFont.caption)
+                .foregroundStyle(Color(hex: 0xFDE68A))
+                .fixedSize(horizontal: false, vertical: true)
+                #else
                 Text(
                     isProtectedVaultFallback
                         ? "检测到当前未签名/免签环境缺少 Keychain 权限，登录凭据已自动切换至沙盒 AES-256-GCM 加密保险库安全持久化（主 App 所有功能正常，重启不掉登录）。如需原生共享 Keychain，请使用包含相同 App Group（\(container.appGroupIdentifier)）的证书签名。"
@@ -568,6 +590,7 @@ public struct SettingsView: View {
                 .font(PMFont.caption)
                 .foregroundStyle(Color(hex: 0xFDE68A))
                 .fixedSize(horizontal: false, vertical: true)
+                #endif
             }
         }
     }
@@ -1273,7 +1296,11 @@ public struct SettingsView: View {
 
     private var versionUpdateSection: some View {
         VStack(alignment: .leading, spacing: 0) {
+            #if PM_APP_STORE
+            PMSectionHeader("版本信息")
+            #else
             PMSectionHeader("版本与更新")
+            #endif
 
             PMDarkCard(horizontalPadding: 14, verticalPadding: 14) {
                 VStack(alignment: .leading, spacing: 10) {
@@ -1282,9 +1309,15 @@ public struct SettingsView: View {
                             Text("趣宝宝找图 · iOS 原生版")
                                 .font(PMFont.rowTitle)
                                 .foregroundStyle(PMColor.textPrimary)
+                            #if PM_APP_STORE
+                            Text("当前版本：\(AppGroupConstants.displayVersion) (\(AppGroupConstants.buildNumber)) · App Store 版")
+                                .font(PMFont.caption.monospacedDigit())
+                                .foregroundStyle(PMColor.textSecondary)
+                            #else
                             Text("当前版本：\(AppGroupConstants.displayVersion) (\(AppGroupConstants.buildNumber))")
                                 .font(PMFont.caption.monospacedDigit())
                                 .foregroundStyle(PMColor.textSecondary)
+                            #endif
                         }
                         Spacer(minLength: 0)
                         PMBadge(
@@ -1295,6 +1328,7 @@ public struct SettingsView: View {
                         )
                     }
 
+                    #if !PM_APP_STORE
                     if let update = appState.availableUpdate, update.available {
                         Button {
                             PMHaptics.selection()
@@ -1330,6 +1364,7 @@ public struct SettingsView: View {
                     ) {
                         Task { await performCheckUpdate() }
                     }
+                    #endif
                 }
             }
         }
@@ -1539,6 +1574,7 @@ public struct SettingsView: View {
         toastCenter.showSuccess("已删除图床「\(profile.name)」")
     }
 
+    #if !PM_APP_STORE
     private func performCheckUpdate() async {
         guard !isCheckingUpdate else { return }
         isCheckingUpdate = true
@@ -1548,6 +1584,7 @@ public struct SettingsView: View {
             router.present(.updateRelease(info: info))
         }
     }
+    #endif
 }
 
 // MARK: - Lightweight ScrollView-Safe Left-Swipe Delete Wrapper
